@@ -24,6 +24,9 @@ BACKEND := backend
 PYTEST := $(PYTHON) -m pytest
 API_BASE ?= http://127.0.0.1:8000
 OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
+# /benchmark/run 与 /benchmark/policies/evolve 仅允许 SECURITY_APPROVER / AUDITOR，
+# 必须使用安全审批人令牌（不能用 OPERATOR_TOKEN，否则会被 RBAC 403 拦截）。
+SECURITY_APPROVER_TOKEN ?= $(shell echo "$${SECURITY_APPROVER_TOKEN}")
 
 .DEFAULT_GOAL := help
 .PHONY: help install up down logs ps migrate seed seed-demo test test-phase5 test-phase6 benchmark lint fmt api worker beat frontend-build clean
@@ -99,7 +102,7 @@ test-phase6: ## 双场景端到端闭环 + 分层评测（T6.1 ~ T6.3）
 
 benchmark: ## 运行 L0/L1/L2 分层评测（需要 SECURITY_APPROVER 或 AUDITOR 令牌）
 	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/run" \
-		-H "Authorization: Bearer $(OPERATOR_TOKEN)" \
+		-H "Authorization: Bearer $(SECURITY_APPROVER_TOKEN)" \
 		-H "Content-Type: application/json" -d '{}' | $(PYTHON) -m json.tool
 
 lint: ## 静态检查（ruff）

@@ -29,7 +29,6 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import lru_cache
 from typing import Any
 
 from fastapi import Depends, HTTPException, status
@@ -37,6 +36,7 @@ from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import compute_sha256_hex
+from app.core.redis_client import get_redis_client
 from app.core.security import UserContext
 from app.harness.approval_service import (
     compute_approval_signature_hash,
@@ -761,34 +761,12 @@ class ToolBroker:
 
 
 # ---------------------------------------------------------------------------
-# FastAPI 依赖：Redis 客户端与 ToolBroker
+# FastAPI 依赖：ToolBroker
+#
+# ``get_redis_client`` 的唯一实现在 ``app.core.redis_client``（连接池与键名统一），
+# 此处保留 re-export 以维持既有 ``from app.harness.tool_broker import get_redis_client``
+# 调用方（API 路由 / 测试依赖覆盖）的导入契约不变。
 # ---------------------------------------------------------------------------
-@lru_cache(maxsize=4)
-def _redis_client_from_url(redis_url: str) -> Any:
-    try:
-        from redis.asyncio import Redis  # type: ignore[import-not-found]
-    except ImportError as exc:  # pragma: no cover - 生产环境必然安装 redis
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="REDIS_CLIENT_UNAVAILABLE",
-        ) from exc
-    return Redis.from_url(redis_url, decode_responses=True)
-
-
-def get_redis_client(settings: Settings = Depends(get_settings)) -> Any | None:
-    """Async Redis 客户端；测试可覆盖为内存 SETNX 实现。
-
-    客户端不可用时返回 ``None``（并记录错误日志），由 ``ReplayGuard`` 在端点体内
-    失败关闭并抛出结构化的 503 ``REPLAY_GUARD_UNAVAILABLE``——确保依赖层故障也
-    遵循 ``{"error_code", "message"}`` 错误契约。
-    """
-    try:
-        return _redis_client_from_url(settings.redis_url)
-    except HTTPException as exc:
-        logger.error("redis_client_unavailable error_code=%s", exc.detail)
-        return None
-
-
 def get_tool_broker(
     issuer: CapabilityIssuer = Depends(get_capability_issuer),
     verifier: CapabilityVerifier = Depends(get_capability_verifier),

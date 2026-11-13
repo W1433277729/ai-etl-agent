@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import asyncpg
@@ -30,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.redis_client import redis_metrics_series_key
 from app.core.secret_provider import (
     SqlAlchemySecretReferenceRepository,
     create_secret_provider,
@@ -58,8 +61,10 @@ from app.schemas.execution import (
     AbortExecutionResponse,
     ExecutionDetailResponse,
     ExecutionListResponse,
+    ExecutionMetricPoint,
     RollbackExecutionRequest,
     RollbackExecutionResponse,
+    execution_metric_point_view,
     execution_run_view,
     quality_report_view,
     root_cause_diagnosis_view,
@@ -368,6 +373,7 @@ async def get_execution_detail(
     user: UserContext = Depends(get_current_user),
     store: ExecutionStore = Depends(get_execution_store),
     counter: TableRowCounter = Depends(execution_table_row_counter),
+    redis: Any = Depends(get_redis_client),
 ) -> Any:
     run = await store.get_execution_run(run_id)
     if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
@@ -406,6 +412,7 @@ async def get_execution_detail(
         shadow_table_row_count=counts.shadow_table_row_count,
         error_table_row_count=counts.error_table_row_count,
         live_metrics=_live_metrics(run),
+        metrics_series=await _load_metrics_series(redis, run),
     )
 
 
@@ -613,3 +620,110 @@ def _live_metrics(run: Any) -> dict[str, float] | None:
         "rejection_rate": float(rejection or 0.0),
         "amplification_ratio": float(amplification or 0.0),
     }
+
+
+#: 运行中心吞吐曲线最多回看的采样点数（与 Redis List 的 LTRIM 上限一致）。
+_MAX_METRICS_SERIES_POINTS: int = 200
+
+
+def _decode_metric_payload(raw: Any) -> dict[str, Any] | None:
+    """把 Redis List 元素（JSON 字符串 / bytes / dict）解码为 dict。"""
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        return dict(decoded) if isinstance(decoded, dict) else None
+    return None
+
+
+def _recorded_at(raw: Any, fallback: datetime) -> datetime:
+    """解析采样时间戳；缺失/非法时退化为执行行上的真实时间。"""
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return fallback
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return fallback
+
+
+def _fallback_recorded_at(run: Any) -> datetime:
+    for name in ("finished_at", "updated_at", "started_at", "created_at"):
+        value = getattr(run, name, None)
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    return datetime.now(UTC)
+
+
+def _elapsed_seconds(run: Any) -> float:
+    started = getattr(run, "started_at", None)
+    finished = getattr(run, "finished_at", None)
+    if isinstance(started, datetime) and isinstance(finished, datetime):
+        delta = (finished - started).total_seconds()
+        return max(delta, 0.0)
+    return 0.0
+
+
+async def _load_metrics_series(redis: Any, run: Any) -> list[ExecutionMetricPoint]:
+    """读取 Worker 写入 Redis 的真实 micro-batch 采样序列。
+
+    优先 ``etl:run:{run_id}:series``（``RPUSH`` 上限 200 点 / TTL 1 小时）。
+    Redis 不可用或尚无采样时，退化为 ``execution_runs`` 行上的累计指标单点——
+    **绝不伪造**吞吐趋势。Redis 故障只是旁路降级，不影响详情接口可用性。
+    """
+    run_id = getattr(run, "id", None)
+    if run_id is None:
+        return []
+    fallback_at = _fallback_recorded_at(run)
+    raw_items: list[Any] = []
+    if redis is not None:
+        try:
+            raw_items = list(
+                await redis.lrange(redis_metrics_series_key(run_id), 0, -1) or []
+            )
+        except Exception as exc:  # noqa: BLE001 —— 指标旁路，绝不阻断详情查询
+            logger.warning(
+                "metrics_series_unavailable run_id=%s error=%s",
+                run_id,
+                type(exc).__name__,
+            )
+            raw_items = []
+
+    points: list[ExecutionMetricPoint] = []
+    for raw in raw_items[-_MAX_METRICS_SERIES_POINTS:]:
+        payload = _decode_metric_payload(raw)
+        if payload is None:
+            continue
+        point = execution_metric_point_view(
+            payload,
+            recorded_at=_recorded_at(payload.get("recorded_at"), fallback_at),
+        )
+        if point is not None:
+            points.append(point)
+    if points:
+        return points
+
+    fallback = execution_metric_point_view(
+        {
+            "elapsed_seconds": _elapsed_seconds(run),
+            "read_rows": getattr(run, "read_rows", 0),
+            "valid_write_rows": getattr(run, "valid_write_rows", 0),
+            "error_redirect_rows": getattr(run, "error_redirect_rows", 0),
+            "write_bytes": getattr(run, "write_bytes", 0),
+            "avg_throughput_rps": getattr(run, "avg_throughput_rps", None),
+            "rejection_rate": getattr(run, "rejection_rate", None),
+            "amplification_ratio": getattr(run, "amplification_ratio", None),
+        },
+        recorded_at=fallback_at,
+    )
+    return [fallback] if fallback is not None else []

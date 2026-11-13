@@ -64,6 +64,7 @@ class FakeRedis:
     def __init__(self) -> None:
         self.store: dict[str, Any] = {}
         self.hashes: dict[str, dict[str, Any]] = {}
+        self.lists: dict[str, list[Any]] = {}
         self.set_calls: list[tuple[str, Any, bool, int | None]] = []
 
     async def set(
@@ -86,6 +87,8 @@ class FakeRedis:
         return int(key in self.store)
 
     async def delete(self, key: str) -> int:
+        self.lists.pop(key, None)
+        self.hashes.pop(key, None)
         return int(self.store.pop(key, None) is not None)
 
     async def hset(self, key: str, mapping: Mapping[str, Any]) -> int:
@@ -98,6 +101,34 @@ class FakeRedis:
 
     async def hgetall(self, key: str) -> dict[str, Any]:
         return dict(self.hashes.get(key, {}))
+
+    # ------------------------------------------------------------- List 语义
+    async def rpush(self, key: str, *values: Any) -> int:
+        bucket = self.lists.setdefault(key, [])
+        bucket.extend(values)
+        return len(bucket)
+
+    async def lrange(self, key: str, start: int, end: int) -> list[Any]:
+        bucket = list(self.lists.get(key, []))
+        if not bucket:
+            return []
+        # 复刻 Redis 负索引语义（-1 表示最后一个元素）。
+        length = len(bucket)
+        begin = start if start >= 0 else max(length + start, 0)
+        stop = end if end >= 0 else length + end
+        if stop < begin:
+            return []
+        return bucket[begin : stop + 1]
+
+    async def ltrim(self, key: str, start: int, end: int) -> Any:
+        bucket = self.lists.get(key)
+        if not bucket:
+            return True
+        length = len(bucket)
+        begin = start if start >= 0 else max(length + start, 0)
+        stop = end if end >= 0 else length + end
+        self.lists[key] = bucket[begin : stop + 1] if stop >= begin else []
+        return True
 
 
 # ===========================================================================

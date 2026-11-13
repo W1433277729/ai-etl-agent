@@ -104,11 +104,13 @@ export interface ExecutionDetailResponse {
   run: ExecutionRun
   quality_report: QualityReport | null
   root_cause_diagnosis: RootCauseDiagnosis | null
-  target_table_row_count: number
-  shadow_table_row_count: number
-  error_table_row_count: number
-  metrics_series?: ExecutionMetricPoint[]
-  realtime_metrics?: ExecutionMetricPoint[]
+  target_table_row_count: number | null
+  shadow_table_row_count: number | null
+  error_table_row_count: number | null
+  /** 最新累计指标快照（Redis Hash `etl:run:{run_id}:metrics` 或 execution_runs 行）。 */
+  live_metrics?: Record<string, number> | null
+  /** 真实 micro-batch 采样序列（Redis List `etl:run:{run_id}:series`，后端已降级兜底）。 */
+  metrics_series: ExecutionMetricPoint[]
 }
 
 export interface ExecutionListResponse {
@@ -116,12 +118,27 @@ export interface ExecutionListResponse {
   total: number
 }
 
+/**
+ * 中断 / 回滚动作的响应。
+ *
+ * 后端两个端点返回的字段是超集关系：
+ * - `POST /executions/{run_id}/abort` -> `AbortExecutionResponse`
+ * - `POST /executions/{run_id}/rollback` -> `RollbackExecutionResponse`
+ * 这里按并集建模，未返回的字段为 `undefined`。
+ */
 export interface ExecutionActionResponse {
-  run?: ExecutionRun
-  message?: string
-  status?: ExecutionStatus
-  rolled_back?: boolean
-  aborted?: boolean
+  run: ExecutionRun
+  ledger_hash: string | null
+  quality_report?: QualityReport | null
+  root_cause_diagnosis?: RootCauseDiagnosis | null
+  swap_executed?: boolean
+  capability_jti?: string
+  cleaned_shadow_rows?: number
+  shadow_rows_before?: number | null
+  shadow_rows_after?: number | null
+  target_rows_before?: number | null
+  target_rows_after?: number | null
+  target_intact?: boolean
 }
 
 export const ACTIVE_EXECUTION_STATUSES: ReadonlySet<ExecutionStatus> = new Set([

@@ -1753,6 +1753,16 @@ def test_executions_api_routes_and_governance(workdir: Path) -> None:
     assert detail_body["error_table_row_count"] == 5
     assert detail_body["live_metrics"]["rejection_rate"] > 0
 
+    # 实时指标序列：必须是 Worker 真实微批采样（Redis List）或 execution_runs
+    # 累计值兜底，绝不允许为空、也绝不允许伪造吞吐趋势。
+    series = detail_body["metrics_series"]
+    assert isinstance(series, list) and len(series) >= 1
+    assert series[-1]["read_rows"] == 190
+    assert series[-1]["valid_write_rows"] == 185
+    assert series[-1]["error_redirect_rows"] == 5
+    assert series[-1]["rejection_rate"] == pytest.approx(5 / 190, abs=1e-6)
+    assert series[-1]["recorded_at"]
+
     missing = client.get(f"/api/v1/executions/{uuid.uuid4()}")
     assert missing.status_code == 404
     assert missing.json()["error_code"] == "EXECUTION_RUN_NOT_FOUND"
@@ -1989,3 +1999,98 @@ async def test_seatunnel_rest_v2_v1_adaptive_fallback() -> None:
         )
         assert await strict.detect_mode() is ExecutionMode.ZETA_REST
         await strict.aclose()
+
+
+# ===========================================================================
+# 运行中心实时指标序列（Redis List 采样 + 行级累计值兜底）
+# ===========================================================================
+async def test_execution_metrics_series_round_trip_and_fallback() -> None:
+    """吞吐曲线数据源：真实微批采样优先，Redis 故障/无采样时退化但绝不伪造。"""
+    import uuid as _uuid
+    from types import SimpleNamespace
+
+    from app.api.v1.executions import _load_metrics_series
+    from app.core.redis_client import (
+        clear_redis_client_cache,
+        redis_metrics_series_key,
+        redis_metrics_snapshot_key,
+        validate_redis_url,
+    )
+    from app.worker.seatunnel_client import BatchMetricsSnapshot
+    from app.worker.tasks import build_redis_metrics_sink
+    from support_fakes import FakeRedis
+
+    run_id = _uuid.uuid4()
+    redis = FakeRedis()
+    sink = build_redis_metrics_sink(redis)
+
+    first = BatchMetricsSnapshot(
+        read_rows=50,
+        valid_write_rows=48,
+        error_redirect_rows=2,
+        write_bytes=2048,
+        elapsed_seconds=2.0,
+        rejection_rate=0.04,
+        amplification_ratio=1.0,
+    )
+    second = BatchMetricsSnapshot(
+        read_rows=100,
+        valid_write_rows=95,
+        error_redirect_rows=5,
+        write_bytes=4096,
+        elapsed_seconds=4.0,
+        rejection_rate=0.05,
+        amplification_ratio=1.0,
+    )
+    await sink(run_id, first)
+    await sink(run_id, second)
+
+    # 最新快照仍写入 Hash（运行中心 live_metrics 的既有契约）
+    assert (await redis.hgetall(redis_metrics_snapshot_key(run_id)))["read_rows"] == 100
+    # 历史采样按时间顺序写入 List
+    assert len(await redis.lrange(redis_metrics_series_key(run_id), 0, -1)) == 2
+
+    run = SimpleNamespace(
+        id=run_id,
+        started_at=None,
+        finished_at=None,
+        updated_at=None,
+        created_at=None,
+        read_rows=100,
+        valid_write_rows=95,
+        error_redirect_rows=5,
+        write_bytes=4096,
+        avg_throughput_rps=25.0,
+        rejection_rate=0.05,
+        amplification_ratio=1.0,
+    )
+    points = await _load_metrics_series(redis, run)
+    assert [point.read_rows for point in points] == [50, 100]
+    assert points[-1].avg_throughput_rps == pytest.approx(25.0)
+    assert points[-1].rejection_rate == pytest.approx(0.05)
+
+    # Redis 未注入 / 无采样：退化为 execution_runs 行上真实累计指标（单点）
+    fallback = await _load_metrics_series(None, run)
+    assert len(fallback) == 1
+    assert fallback[0].read_rows == 100
+    assert fallback[0].avg_throughput_rps == pytest.approx(25.0)
+
+    # Redis 故障：旁路降级，详情接口仍返回兜底点而不是 500
+    class _BrokenRedis:
+        async def lrange(self, *_args: object, **_kwargs: object) -> list[object]:
+            raise RuntimeError("redis down")
+
+    degraded = await _load_metrics_series(_BrokenRedis(), run)
+    assert len(degraded) == 1
+    assert degraded[0].read_rows == 100
+
+    # Redis URL 校验：非法 scheme 失败关闭，且异常 detail 绝不回显凭据。
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as invalid:
+        validate_redis_url("http://:secret@redis:6379/0")
+    assert invalid.value.status_code == 503
+    assert invalid.value.detail == "REDIS_CLIENT_UNAVAILABLE"
+    assert "secret" not in str(invalid.value.detail)
+
+    clear_redis_client_cache()

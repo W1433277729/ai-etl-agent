@@ -999,7 +999,8 @@ def test_etl_graph_state_contract() -> None:
     )
 
     assert set(STATE_REQUIRED_KEYS) <= set(state)
-    assert state["workflow_status"] is ConversationWorkflowStatusEnum.RUNNING
+    # Checkpoint 只允许 JSON/msgpack 可往返的字符串值，不得写入自定义 Enum 实例。
+    assert state["workflow_status"] == ConversationWorkflowStatusEnum.RUNNING.value
     assert state["intent_summary"] == "订单宽表同步"
     assert state["missing_slots"] == []
     assert state["clarification_questions"] == []

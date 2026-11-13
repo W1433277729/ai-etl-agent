@@ -29,12 +29,14 @@ __all__ = [
     "AbortExecutionResponse",
     "ExecutionDetailResponse",
     "ExecutionListResponse",
+    "ExecutionMetricPoint",
     "ExecutionRunSchema",
     "QualityReportSchema",
     "RollbackExecutionRequest",
     "RollbackExecutionResponse",
     "RootCauseDiagnosisSchema",
     "TableRowCounts",
+    "execution_metric_point_view",
     "execution_run_view",
     "quality_report_view",
     "root_cause_diagnosis_view",
@@ -142,8 +144,32 @@ class TableRowCounts(BaseModel):
     error_table_row_count: int | None = Field(default=None, ge=0)
 
 
+class ExecutionMetricPoint(BaseModel):
+    """一个 micro-batch 的实时指标采样点（运行中心吞吐曲线数据源）。
+
+    数据来源优先级：
+    1. Worker 写入 Redis List ``etl:run:{run_id}:series`` 的真实历史采样（``RPUSH`` 上限
+       200 点，TTL 1 小时）；
+    2. Redis 不可用或序列为空时，退化为 ``execution_runs`` 行上已落库的累计指标
+       （单点，``recorded_at`` 取 ``finished_at`` / ``updated_at``）——绝不用随机数或
+       硬编码曲线伪造吞吐趋势。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    elapsed_seconds: float = Field(default=0.0, ge=0.0)
+    read_rows: int = Field(default=0, ge=0)
+    valid_write_rows: int = Field(default=0, ge=0)
+    error_redirect_rows: int = Field(default=0, ge=0)
+    write_bytes: int = Field(default=0, ge=0)
+    avg_throughput_rps: float | None = Field(default=None, ge=0.0)
+    rejection_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    amplification_ratio: float | None = Field(default=None, ge=0.0)
+    recorded_at: datetime
+
+
 class ExecutionDetailResponse(BaseModel):
-    """运行详情：运行实例 + 质量报告 + 根因诊断 + 三张表实时行数。"""
+    """运行详情：运行实例 + 质量报告 + 根因诊断 + 三张表实时行数 + 实时指标序列。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -154,6 +180,7 @@ class ExecutionDetailResponse(BaseModel):
     shadow_table_row_count: int | None = Field(default=None, ge=0)
     error_table_row_count: int | None = Field(default=None, ge=0)
     live_metrics: dict[str, float] | None = None
+    metrics_series: list[ExecutionMetricPoint] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -300,5 +327,29 @@ def root_cause_diagnosis_view(
         return None
     try:
         return RootCauseDiagnosisSchema.model_validate(payload)
+    except (TypeError, ValueError):
+        return None
+
+
+def execution_metric_point_view(
+    payload: dict[str, Any],
+    *,
+    recorded_at: datetime,
+) -> ExecutionMetricPoint | None:
+    """把一个 Redis 采样点投影为 ``ExecutionMetricPoint``；脏数据直接丢弃。"""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return ExecutionMetricPoint(
+            elapsed_seconds=_as_float(payload.get("elapsed_seconds")) or 0.0,
+            read_rows=_as_int(payload.get("read_rows")),
+            valid_write_rows=_as_int(payload.get("valid_write_rows")),
+            error_redirect_rows=_as_int(payload.get("error_redirect_rows")),
+            write_bytes=_as_int(payload.get("write_bytes")),
+            avg_throughput_rps=_as_float(payload.get("avg_throughput_rps")),
+            rejection_rate=_as_float(payload.get("rejection_rate")),
+            amplification_ratio=_as_float(payload.get("amplification_ratio")),
+            recorded_at=recorded_at,
+        )
     except (TypeError, ValueError):
         return None

@@ -1,0 +1,50 @@
+# =============================================================================
+# SeaTunnel Hazelcast 集群与网络配置（本地单节点靶场）
+#
+# 端口分工（与 deploy/seatunnel/seatunnel.yaml 协同，二者**不得**占用同一端口）：
+#   - Hazelcast 成员/集群通信 + REST API v1（2.3.x 兼容层）：5802
+#   - SeaTunnel REST API v2（3.1.0 控制面唯一入口）      ：5801（见 seatunnel.yaml）
+#
+# 为什么集群端口是 5802：
+#   3.1.0 的 REST API v2 由 seatunnel.engine.http.port 提供（本项目锁定 5801，
+#   docker-compose 映射 5801:5801）。Hazelcast 成员端口不能再复用 5801，
+#   否则同一进程会因端口被占用而启动失败。worker/seatunnel_client 的 V2 路径
+#   始终访问 5801；V1 回退路径仅在镜像切回 2.3.x 时使用（届时把本文件 port
+#   改为 5801 并在 compose 中暴露该端口即可）。
+#
+# 安全约定：本文件不允许出现任何源端/目标端凭据；数据库口令只在 Worker
+# 验签通过后于内存中物化，HOCON 内仅保留 ${SECRET_...} 占位符。
+# =============================================================================
+hazelcast:
+  cluster-name: seatunnel
+  # 单节点靶场不需要多成员发现；auto-increment 关闭以保证端口确定可映射。
+  network:
+    port:
+      auto-increment: false
+      port: 5802
+    rest-api:
+      enabled: true
+      endpoint-groups:
+        CLUSTER_WRITE:
+          enabled: true
+        CLUSTER_READ:
+          enabled: true
+        CLUSTER_DATA:
+          enabled: true
+        DATA:
+          enabled: true
+    join:
+      tcp-ip:
+        enabled: true
+        # 单节点（docker-compose 内为同一容器）自发现即可；多节点集群时
+        # 追加其余 Zeta 成员的主机名。
+        member-list:
+          - localhost
+      multicast:
+        enabled: false
+  properties:
+    # 作业提交与状态轮询在单节点上的重试/线程参数
+    hazelcast.invocation.max.retry.count: 20
+    hazelcast.tcp.join.port.try.count: 30
+    hazelcast.logging.type: log4j2
+    hazelcast.operation.generic.thread.count: 50

@@ -514,7 +514,7 @@ async function refreshExecution(runId: string, silent = false): Promise<void> {
 }
 
 function appendHistory(detail: ExecutionDetailResponse): void {
-  const series = detail.metrics_series ?? detail.realtime_metrics
+  const series = detail.metrics_series
   if (series && series.length > 0) {
     throughputHistory.value = series.slice(-40).map((point, index) => ({
       label:

@@ -136,7 +136,10 @@ class EtlGraphState(TypedDict, total=False):
 
     # ---- 会话与观测 ----
     messages: Annotated[list[dict[str, Any]], operator.add]
-    workflow_status: ConversationWorkflowStatusEnum
+    # 使用枚举的 ``str`` 值而非枚举实例：LangGraph Checkpoint 走 msgpack 序列化，
+    # 自定义 Enum 属于"未注册类型"（未来版本会直接拒绝反序列化）。写入值字符串
+    # 既能被 JSON/msgpack 无损往返，也保证 ``/resume`` 跨版本恢复不会失败。
+    workflow_status: str
     last_error: str | None
 
 
@@ -191,7 +194,7 @@ def build_initial_state(
         "repair_iteration_count": 0,
         "repair_history": [],
         "messages": [],
-        "workflow_status": ConversationWorkflowStatusEnum.RUNNING,
+        "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
         "last_error": None,
     }
     return state

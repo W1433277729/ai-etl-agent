@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
@@ -47,6 +48,11 @@ from app import models as _models  # noqa: F401  # 注册全部模型，保证�
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import Ed25519KeyManager
 from app.core.database import get_session_factory
+from app.core.redis_client import (
+    REDIS_METRICS_SERIES_TTL_SECONDS,
+    redis_metrics_series_key,
+    redis_metrics_snapshot_key,
+)
 from app.core.secret_provider import (
     SECRET_REDACTION,
     BaseSecretProvider,
@@ -141,6 +147,8 @@ _ENGINE_SECRET_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)\b\s*[=:]\s*[^\s,;]+"
 )
 _REDIS_METRICS_TTL_SECONDS: Final[int] = 3600
+#: 实时指标时间序列最多保留的微批采样点数（LTRIM 上限）。
+_REDIS_METRICS_SERIES_MAX_POINTS: Final[int] = 200
 
 
 # ---------------------------------------------------------------------------
@@ -1344,14 +1352,46 @@ def build_key_manager(settings: Settings) -> Ed25519KeyManager:
 def build_redis_metrics_sink(
     redis: Any,
 ) -> Callable[[uuid.UUID, BatchMetricsSnapshot], Awaitable[None]]:
-    """构造 Redis 实时指标写入器（``HSET`` + ``EXPIRE``）。"""
+    """构造 Redis 实时指标写入器（最新快照 ``HSET`` + 时间序列 ``RPUSH/LTRIM``）。
+
+    双写目的：
+    - ``etl:run:{run_id}:metrics``（Hash）：运行中心读取**最新**累计指标；
+    - ``etl:run:{run_id}:series``（List）：运行中心吞吐曲线的**真实历史采样**
+      （最多保留 ``_REDIS_METRICS_SERIES_MAX_POINTS`` 点，TTL 1 小时）。
+
+    两者都只是旁路缓存；Redis 故障由调用方 ``_publish_metrics`` 吞掉并降级。
+    """
 
     async def sink(run_id: uuid.UUID, snapshot: BatchMetricsSnapshot) -> None:
-        key = f"etl:run:{run_id}:metrics"
+        key = redis_metrics_snapshot_key(run_id)
         await redis.hset(key, mapping=snapshot.to_dict())
         await redis.expire(key, _REDIS_METRICS_TTL_SECONDS)
+        await _append_metrics_series(redis, run_id, snapshot)
 
     return sink
+
+
+async def _append_metrics_series(
+    redis: Any,
+    run_id: uuid.UUID,
+    snapshot: BatchMetricsSnapshot,
+) -> None:
+    """追加一个微批采样点到 Redis List（失败的序列旁路不得影响主链路）。"""
+    payload = dict(snapshot.to_dict())
+    payload["avg_throughput_rps"] = (
+        snapshot.read_rows / snapshot.elapsed_seconds if snapshot.elapsed_seconds > 0 else 0.0
+    )
+    payload["recorded_at"] = datetime.now(UTC).isoformat()
+    series_key = redis_metrics_series_key(run_id)
+    try:
+        await redis.rpush(
+            series_key,
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+        )
+        await redis.ltrim(series_key, -_REDIS_METRICS_SERIES_MAX_POINTS, -1)
+        await redis.expire(series_key, REDIS_METRICS_SERIES_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001 —— 序列旁路缓存
+        logger.warning("redis_metrics_series_append_failed error=%s", type(exc).__name__)
 
 
 def build_datasource_connection_factory(

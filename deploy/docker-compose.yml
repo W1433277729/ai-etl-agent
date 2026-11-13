@@ -151,6 +151,7 @@ services:
       - "${SEATUNNEL_REST_PORT:-5801}:5801"
     volumes:
       - ./seatunnel/seatunnel.yaml:/opt/seatunnel/config/seatunnel.yaml:ro
+      - ./seatunnel/hazelcast.yaml:/opt/seatunnel/config/hazelcast.yaml:ro
       - seatunnel_data:/opt/seatunnel/data
       - seatunnel_logs:/opt/seatunnel/logs
     healthcheck:
