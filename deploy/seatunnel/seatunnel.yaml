@@ -1,0 +1,45 @@
+# =============================================================================
+# SeaTunnel Zeta 3.1.0 引擎配置（本地单节点靶场）
+#
+# 关键点：
+#   seatunnel.engine.http.enable-http = true
+#   seatunnel.engine.http.port        = 5801
+#
+# 这样控制面 worker/seatunnel_client 可以通过 REST API v2 端点
+#   http://seatunnel-zeta:5801/overview
+#   http://seatunnel-zeta:5801/submit-job
+#   http://seatunnel-zeta:5801/job-info/{jobId}
+#   http://seatunnel-zeta:5801/stop-job
+# 提交作业、轮询 metrics 并执行强制 Cancel。
+#
+# 注意：3.x 默认使用 REST API v2；v1 的 /hazelcast/rest/maps/... 已弃用，
+#       T5 的 seatunnel_client 必须使用上述 v2 端点。
+#
+# 注意：本文件由 docker-compose.yml 只读挂载到
+#   /opt/seatunnel/config/seatunnel.yaml
+# 严禁在此处写入任何明文密码或 Token；源端/目标端凭据在 Worker 验签通过后
+# 于内存中物化，HOCON 内只允许 ${SECRET_SOURCE_PASSWORD} 等占位符。
+# =============================================================================
+seatunnel:
+  engine:
+    # 单节点 master_and_worker 场景下保留 1 个备份分片即可
+    backup-count: 1
+    # 任务队列：阻塞队列适合本地单节点靶场，避免依赖外部存储
+    queue-type: blockingqueue
+    # 打印执行信息与作业指标的间隔（秒）
+    print-execution-info-interval: 60
+    print-job-metrics-interval: 60
+    slot-service:
+      # 动态 slot 让单节点按需创建并回收执行槽位
+      dynamic-slot: true
+    checkpoint:
+      # 10 秒一次 checkpoint，保证中断/回滚时可恢复
+      interval: 10000
+      timeout: 60000
+    http:
+      # 开启 Zeta HTTP REST API（控制面提交作业与拉取 metrics 的唯一入口）
+      enable-http: true
+      port: 5801
+      # 端口被占用时按 range 探测，避免容器重启后偶发端口冲突
+      enable-dynamic-port: true
+      port-range: 100

@@ -1,0 +1,150 @@
+# =============================================================================
+# 2.8 生产级 ETL-Agent 数据集成平台 —— Git 忽略规则
+#
+# 原则：
+#   1. 源码 / 迁移脚本 / 种子 SQL / SeaTunnel 配置 / 依赖锁文件必须入库；
+#   2. 本机环境（虚拟环境、缓存、IDE）、构建产物、测试临时文件、密钥文件严禁入库；
+#   3. 需要入库的模板文件（deploy/.env.example）通过 ! 规则显式放行。
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# 1. 密钥与环境变量（严禁入库，仅保留 .env.example 模板）
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+secrets/
+secret/
+
+# ---------------------------------------------------------------------------
+# 2. Python 虚拟环境与解释器产物
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.test-venv/
+.uv-cache/
+.deps-probe/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.pyo
+.eggs/
+*.egg
+*.egg-info/
+build/
+dist/
+wheels/
+pip-wheel-metadata/
+site-packages/
+
+# ---------------------------------------------------------------------------
+# 3. 测试 / 类型检查 / 覆盖率产物
+# ---------------------------------------------------------------------------
+.pytest_cache/
+.pytest-artifacts/
+pytest-cache-files-*/
+.mypy_cache/
+.pyright/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+junit*.xml
+nosetests.xml
+*.cover
+
+# ---------------------------------------------------------------------------
+# 4. 前端（Vue 3 + Vite）构建与依赖产物
+# ---------------------------------------------------------------------------
+node_modules/
+.pnpm-store/
+.yarn/cache/
+.yarn/install-state.gz
+.vite/
+dist/
+dist-ssr/
+frontend/dist/
+*.local
+*.tsbuildinfo
+.eslintcache
+stylelintcache
+coverage/
+playwright-report/
+test-results/
+blob-report/
+pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ---------------------------------------------------------------------------
+# 5. 日志、运行时状态与本地数据文件
+# ---------------------------------------------------------------------------
+*.log
+logs/
+*.pid
+*.pid.lock
+*.seed
+*.hprof
+*.db
+*.sqlite
+*.sqlite3
+deploy/data/
+deploy/logs/
+deploy/docker-compose.override.yml
+docker-compose.override.yml
+
+# ---------------------------------------------------------------------------
+# 6. IDE / 编辑器（项目不共享个人 IDE 配置）
+# ---------------------------------------------------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.eclim/
+*.swp
+*.swo
+*~
+
+# ---------------------------------------------------------------------------
+# 7. 操作系统与临时文件
+# ---------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.bak
+*.orig
+*.rej
+*.tmp
+tmp/
+.cache/
+
+# ---------------------------------------------------------------------------
+# 8. 本地覆盖率 / 评测临时报告（Benchmark 正式报告由代码生成，不入库）
+# ---------------------------------------------------------------------------
+benchmark-report/
+benchmark-reports/
+reports/

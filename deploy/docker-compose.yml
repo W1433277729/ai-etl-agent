@@ -1,0 +1,182 @@
+# =============================================================================
+# 2.8 生产级 ETL-Agent 数据集成平台 —— 本地可运行靶场编排
+#
+# 拓扑：
+#   control-pg     : 控制面元数据库（Harness / 审批 / 证据账本 / 流程版本）
+#   target-dw-pg   : 目标端数仓（Doris 兼容仿真，独立实例，物理隔离）
+#   source-mysql   : 源端 OLTP（场景 1 用户订单 / 场景 2 访问日志）
+#   redis          : Replay Guard 原子拦截 + 实时指标缓存 + Pub/Sub
+#   seatunnel-zeta : 数据面引擎（SeaTunnel Zeta 3.1.0 单节点，REST API v2，端口 5801）
+#
+# 所有密钥均通过 .env（参考 .env.example）注入，严禁把真实密码写入本文件。
+# 启动：docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+# =============================================================================
+
+name: etl-agent-platform
+
+services:
+  # ---------------------------------------------------------------------------
+  # 控制面 PostgreSQL：18 张核心表由 Alembic 迁移创建，本容器只负责扩展初始化
+  # ---------------------------------------------------------------------------
+  control-pg:
+    image: postgres:16-alpine
+    container_name: etl-control-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${CONTROL_PG_DB:-control_db}
+      POSTGRES_USER: ${CONTROL_PG_USER:-etl_control}
+      POSTGRES_PASSWORD: ${CONTROL_PG_PASSWORD:-etl_control_dev_password}
+      PGDATA: /var/lib/postgresql/data/pgdata
+      TZ: UTC
+    ports:
+      - "${CONTROL_PG_PORT:-5432}:5432"
+    volumes:
+      - control_pg_data:/var/lib/postgresql/data
+      - ./init_sql/01_control_db_init.sql:/docker-entrypoint-initdb.d/01_control_db_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+    networks:
+      - etl-net
+
+  # ---------------------------------------------------------------------------
+  # 目标端数仓 PostgreSQL：仿真 Doris，承载正式表 / 影子表 / 错误分流表
+  # 与控制面物理隔离，端口 5433（容器内 5432）
+  # ---------------------------------------------------------------------------
+  target-dw-pg:
+    image: postgres:16-alpine
+    container_name: etl-target-dw-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${TARGET_PG_DB:-dw_olap}
+      POSTGRES_USER: ${TARGET_PG_USER:-dw_user}
+      POSTGRES_PASSWORD: ${TARGET_PG_PASSWORD:-dw_user_dev_password}
+      PGDATA: /var/lib/postgresql/data/pgdata
+      TZ: UTC
+    ports:
+      - "${TARGET_PG_PORT:-5433}:5432"
+    volumes:
+      - target_dw_data:/var/lib/postgresql/data
+      - ./init_sql/03_target_dw_init.sql:/docker-entrypoint-initdb.d/03_target_dw_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+    networks:
+      - etl-net
+
+  # ---------------------------------------------------------------------------
+  # 源端 MySQL：shop_oltp 库，初始化脚本自动灌入双场景种子数据
+  # ---------------------------------------------------------------------------
+  source-mysql:
+    image: mysql:8.0
+    container_name: etl-source-mysql
+    restart: unless-stopped
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--default-authentication-plugin=mysql_native_password"
+      - "--max-connections=200"
+      - "--default-time-zone=+00:00"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-mysql_root_dev_password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-shop_oltp}
+      MYSQL_USER: ${MYSQL_USER:-etl_reader}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-etl_reader_dev_password}
+      TZ: UTC
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./init_sql/02_source_mysql_seed.sql:/docker-entrypoint-initdb.d/02_source_mysql_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$${MYSQL_ROOT_PASSWORD}\" mysqladmin ping -h 127.0.0.1 -u root --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - etl-net
+
+  # ---------------------------------------------------------------------------
+  # Redis：Capability Token Replay Guard（SET NX EX）+ 实时指标 + 事件广播
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: etl-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--appendfsync"
+      - "everysec"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:-redis_dev_password}"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-redis_dev_password}
+      TZ: UTC
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - etl-net
+
+  # ---------------------------------------------------------------------------
+  # 数据面引擎 SeaTunnel Zeta 3.1.0：单节点 master_and_worker，HTTP REST API v2，端口 5801
+  # 官方镜像未定义 ENTRYPOINT/CMD，必须显式传入集群启动脚本
+  # ---------------------------------------------------------------------------
+  seatunnel-zeta:
+    image: apache/seatunnel:3.1.0
+    container_name: etl-seatunnel-zeta
+    restart: unless-stopped
+    working_dir: /opt/seatunnel
+    command: ["/bin/bash", "/opt/seatunnel/bin/seatunnel-cluster.sh"]
+    environment:
+      TZ: UTC
+      SEATUNNEL_HOME: /opt/seatunnel
+    ports:
+      - "${SEATUNNEL_REST_PORT:-5801}:5801"
+    volumes:
+      - ./seatunnel/seatunnel.yaml:/opt/seatunnel/config/seatunnel.yaml:ro
+      - seatunnel_data:/opt/seatunnel/data
+      - seatunnel_logs:/opt/seatunnel/logs
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5801'"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      - etl-net
+
+volumes:
+  control_pg_data:
+    name: etl_control_pg_data
+  target_dw_data:
+    name: etl_target_dw_data
+  mysql_data:
+    name: etl_mysql_data
+  redis_data:
+    name: etl_redis_data
+  seatunnel_data:
+    name: etl_seatunnel_data
+  seatunnel_logs:
+    name: etl_seatunnel_logs
+
+networks:
+  etl-net:
+    name: etl-agent-net
+    driver: bridge

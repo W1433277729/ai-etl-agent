@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "etl-agent-backend"
+version = "0.1.0"
+description = "2.8 生产级 ETL-Agent 数据集成平台 —— 控制面后端"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.111",
+    "uvicorn[standard]>=0.30",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "asyncpg>=0.29",
+    "alembic>=1.13",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.2",
+    "cryptography>=42.0",
+    "pyjwt>=2.8",
+    "pyhocon>=0.3.60",
+    "sqlglot>=23.0",
+    "langgraph>=0.2",
+    "langgraph-checkpoint-postgres>=2.0",
+    "langchain-core>=0.2",
+    "celery>=5.4",
+    "redis>=5.0",
+    "httpx>=0.27",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=5.0",
+    "ruff>=0.5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+# -----------------------------------------------------------------------------
+# pytest：统一从 backend/ 作为 rootdir，把 backend 加入 sys.path，
+# 保证 `import app.core.crypto_canonical` 在任意工作目录下都可解析。
+# -----------------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+# 本地/沙箱环境下 pytest 原子缓存目录可能被文件策略拦截，禁用缓存插件以保证输出干净；
+# 需要 --lf 等能力时可在受信任的开发机上移除 -p no:cacheprovider。
+addopts = "-ra --strict-markers --strict-config -p no:cacheprovider"
+
+# -----------------------------------------------------------------------------
+# ruff：生产级静态检查
+# -----------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["app", "tests"]
+# pytest 缓存/临时目录属于构建产物，不参与静态检查
+extend-exclude = [".pytest_cache", "pytest-cache-files-*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试中的断言与假凭据是正常写法
+"tests/*" = ["S101", "S105", "S106"]
+# 开发默认值仅为占位符，生产环境由 model_validator 强制校验
+"app/core/config.py" = ["S104", "S105", "S106"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.ruff.format]
+quote-style = "double"

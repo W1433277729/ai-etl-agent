@@ -1,0 +1,96 @@
+"""FastAPI 应用入口：CORS、生命周期、路由装配与统一异常处理。
+
+安全约定：
+- 启动时安装日志明文脱敏过滤器（``install_log_redaction``）；
+- 关闭时释放数据库连接池；
+- 未捕获异常统一返回 ``INTERNAL_SERVER_ERROR``，**绝不把异常原文透出给客户端**；
+- 仅非生产环境开放宽松 CORS，生产环境必须由网关显式配置来源。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.v1.auth import router as auth_router
+from app.api.v1.datasources import router as datasources_router
+from app.api.v1.overview import router as overview_router
+from app.core.config import Settings, get_settings
+from app.core.database import dispose_engine
+from app.core.secret_provider import install_log_redaction
+
+__all__ = ["app", "create_app"]
+
+logger = logging.getLogger(__name__)
+
+APP_VERSION = "0.1.0"
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    install_log_redaction()
+    logger.info("application_startup name=%s", application.title)
+    try:
+        yield
+    finally:
+        await dispose_engine()
+        logger.info("application_shutdown")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """构造 FastAPI 应用；``settings`` 便于测试注入隔离配置。"""
+    resolved = settings or get_settings()
+
+    application = FastAPI(
+        title=resolved.app_name,
+        version=APP_VERSION,
+        lifespan=_lifespan,
+        docs_url="/docs",
+        redoc_url=None,
+        openapi_url="/openapi.json",
+    )
+
+    if not resolved.is_production:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            # Bearer 令牌走 Authorization 头，不依赖 Cookie，因此关闭 credentials
+            # 以符合 CORS 规范（通配来源 + 携带凭据会被浏览器拒绝）。
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    application.include_router(auth_router)
+    application.include_router(datasources_router)
+    application.include_router(overview_router)
+
+    @application.get("/healthz", tags=["system"], summary="健康检查")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(
+        request: Request,
+        exc: Exception,
+    ) -> JSONResponse:
+        # 只记录路径与异常类型，避免把可能含敏感信息的异常原文写进日志。
+        logger.error(
+            "unhandled_exception path=%s type=%s",
+            request.url.path,
+            exc.__class__.__name__,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "INTERNAL_SERVER_ERROR"},
+        )
+
+    return application
+
+
+app = create_app()
