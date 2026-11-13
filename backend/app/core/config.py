@@ -85,6 +85,15 @@ class Settings(BaseSettings):
     metadata_query_timeout_seconds: int = Field(default=5, ge=1, le=60)
     metadata_sample_limit: int = Field(default=10, ge=1, le=100)
 
+    # -------------------------------------------------- data plane (Phase 5/6)
+    #: SeaTunnel Zeta REST API 根地址；为空时 Worker 直接落到内置 Embedded Runner。
+    seatunnel_rest_url: str | None = None
+    #: REST 请求超时与作业状态轮询间隔（秒）。
+    seatunnel_request_timeout_seconds: float = Field(default=10.0, gt=0)
+    seatunnel_poll_interval_seconds: float = Field(default=0.5, gt=0)
+    #: 嵌入式 Runner 的 micro-batch 行数。
+    worker_batch_size: int = Field(default=50, ge=1, le=100_000)
+
     # ------------------------------------------------------------- validators
     @field_validator(
         "ed25519_private_key_pem",

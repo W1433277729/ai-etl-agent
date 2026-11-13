@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-ssr/
+.vite/
+.npm-cache/
+.tmp/
+*.local
+*.tsbuildinfo
+npm-debug.log*

@@ -70,9 +70,11 @@ ignore = ["B008"]
 
 [tool.ruff.lint.per-file-ignores]
 # 测试中的断言与假凭据是正常写法
-"tests/*" = ["S101", "S105", "S106"]
+"tests/*" = ["S101", "S105", "S106", "S107"]
 # 开发默认值仅为占位符，生产环境由 model_validator 强制校验
 "app/core/config.py" = ["S104", "S105", "S106"]
+# 演示靶场的占位口令（写入 SecretProvider 后只留密文）需要常量注入
+"app/benchmark/demo_scenarios.py" = ["S105", "S106"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]

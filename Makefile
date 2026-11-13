@@ -1,0 +1,105 @@
+# =============================================================================
+# 2.8 生产级 ETL-Agent 数据集成平台 —— 常用一键命令
+#
+# 说明：
+#   - 「控制面」= FastAPI + LangGraph + PostgreSQL（元数据/门禁/审批/令牌/监督）
+#   - 「数据面」= SeaTunnel Zeta（或本地 Embedded Streaming Runner）
+#   - 所有命令都不含明文凭据；密钥通过 deploy/.env 注入（见 deploy/.env.example）
+#
+# 常用目标：
+#   make up            启动本地靶场（control-pg / target-dw-pg / source-mysql / redis / seatunnel-zeta）
+#   make down          停止并清理靶场
+#   make migrate       执行 Alembic 迁移（18 张核心表 + 不可变触发器）
+#   make seed          初始化控制面演示数据（租户 / 五类角色账号 / 数据源 / 元数据）
+#   make seed-demo     一键重置并初始化两大演示业务场景（T6.1）
+#   make test          后端全量回归（pytest backend/tests）
+#   make benchmark     运行 L0/L1/L2 分层评测（T6.2/T6.3）
+#   make lint          静态检查与格式校验
+# =============================================================================
+
+SHELL := /bin/bash
+COMPOSE := docker compose -f deploy/docker-compose.yml
+PYTHON ?= python
+BACKEND := backend
+PYTEST := $(PYTHON) -m pytest
+API_BASE ?= http://127.0.0.1:8000
+OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
+
+.DEFAULT_GOAL := help
+.PHONY: help up down logs ps migrate seed seed-demo test test-phase5 test-phase6 benchmark lint fmt api worker frontend-build clean
+
+help: ## 显示所有可用命令
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+# ---------------------------------------------------------------------------
+# 靶场
+# ---------------------------------------------------------------------------
+up: ## 启动本地 Docker 靶场（后台）
+	$(COMPOSE) up -d
+	@echo "控制面 API: $(API_BASE)  |  SeaTunnel Zeta REST: http://127.0.0.1:5801/overview"
+
+down: ## 停止并删除靶场容器（保留数据卷）
+	$(COMPOSE) down
+
+logs: ## 查看靶场日志
+	$(COMPOSE) logs -f --tail=200
+
+ps: ## 查看靶场容器状态
+	$(COMPOSE) ps
+
+# ---------------------------------------------------------------------------
+# 控制面
+# ---------------------------------------------------------------------------
+migrate: ## 执行 Alembic 迁移到最新版本
+	cd $(BACKEND) && $(PYTHON) -m alembic upgrade head
+
+seed: ## 初始化演示数据（数据源 / 元数据 / 测试账号 / 两大场景冻结版本）
+	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/seed-demo-environment" \
+		-H "Authorization: Bearer $(OPERATOR_TOKEN)" \
+		-H "Content-Type: application/json" -d '{}' | $(PYTHON) -m json.tool
+
+seed-demo: seed ## 一键重置并初始化两大演示业务场景（T6.1，别名）
+
+# ---------------------------------------------------------------------------
+# 服务
+# ---------------------------------------------------------------------------
+api: ## 启动控制面 API（开发模式，热重载）
+	cd $(BACKEND) && $(PYTHON) -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+worker: ## 启动 Celery Worker（数据面执行队列）
+	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
+		--loglevel=INFO --concurrency=2 -Q etl_agent,etl_agent_data_plane
+
+beat: ## 启动 Celery Beat（Outbox Relay 每 5 秒投递）
+	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app beat --loglevel=INFO
+
+frontend-build: ## 前端生产构建
+	cd frontend && npm install && npm run build
+
+# ---------------------------------------------------------------------------
+# 质量门禁
+# ---------------------------------------------------------------------------
+test: ## 后端全量回归（Phase 1 ~ Phase 6）
+	cd $(BACKEND) && $(PYTEST) tests -v
+
+test-phase5: ## 数据面执行与运行时监督（T5.1 ~ T5.4）
+	cd $(BACKEND) && $(PYTEST) tests/test_phase5_execution_supervision.py -v
+
+test-phase6: ## 双场景端到端闭环 + 分层评测（T6.1 ~ T6.3）
+	cd $(BACKEND) && $(PYTEST) tests/test_phase6_e2e_scenarios.py -v
+
+benchmark: ## 运行 L0/L1/L2 分层评测（需要 SECURITY_APPROVER 或 AUDITOR 令牌）
+	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/run" \
+		-H "Authorization: Bearer $(OPERATOR_TOKEN)" \
+		-H "Content-Type: application/json" -d '{}' | $(PYTHON) -m json.tool
+
+lint: ## 静态检查（ruff）
+	cd $(BACKEND) && $(PYTHON) -m ruff check app tests
+
+fmt: ## 自动格式化（ruff）
+	cd $(BACKEND) && $(PYTHON) -m ruff format app tests
+
+clean: ## 清理本地缓存与构建产物
+	find . -type d -name __pycache__ -prune -exec rm -rf {} +
+	rm -rf $(BACKEND)/.pytest_cache $(BACKEND)/.ruff_cache $(BACKEND)/tests/.phase5_tmp $(BACKEND)/tests/.phase6_tmp

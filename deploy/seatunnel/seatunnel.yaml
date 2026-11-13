@@ -40,6 +40,6 @@ seatunnel:
       # 开启 Zeta HTTP REST API（控制面提交作业与拉取 metrics 的唯一入口）
       enable-http: true
       port: 5801
-      # 端口被占用时按 range 探测，避免容器重启后偶发端口冲突
-      enable-dynamic-port: true
-      port-range: 100
+      # 严格控制端口：使控制面 Worker 的 V2/V1 REST 自适应探测始终命中同一地址；
+      # 动态端口会让 docker-compose 的 5801 映射在端口冲突时指向错误端口。
+      enable-dynamic-port: false

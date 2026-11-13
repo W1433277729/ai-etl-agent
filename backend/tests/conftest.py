@@ -15,6 +15,11 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+# 让测试可以直接 import 同目录下的测试支撑模块（如 support_fakes）。
+TESTS_ROOT = Path(__file__).resolve().parent
+if str(TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TESTS_ROOT))
+
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.crypto_canonical import AesGcmEnvelope, Ed25519KeyManager  # noqa: E402
 

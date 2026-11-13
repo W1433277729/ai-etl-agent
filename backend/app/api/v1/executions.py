@@ -1,0 +1,615 @@
+"""运行中心 API：运行监控、质量报告、人工中断与受管回滚。
+
+端点（前缀 ``/api/v1/executions``）：
+
+- ``GET /``：查询本租户运行实例列表（流水线名称、版本 SHA256、状态、吞吐率、拒绝率）；
+- ``GET /{run_id}``：运行详情（``QualityReport`` + ``RootCauseDiagnosis`` + 正式表/
+  影子表/错误表实时行数）；
+- ``POST /{run_id}/abort``：``OPERATOR`` 紧急中断（取消真实引擎作业并落硬中断证据）；
+- ``POST /{run_id}/rollback``：``OPERATOR`` 受管回滚——经 ``ToolBroker`` 签发并核销
+  ``seatunnel.rollback_pipeline`` 单次 Capability Token 后清理影子表脏数据。
+
+架构红线（``Agent.md`` 第 1 条）：本模块**绝不搬运业务全量表数据**。所有写操作都通过
+``app.worker.tasks`` 的受管工作流执行；行数统计走只读、带 ``statement_timeout`` 的
+有界计数端口（``TableRowCounter``），不可用时返回 ``null`` 而不是虚构数字。
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import Settings, get_settings
+from app.core.database import get_db
+from app.core.secret_provider import (
+    SqlAlchemySecretReferenceRepository,
+    create_secret_provider,
+)
+from app.core.security import UserContext, get_current_user
+from app.harness.capability_issuer import (
+    CapabilityVerifier,
+    get_capability_verifier,
+)
+from app.harness.evidence_ledger import (
+    EvidenceLedgerService,
+    get_evidence_ledger_service,
+)
+from app.harness.tool_broker import (
+    ToolBroker,
+    get_redis_client,
+    get_tool_broker,
+)
+from app.models.enums import (
+    DataSourceTypeEnum,
+    ExecutionStatusEnum,
+    RoleEnum,
+)
+from app.schemas.execution import (
+    AbortExecutionRequest,
+    AbortExecutionResponse,
+    ExecutionDetailResponse,
+    ExecutionListResponse,
+    RollbackExecutionRequest,
+    RollbackExecutionResponse,
+    execution_run_view,
+    quality_report_view,
+    root_cause_diagnosis_view,
+)
+from app.worker.seatunnel_client import (
+    SeaTunnelZetaClient,
+    quote_relation,
+)
+from app.worker.tasks import (
+    ExecutionStore,
+    ExecutionWorkflowError,
+    SqlAlchemyExecutionStore,
+    WorkerContext,
+    abort_execution_workflow,
+    build_datasource_connection_factory,
+    build_redis_metrics_sink,
+    issue_rollback_capability,
+    rollback_execution_workflow,
+)
+
+__all__ = [
+    "PostgresTableRowCounter",
+    "TableRowCounter",
+    "execution_table_row_counter",
+    "get_execution_store",
+    "get_worker_context",
+    "router",
+]
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/executions", tags=["executions"])
+
+ROLLBACK_CAPABILITY_ISSUED = "ROLLBACK_CAPABILITY_ISSUED"
+ROLLBACKABLE = frozenset(
+    {ExecutionStatusEnum.ABORTED_BY_SUPERVISOR, ExecutionStatusEnum.FAILED_ENGINE}
+)
+ABORTABLE = frozenset(
+    {
+        ExecutionStatusEnum.QUEUED,
+        ExecutionStatusEnum.STARTING,
+        ExecutionStatusEnum.RUNNING_SHADOW,
+        ExecutionStatusEnum.VERIFYING_QUALITY,
+    }
+)
+
+# 结构化错误码 -> 人类可读消息（绝不包含任何敏感信息）
+_ERROR_MESSAGES: Mapping[str, str] = {
+    "EXECUTION_RUN_NOT_FOUND": "运行实例不存在或不属于当前租户。",
+    "EXECUTION_NOT_ROLLBACKABLE": "当前运行状态不允许受管回滚（仅硬中断/引擎失败可回滚）。",
+    "EXECUTION_NOT_ABORTABLE": "当前运行状态不允许人工中断（已发布或已回滚）。",
+    "EXECUTION_NOT_QUEUED": "运行实例已被 Worker 认领，禁止重复执行。",
+    "RBAC_OPERATOR_ROLE_REQUIRED": "仅系统操作员（Operator）可以中断或回滚运行。",
+    "ROLLBACK_CAPABILITY_REQUIRED": "受管回滚必须持有 seatunnel.rollback_pipeline 单次令牌。",
+    "SECURITY_REPLAY_ATTACK_BLOCKED": "检测到 Capability Token 重放攻击，已被拦截。",
+    "REPLAY_GUARD_UNAVAILABLE": "Replay Guard 依赖不可用，服务端已失败关闭。",
+    "EXECUTION_SECRET_RESOLUTION_FAILED": "受管凭据解析失败，操作已中止。",
+    "PIPELINE_VERSION_NOT_FOUND": "运行实例引用的不可变制品不存在。",
+    "PREPARATION_NOT_FOUND": "运行实例引用的准备单不存在。",
+}
+
+_NOT_FOUND_CODES = frozenset(
+    {"EXECUTION_RUN_NOT_FOUND", "PIPELINE_VERSION_NOT_FOUND", "PREPARATION_NOT_FOUND"}
+)
+
+
+# ---------------------------------------------------------------------------
+# 数据面行数统计端口（有界只读计数，绝不无界 COUNT(*)）
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class TableRowCounts:
+    """三张表的实时行数；不可用时字段为 ``None``。"""
+
+    target_table_row_count: int | None = None
+    shadow_table_row_count: int | None = None
+    error_table_row_count: int | None = None
+
+    def to_schema(self) -> TableRowCounts:  # pragma: no cover - 名称对称
+        return self
+
+
+class TableRowCounter(Protocol):
+    """运行中心所需的实时行数端口。"""
+
+    async def count_tables(
+        self,
+        *,
+        target_table: str,
+        shadow_table: str,
+        error_table: str,
+        target_ds: Any,
+    ) -> TableRowCounts: ...
+
+
+class PostgresTableRowCounter:
+    """PostgreSQL / Doris 仿真层的只读、带超时的有界行数计数器。
+
+    - 强制 ``readonly=True`` 事务（物理上无法写入业务表）；
+    - ``SET LOCAL statement_timeout`` 限定单次计数时长，杜绝无界 ``COUNT(*)``；
+    - 任何连接/权限异常都返回 ``None``（前端展示为未知），绝不虚构数字。
+    """
+
+    def __init__(self, dsn: str | None, *, timeout_ms: int = 3000) -> None:
+        self._dsn = _normalize_async_dsn(dsn)
+        if timeout_ms <= 0:
+            raise ValueError("timeout_ms 必须为正整数")
+        self._timeout_ms = timeout_ms
+
+    async def count_tables(
+        self,
+        *,
+        target_table: str,
+        shadow_table: str,
+        error_table: str,
+        target_ds: Any,
+    ) -> TableRowCounts:
+        if self._dsn is None or not _is_postgres_family(target_ds):
+            return TableRowCounts()
+        try:
+            connection = await asyncpg.connect(self._dsn, timeout=5)
+        except Exception as exc:  # noqa: BLE001 - 展示层降级，不阻断 API
+            logger.warning("execution_row_counter_connect_failed error=%s", type(exc).__name__)
+            return TableRowCounts()
+        try:
+            async with connection.transaction(readonly=True):
+                await connection.execute(f"SET LOCAL statement_timeout = '{self._timeout_ms}ms'")
+                return TableRowCounts(
+                    target_table_row_count=await self._count(connection, target_table),
+                    shadow_table_row_count=await self._count(connection, shadow_table),
+                    error_table_row_count=await self._count(connection, error_table),
+                )
+        except Exception as exc:  # noqa: BLE001 - 展示层降级
+            logger.warning("execution_row_counter_failed error=%s", type(exc).__name__)
+            return TableRowCounts()
+        finally:
+            await connection.close()
+
+    @staticmethod
+    async def _count(connection: Any, table: str) -> int | None:
+        try:
+            relation = quote_relation(table)  # 逐段白名单校验，杜绝拼接注入
+        except Exception:  # noqa: BLE001 - 非法表名直接视为不可用
+            return None
+        exists = await connection.fetchval("SELECT to_regclass($1)", _relation_key(table))
+        if exists is None:
+            return 0
+        value = await connection.fetchval(f"SELECT COUNT(*) FROM {relation}")  # noqa: S608
+        return int(value) if value is not None else 0
+
+
+def _relation_key(table: str) -> str:
+    """``to_regclass`` 需要的字符串形式（与 ``quote_relation`` 同源校验）。"""
+    quote_relation(table)
+    return table
+
+
+def _normalize_async_dsn(dsn: str | None) -> str | None:
+    if not isinstance(dsn, str) or not dsn.strip():
+        return None
+    normalized = dsn.strip()
+    if normalized.startswith("postgresql+asyncpg://"):
+        return normalized.replace("postgresql+asyncpg://", "postgresql://", 1)
+    return normalized
+
+
+def _is_postgres_family(target_ds: Any) -> bool:
+    ds_type = getattr(target_ds, "ds_type", None)
+    value = getattr(ds_type, "value", ds_type)
+    return str(value) in {
+        DataSourceTypeEnum.POSTGRESQL.value,
+        DataSourceTypeEnum.DORIS.value,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 依赖注入
+# ---------------------------------------------------------------------------
+def get_execution_store(db: AsyncSession = Depends(get_db)) -> ExecutionStore:
+    """生产实现：请求级 ``AsyncSession``（与 Harness 行锁共用同一事务）。"""
+    return SqlAlchemyExecutionStore(db)
+
+
+async def get_worker_context(
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    ledger: EvidenceLedgerService = Depends(get_evidence_ledger_service),
+    verifier: CapabilityVerifier = Depends(get_capability_verifier),
+    redis: Any = Depends(get_redis_client),
+) -> AsyncIterator[WorkerContext]:
+    """按当前请求会话装配 WorkerContext（与 Commit 的令牌密钥保持一致）。"""
+    provider = create_secret_provider(
+        settings,
+        SqlAlchemySecretReferenceRepository(db),
+    )
+    client = SeaTunnelZetaClient(
+        zeta_rest_url=settings.seatunnel_rest_url,
+        request_timeout=settings.seatunnel_request_timeout_seconds,
+        poll_interval=settings.seatunnel_poll_interval_seconds,
+    )
+    try:
+        yield WorkerContext(
+            store=SqlAlchemyExecutionStore(db),
+            verifier=verifier,
+            ledger=ledger,
+            secret_provider=provider,
+            connection_factory=build_datasource_connection_factory(settings),
+            client=client,
+            batch_size=settings.worker_batch_size,
+            metrics_sink=(build_redis_metrics_sink(redis) if redis is not None else None),
+        )
+    finally:
+        await client.aclose()
+        await provider.aclose()
+
+
+def execution_table_row_counter(
+    settings: Settings = Depends(get_settings),
+) -> TableRowCounter:
+    """实时行数计数器（测试可覆盖为文件库计数器）。"""
+    return PostgresTableRowCounter(settings.target_database_url)
+
+
+# ---------------------------------------------------------------------------
+# 结构化错误响应
+# ---------------------------------------------------------------------------
+def _error_response(exc: HTTPException) -> JSONResponse:
+    error_code = exc.detail if isinstance(exc.detail, str) else "EXECUTION_REQUEST_REJECTED"
+    body: dict[str, Any] = {
+        "error_code": error_code,
+        "message": _ERROR_MESSAGES.get(error_code, error_code),
+    }
+    detail_message = getattr(exc, "message", None)
+    if detail_message:
+        body["details"] = [str(detail_message)]
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=body,
+        headers=getattr(exc, "headers", None),
+    )
+
+
+def _structured_errors(func: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await func(*args, **kwargs)
+        except ExecutionWorkflowError as exc:
+            raise _workflow_http_error(exc) from exc
+        except HTTPException as exc:
+            return _error_response(exc)
+
+    return wrapper
+
+
+def _workflow_http_error(exc: ExecutionWorkflowError) -> HTTPException:
+    status_code = (
+        status.HTTP_404_NOT_FOUND if exc.code in _NOT_FOUND_CODES else status.HTTP_409_CONFLICT
+    )
+    http_error = HTTPException(status_code=status_code, detail=exc.code)
+    http_error.message = exc.message  # type: ignore[attr-defined]
+    return http_error
+
+
+def _require_operator(user: UserContext) -> None:
+    if RoleEnum.OPERATOR not in user.roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="RBAC_OPERATOR_ROLE_REQUIRED",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 查询
+# ---------------------------------------------------------------------------
+@router.get(
+    "",
+    response_model=ExecutionListResponse,
+    summary="查询运行实例列表（含流水线名称、版本 SHA256、吞吐率与拒绝率）",
+)
+async def list_executions(
+    status_filter: ExecutionStatusEnum | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+) -> Any:
+    records = await store.list_execution_runs(
+        user.tenant_id,
+        status=status_filter,
+        limit=limit,
+        offset=offset,
+    )
+    items = [await _run_view(store, record) for record in records]
+    total = await store.count_execution_runs(user.tenant_id, status=status_filter)
+    return ExecutionListResponse(items=items, total=int(total))
+
+
+@router.get(
+    "/{run_id}",
+    response_model=ExecutionDetailResponse,
+    summary="查询运行详情（质量报告、根因诊断与三张表实时行数）",
+)
+@_structured_errors
+async def get_execution_detail(
+    run_id: uuid.UUID,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+    counter: TableRowCounter = Depends(execution_table_row_counter),
+) -> Any:
+    run = await store.get_execution_run(run_id)
+    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="EXECUTION_RUN_NOT_FOUND",
+        )
+    version, pipeline = await _load_version_and_pipeline(store, run)
+    target_ds = await _load_target_datasource(store, pipeline)
+    counts = TableRowCounts()
+    if version is not None:
+        plan_payload = dict(getattr(version, "etl_plan_json", {}) or {})
+        target_table = str(plan_payload.get("target_table") or "")
+        shadow_table = str(plan_payload.get("shadow_table") or "")
+        error_table = str(plan_payload.get("error_table") or "")
+        if target_table and shadow_table and error_table:
+            counts = await counter.count_tables(
+                target_table=target_table,
+                shadow_table=shadow_table,
+                error_table=error_table,
+                target_ds=target_ds,
+            )
+    report = await store.get_quality_report(run_id)
+    return ExecutionDetailResponse(
+        run=execution_run_view(
+            run,
+            pipeline_id=getattr(pipeline, "id", None),
+            pipeline_name=getattr(pipeline, "name", None),
+            version_sha256=getattr(version, "version_sha256", None),
+        ),
+        quality_report=quality_report_view(report),
+        root_cause_diagnosis=root_cause_diagnosis_view(
+            getattr(run, "root_cause_diagnosis_json", None)
+        ),
+        target_table_row_count=counts.target_table_row_count,
+        shadow_table_row_count=counts.shadow_table_row_count,
+        error_table_row_count=counts.error_table_row_count,
+        live_metrics=_live_metrics(run),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 人工紧急中断
+# ---------------------------------------------------------------------------
+@router.post(
+    "/{run_id}/abort",
+    response_model=AbortExecutionResponse,
+    summary="OPERATOR 紧急中断正在运行的作业（硬中断并落证据）",
+)
+@_structured_errors
+async def abort_execution(
+    run_id: uuid.UUID,
+    payload: AbortExecutionRequest,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+    context: WorkerContext = Depends(get_worker_context),
+) -> Any:
+    _require_operator(user)
+    run = await store.get_execution_run(run_id)
+    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="EXECUTION_RUN_NOT_FOUND",
+        )
+    if _status_of(run) not in ABORTABLE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="EXECUTION_NOT_ABORTABLE",
+        )
+    outcome = await abort_execution_workflow(
+        run_id,
+        operator_id=user.user_id,
+        tenant_id=user.tenant_id,
+        reason=payload.reason,
+        context=context,
+    )
+    refreshed = await store.get_execution_run(run_id)
+    version, pipeline = await _load_version_and_pipeline(store, refreshed)
+    report = await store.get_quality_report(run_id)
+    return AbortExecutionResponse(
+        run=execution_run_view(
+            refreshed,
+            pipeline_id=getattr(pipeline, "id", None),
+            pipeline_name=getattr(pipeline, "name", None),
+            version_sha256=getattr(version, "version_sha256", None),
+        ),
+        ledger_hash=outcome.ledger_hash,
+        quality_report=quality_report_view(report),
+        root_cause_diagnosis=root_cause_diagnosis_view(
+            getattr(refreshed, "root_cause_diagnosis_json", None)
+        ),
+        swap_executed=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 受管回滚
+# ---------------------------------------------------------------------------
+@router.post(
+    "/{run_id}/rollback",
+    response_model=RollbackExecutionResponse,
+    summary="OPERATOR 受管回滚：签发单次令牌并清理影子表脏数据",
+)
+@_structured_errors
+async def rollback_execution(
+    run_id: uuid.UUID,
+    payload: RollbackExecutionRequest | None = None,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+    context: WorkerContext = Depends(get_worker_context),
+    broker: ToolBroker = Depends(get_tool_broker),
+    redis: Any = Depends(get_redis_client),
+) -> Any:
+    _require_operator(user)
+    run = await store.get_execution_run(run_id)
+    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="EXECUTION_RUN_NOT_FOUND",
+        )
+    if _status_of(run) not in ROLLBACKABLE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="EXECUTION_NOT_ROLLBACKABLE",
+        )
+    version, pipeline = await _load_version_and_pipeline(store, run)
+    if version is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PIPELINE_VERSION_NOT_FOUND",
+        )
+    preparation = await store.get_preparation(run.preparation_id)
+    if preparation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PREPARATION_NOT_FOUND",
+        )
+
+    token, claims = await _issue_rollback_capability(
+        broker,
+        redis,
+        store,
+        run=run,
+        version=version,
+        preparation=preparation,
+        user=user,
+    )
+    outcome = await rollback_execution_workflow(
+        run_id,
+        user.user_id,
+        token,
+        context=context,
+    )
+    refreshed = await store.get_execution_run(run_id)
+    details = dict(outcome.details or {})
+    return RollbackExecutionResponse(
+        run=execution_run_view(
+            refreshed,
+            pipeline_id=getattr(pipeline, "id", None),
+            pipeline_name=getattr(pipeline, "name", None),
+            version_sha256=getattr(version, "version_sha256", None),
+        ),
+        ledger_hash=outcome.ledger_hash,
+        capability_jti=claims["jti"],
+        cleaned_shadow_rows=int(details.get("cleaned_shadow_rows", 0)),
+        shadow_rows_before=int(details.get("shadow_rows_before", 0)),
+        shadow_rows_after=int(details.get("shadow_rows_after", 0)),
+        target_rows_before=int(details.get("target_rows_before", 0)),
+        target_rows_after=int(details.get("target_rows_after", 0)),
+        target_intact=bool(details.get("target_intact", False)),
+        swap_executed=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 内部工具
+# ---------------------------------------------------------------------------
+async def _issue_rollback_capability(
+    broker: ToolBroker,
+    redis: Any,
+    store: ExecutionStore,
+    *,
+    run: Any,
+    version: Any,
+    preparation: Any,
+    user: UserContext,
+) -> tuple[str, dict[str, Any]]:
+    """签发并核销 ``seatunnel.rollback_pipeline`` 单次令牌（实现见 worker.tasks）。"""
+    return await issue_rollback_capability(
+        broker=broker,
+        redis=redis,
+        store=store,
+        run=run,
+        version=version,
+        preparation=preparation,
+        operator_id=user.user_id,
+    )
+
+
+async def _run_view(store: ExecutionStore, run: Any) -> Any:
+    version, _pipeline = await _load_version_and_pipeline(store, run)
+    return execution_run_view(
+        run,
+        pipeline_id=getattr(_pipeline, "id", None),
+        pipeline_name=getattr(_pipeline, "name", None),
+        version_sha256=getattr(version, "version_sha256", None),
+    )
+
+
+async def _load_version_and_pipeline(
+    store: ExecutionStore,
+    run: Any,
+) -> tuple[Any | None, Any | None]:
+    version_id = getattr(run, "pipeline_version_id", None)
+    if version_id is None:
+        return None, None
+    version = await store.get_pipeline_version(version_id)
+    if version is None:
+        return None, None
+    pipeline = await store.get_pipeline(version.pipeline_id)
+    return version, pipeline
+
+
+async def _load_target_datasource(store: ExecutionStore, pipeline: Any) -> Any | None:
+    if pipeline is None:
+        return None
+    return await store.get_datasource(pipeline.target_ds_id)
+
+
+def _status_of(run: Any) -> ExecutionStatusEnum:
+    value = getattr(run, "status", None)
+    return ExecutionStatusEnum(getattr(value, "value", value))
+
+
+def _live_metrics(run: Any) -> dict[str, float] | None:
+    throughput = getattr(run, "avg_throughput_rps", None)
+    rejection = getattr(run, "rejection_rate", None)
+    amplification = getattr(run, "amplification_ratio", None)
+    if throughput is None and rejection is None and amplification is None:
+        return None
+    return {
+        "avg_throughput_rps": float(throughput or 0.0),
+        "rejection_rate": float(rejection or 0.0),
+        "amplification_ratio": float(amplification or 0.0),
+    }

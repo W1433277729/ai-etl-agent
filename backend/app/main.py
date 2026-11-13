@@ -17,9 +17,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.v1.auth import router as auth_router
-from app.api.v1.datasources import router as datasources_router
-from app.api.v1.overview import router as overview_router
+from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.database import dispose_engine
 from app.core.secret_provider import install_log_redaction
@@ -66,9 +64,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_headers=["*"],
         )
 
-    application.include_router(auth_router)
-    application.include_router(datasources_router)
-    application.include_router(overview_router)
+    application.include_router(api_router)
 
     @application.get("/healthz", tags=["system"], summary="健康检查")
     async def healthz() -> dict[str, str]:
