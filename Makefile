@@ -26,15 +26,21 @@ API_BASE ?= http://127.0.0.1:8000
 OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps migrate seed seed-demo test test-phase5 test-phase6 benchmark lint fmt api worker frontend-build clean
+.PHONY: help install up down logs ps migrate seed seed-demo test test-phase5 test-phase6 benchmark lint fmt api worker beat frontend-build clean
 
 help: ## 显示所有可用命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
 # ---------------------------------------------------------------------------
-# 靶场
+# 依赖与靶场
 # ---------------------------------------------------------------------------
+install: ## 用 uv 创建 backend/.venv 并安装全部依赖（含 dev 工具）
+	cd $(BACKEND) && uv sync --extra dev
+	@echo "已就绪：$(BACKEND)/.venv"
+	@echo "PowerShell 激活：.\\backend\\.venv\\Scripts\\Activate.ps1"
+	@echo "或直接指定解释器：make api PYTHON=backend/.venv/Scripts/python.exe"
+
 up: ## 启动本地 Docker 靶场（后台）
 	$(COMPOSE) up -d
 	@echo "控制面 API: $(API_BASE)  |  SeaTunnel Zeta REST: http://127.0.0.1:5801/overview"
@@ -51,21 +57,23 @@ ps: ## 查看靶场容器状态
 # ---------------------------------------------------------------------------
 # 控制面
 # ---------------------------------------------------------------------------
-migrate: ## 执行 Alembic 迁移到最新版本
+migrate: ## 执行 Alembic 迁移到最新版本（创建 18 张核心表 + 不可变触发器）
 	cd $(BACKEND) && $(PYTHON) -m alembic upgrade head
 
-seed: ## 初始化演示数据（数据源 / 元数据 / 测试账号 / 两大场景冻结版本）
+seed: ## 写入演示租户 + 5 个独立角色账号 + 项目成员关系（幂等，需先 migrate）
+	cd $(BACKEND) && $(PYTHON) -m app.scripts.seed_control_plane
+
+seed-demo: ## 通过 API 一键初始化两大演示业务场景（需 API 已启动 + 已 seed）
 	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/seed-demo-environment" \
 		-H "Authorization: Bearer $(OPERATOR_TOKEN)" \
 		-H "Content-Type: application/json" -d '{}' | $(PYTHON) -m json.tool
-
-seed-demo: seed ## 一键重置并初始化两大演示业务场景（T6.1，别名）
 
 # ---------------------------------------------------------------------------
 # 服务
 # ---------------------------------------------------------------------------
 api: ## 启动控制面 API（开发模式，热重载）
-	cd $(BACKEND) && $(PYTHON) -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+	cd $(BACKEND) && $(PYTHON) -m uvicorn app.main:app --reload \
+		--host $${API_HOST:-127.0.0.1} --port $${API_PORT:-8000}
 
 worker: ## 启动 Celery Worker（数据面执行队列）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \

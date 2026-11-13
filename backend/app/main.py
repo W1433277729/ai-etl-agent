@@ -13,10 +13,12 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app import models as _models  # noqa: F401  # 注册全部 18 张表，保证外键可解析
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.database import dispose_engine
@@ -90,3 +92,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 app = create_app()
+
+if __name__ == "__main__":
+    # 本地开发入口：``python -m app.main``（生产请用 uvicorn/gunicorn 多进程托管）。
+    # 监听地址取自 API_HOST / API_PORT（默认 0.0.0.0:8000），便于 Docker 与局域网前端访问；
+    # 需要仅本机访问时把 API_HOST 设为 127.0.0.1 即可，无需改代码。
+    _dev_settings = get_settings()
+    uvicorn.run(app, host=_dev_settings.api_host, port=_dev_settings.api_port)

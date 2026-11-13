@@ -42,6 +42,7 @@ from typing import Any, Final, Protocol
 from langgraph.types import Command
 from sqlalchemy import inspect as sa_inspect
 
+from app import models as _models  # noqa: F401  # 注册全部模型，保证外键可解析
 from app.core.crypto_canonical import Ed25519KeyManager
 from app.core.security import UserContext
 from app.harness.approval_service import ApprovalService
@@ -101,6 +102,7 @@ __all__ = [
     "approve_and_commit",
     "build_graph_profiles",
     "count_table_rows",
+    "demo_tenant_id",
     "freeze_pipeline_version",
     "generate_plan_via_graph",
     "run_scenario1",
@@ -952,16 +954,35 @@ async def freeze_pipeline_version(
 # ---------------------------------------------------------------------------
 # 一键环境装配
 # ---------------------------------------------------------------------------
-def _make_users(tenant_id: uuid.UUID) -> dict[str, UserContext]:
+def _make_users(tenant_id: uuid.UUID | None = None) -> dict[str, UserContext]:
+    """构造五个独立演示账号。
+
+    **复用** ``app.core.security`` 中规范的演示账号（固定 UUID + 固定租户），这样
+    ``seed_control_plane`` 写入数据库的行与本环境引用的 ``maker_id`` / ``operator_id``
+    完全一致，``preparations`` / ``execution_runs`` 的外键才不会违约。
+    """
+    from app.core.security import get_demo_personas
+
+    personas = {persona.user.username: persona for persona in get_demo_personas()}
     users: dict[str, UserContext] = {}
-    for key, (username, role) in DEMO_PERSONAS.items():
+    for key, (username, _role) in DEMO_PERSONAS.items():
+        persona = personas.get(username)
+        if persona is None:  # pragma: no cover - 演示账号常量被破坏
+            raise ValueError(f"演示账号缺失：{username}")
         users[key] = UserContext(
-            user_id=uuid.uuid4(),
-            tenant_id=tenant_id,
-            username=username,
-            roles={role},
+            user_id=persona.user.user_id,
+            tenant_id=tenant_id or persona.user.tenant_id,
+            username=persona.user.username,
+            roles=set(persona.user.roles),
         )
     return users
+
+
+def demo_tenant_id() -> uuid.UUID:
+    """规范演示租户 ID（与 ``app.core.security`` / ``seed_control_plane`` 一致）。"""
+    from app.core.security import get_demo_personas
+
+    return get_demo_personas()[0].user.tenant_id
 
 
 def build_graph_profiles(
@@ -1146,7 +1167,7 @@ async def seed_demo_environment(
     connection_factory: Any | None = None,
 ) -> DemoEnvironment:
     """一键重置并初始化两个场景的数据源、元数据、账号与冻结版本。"""
-    resolved_tenant = tenant_id or uuid.uuid4()
+    resolved_tenant = tenant_id or demo_tenant_id()
     users = _make_users(resolved_tenant)
     maker_id = users["maker"].user_id
 

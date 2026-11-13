@@ -43,6 +43,7 @@ from typing import Any, Final, Protocol
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
+from app import models as _models  # noqa: F401  # 注册全部模型，保证外键可解析
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import Ed25519KeyManager
 from app.core.database import get_session_factory
