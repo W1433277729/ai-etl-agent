@@ -23,6 +23,10 @@ from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.database import dispose_engine
 from app.core.secret_provider import install_log_redaction
+from app.langgraph_agent.llm_provider import (
+    LlmConfigurationError,
+    create_llm_client_from_settings,
+)
 
 __all__ = ["app", "create_app"]
 
@@ -34,10 +38,37 @@ APP_VERSION = "0.1.0"
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     install_log_redaction()
-    logger.info("application_startup name=%s", application.title)
+    settings: Settings = getattr(application.state, "settings", None) or get_settings()
+
+    # LLM Provider 生命周期：进程内单客户端，跨请求复用，关闭时释放连接池。
+    # 生产环境配置错误 fail fast；开发/测试记录结构化告警并回退确定性引擎。
+    llm_client = None
+    try:
+        llm_client = create_llm_client_from_settings(settings)
+    except LlmConfigurationError as exc:
+        if settings.is_production:
+            raise
+        logger.error(
+            "llm_provider_config_invalid code=%s fallback=DETERMINISTIC",
+            exc.code,
+        )
+    application.state.llm_client = llm_client
+    logger.info(
+        "application_startup name=%s llm_provider=%s",
+        application.title,
+        type(llm_client).__name__ if llm_client is not None else "DETERMINISTIC",
+    )
     try:
         yield
     finally:
+        if llm_client is not None:
+            try:
+                await llm_client.aclose()
+            except Exception as exc:  # noqa: BLE001 —— 关闭失败不得掩盖正常退出
+                logger.warning(
+                    "llm_client_close_failed error=%s",
+                    type(exc).__name__,
+                )
         await dispose_engine()
         logger.info("application_shutdown")
 
@@ -54,6 +85,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json",
     )
+    # lifespan 与依赖注入共享同一份 Settings / LLM 客户端实例。
+    application.state.settings = resolved
+    application.state.llm_client = None
 
     if not resolved.is_production:
         application.add_middleware(

@@ -32,7 +32,7 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, Protocol
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -605,13 +605,16 @@ class StudioGraphRunner(Protocol):
 class LangGraphRunner:
     """生产运行器：每次调用挂载 ``AsyncPostgresSaver`` 并编译状态机。"""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, llm_client: Any | None = None) -> None:
         self._dsn = dsn
+        self._llm_client = llm_client
 
-    @staticmethod
-    def _runtime(datasources: Mapping[str, Any]) -> GraphRuntime:
+    def _runtime(self, datasources: Mapping[str, Any]) -> GraphRuntime:
         mapping = {str(key): value for key, value in datasources.items()}
-        return GraphRuntime(datasource_resolver=lambda datasource_id: mapping.get(datasource_id))
+        return GraphRuntime(
+            datasource_resolver=lambda datasource_id: mapping.get(datasource_id),
+            llm_client=self._llm_client,
+        )
 
     @staticmethod
     def _config(thread_id: str) -> dict[str, Any]:
@@ -654,9 +657,20 @@ class LangGraphRunner:
             return dict(snapshot.values)
 
 
-def get_graph_runner(settings: Settings = Depends(get_settings)) -> StudioGraphRunner:
-    """默认运行器依赖；测试可覆盖为内存 Checkpointer 实现。"""
-    return LangGraphRunner(_libpq_dsn(settings.control_database_url))
+def get_graph_runner(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> StudioGraphRunner:
+    """默认运行器依赖；测试可覆盖为内存 Checkpointer 实现。
+
+    LLM 客户端由应用 lifespan 统一创建/关闭，挂在 ``app.state.llm_client``；
+    未启用模型时为 ``None``，运行器自动走确定性合成。
+    """
+    llm_client = getattr(request.app.state, "llm_client", None)
+    return LangGraphRunner(
+        _libpq_dsn(settings.control_database_url),
+        llm_client=llm_client,
+    )
 
 
 @lru_cache(maxsize=4)
@@ -844,6 +858,7 @@ class StudioService:
             source_snapshots,
             target_snapshot if isinstance(target_snapshot, Mapping) else None,
             quality,
+            intent_text=state.get("user_request"),
         )
         if not revalidation.passed:
             raise _http_error(status.HTTP_409_CONFLICT, "GATE_REVALIDATION_FAILED")
@@ -1284,12 +1299,17 @@ def _chat_response(
     workflow_status = _enum_value(
         state.get("workflow_status", ConversationWorkflowStatusEnum.RUNNING.value)
     )
+    fallback_note = state.get("generation_fallback_note")
     return ChatResponse(
         status=response_status,  # type: ignore[arg-type]
         pipeline_id=uuid.UUID(str(_attr(pipeline, "id"))),
         session_id=uuid.UUID(str(_attr(session, "id"))),
         thread_id=str(_attr(session, "langgraph_thread_id")),
         workflow_status=workflow_status,
+        generation_provider=str(state.get("generation_provider") or "DETERMINISTIC"),
+        generation_fallback_note=(
+            str(fallback_note) if isinstance(fallback_note, str) and fallback_note else None
+        ),
         clarification_request=clarification,
         candidate_etl_plan=plan.model_dump(mode="json") if plan is not None else None,
         candidate_hocon=hocon,

@@ -12,8 +12,9 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/app/core/config.py -> backend/
@@ -24,6 +25,7 @@ AppEnv = Literal["development", "staging", "production", "test"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 SecretProviderType = Literal["LOCAL_AES_GCM", "HASHICORP_VAULT"]
 JwtAlgorithm = Literal["HS256", "HS384", "HS512"]
+LlmProviderType = Literal["DETERMINISTIC", "OPENAI", "ANTHROPIC", "DEEPSEEK"]
 
 
 class Settings(BaseSettings):
@@ -81,6 +83,18 @@ class Settings(BaseSettings):
     vault_token: str | None = None
     vault_namespace: str | None = None
 
+    # ------------------------------------------- LLM Provider（可选，默认离线）
+    #: ``DETERMINISTIC``（默认）= 不调用任何模型，使用确定性规则合成引擎；
+    #: 其余取值启用 OpenAI/DeepSeek 兼容或 Anthropic 真实 HTTP 调用。
+    etl_llm_provider: LlmProviderType = "DETERMINISTIC"
+    #: 仅从环境/``backend/.env`` 注入；``SecretStr`` 保证 repr/日志绝不回显。
+    etl_llm_api_key: SecretStr | None = None
+    etl_llm_base_url: str | None = None
+    etl_llm_model: str | None = None
+    etl_llm_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
+    etl_llm_max_output_tokens: int = Field(default=4096, gt=0, le=131_072)
+    etl_llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
+
     # -------------------------------------------- metadata explorer (Phase 2)
     metadata_query_timeout_seconds: int = Field(default=5, ge=1, le=60)
     metadata_sample_limit: int = Field(default=10, ge=1, le=100)
@@ -119,6 +133,38 @@ class Settings(BaseSettings):
             raise ValueError("配置项不得为空")
         return value.strip()
 
+    @field_validator("etl_llm_provider", mode="before")
+    @classmethod
+    def _normalize_llm_provider(cls, value: object) -> object:
+        """允许 ``ETL_LLM_PROVIDER=openai`` 这类大小写混写，统一大写后走 Literal 校验。"""
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("etl_llm_base_url", "etl_llm_model", mode="before")
+    @classmethod
+    def _normalize_llm_text(cls, value: object) -> str | None:
+        """空串归一为 None；非字符串直接报错（避免把数字误当模型名）。"""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise TypeError("LLM 配置项必须是字符串")
+        normalized = value.strip()
+        return normalized or None
+
+    @field_validator("etl_llm_base_url")
+    @classmethod
+    def _validate_llm_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("ETL_LLM_BASE_URL 必须是合法的 http(s) URL")
+        if parsed.username is not None or parsed.password is not None:
+            # 凭据只允许走 ETL_LLM_API_KEY，绝不接受 URL 内嵌 userinfo。
+            raise ValueError("ETL_LLM_BASE_URL 不得包含内嵌凭据")
+        return value.rstrip("/")
+
     @field_validator("capability_token_ttl_seconds")
     @classmethod
     def _enforce_capability_ttl(cls, value: int) -> int:
@@ -141,6 +187,22 @@ class Settings(BaseSettings):
                 raise ValueError("生产环境必须配置 AES_GCM_MASTER_KEY_B64")
             if self.jwt_secret_key.startswith("CHANGE_ME") or len(self.jwt_secret_key) < 32:
                 raise ValueError("生产环境必须配置长度 >=32 的真实 JWT_SECRET_KEY")
+
+        # LLM Provider 策略：生产 fail fast；开发/测试允许缺 Key，由装配层
+        # 记录告警并回退确定性引擎（绝不静默当成已启用）。
+        if self.etl_llm_provider != "DETERMINISTIC":
+            api_key_value = (
+                self.etl_llm_api_key.get_secret_value().strip()
+                if self.etl_llm_api_key is not None
+                else ""
+            )
+            if self.app_env == "production":
+                if not api_key_value:
+                    raise ValueError(
+                        "生产环境启用 ETL_LLM_PROVIDER 时必须配置 ETL_LLM_API_KEY"
+                    )
+                if self.etl_llm_base_url and not self.etl_llm_base_url.startswith("https://"):
+                    raise ValueError("生产环境 ETL_LLM_BASE_URL 必须是 https://")
         return self
 
     @property

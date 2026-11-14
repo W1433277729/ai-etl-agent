@@ -70,9 +70,13 @@ from app.langgraph_agent.llm_provider import (
     LlmProviderConfig,
     LlmProviderError,
     OpenAICompatibleClient,
+    ProfileColumn,
+    ProfileTable,
     SynthesisRequest,
     build_profile_tables,
     create_structured_llm_client,
+    derive_quality_rules_from_request,
+    detect_dedup_intent,
     infer_join_clauses,
 )
 from app.langgraph_agent.nodes.deterministic_gate import (
@@ -1255,6 +1259,7 @@ def _run_gate(
     *,
     source_profiles: list[Any] | None = None,
     target_profile: Any = None,
+    intent_text: str | None = None,
 ) -> GateValidationResult:
     return DeterministicStaticGate.validate(
         plan,
@@ -1262,6 +1267,7 @@ def _run_gate(
         _source_profiles() if source_profiles is None else source_profiles,
         _target_profile() if target_profile is None else target_profile,
         quality,
+        intent_text=intent_text,
     )
 
 
@@ -1308,6 +1314,8 @@ def _single_table_plan(
 def _run_single_table_gate(
     plan: EtlPlan,
     quality: QualityContract,
+    *,
+    intent_text: str | None = None,
 ) -> GateValidationResult:
     return DeterministicStaticGate.validate(
         plan,
@@ -1315,6 +1323,7 @@ def _run_single_table_gate(
         [_orders_profile()],
         _single_target_profile(),
         quality,
+        intent_text=intent_text,
     )
 
 
@@ -1669,6 +1678,171 @@ def test_deterministic_static_gate_primary_key_dedup() -> None:
 # ===========================================================================
 # T3.2 PII 脱敏 / 安全豁免
 # ===========================================================================
+def test_deduplicate_intent_paraphrases_are_detected_and_enforced() -> None:
+    """T3.2/T3.3 补强：去重语义的改写必须被识别，且单表也必须有门禁兜底。"""
+    # 1) 常见中文/英文改写
+    assert detect_dedup_intent("把重复的 log_id 只保留最后一条")
+    assert detect_dedup_intent("同一个订单只保留最后修改的那条")
+    assert detect_dedup_intent("keep the latest record per order_id")
+    assert detect_dedup_intent("按 order_id 去重")
+    # 2) 过滤语义绝不能误判为去重
+    assert not detect_dedup_intent("只保留 response_latency_ms 合法的记录")
+    assert not detect_dedup_intent("清洗 raw_access_logs 写入 clean_access_logs")
+    assert not detect_dedup_intent("")
+
+    # 3) 单表 + 目标主键 + 需求明确要求去重：缺 dedup_strategy 必须被拦截
+    quality = QualityContract()
+    plan = _single_table_plan(cast_to="DECIMAL(18,2)")
+    assert _run_single_table_gate(plan, quality).passed is True
+    blocked = _run_single_table_gate(
+        plan,
+        quality,
+        intent_text="把重复的 order_id 只保留最后一条",
+    )
+    assert blocked.passed is False
+    assert GateIssueCode.ERR_MISSING_PRIMARY_KEY_DEDUP.value in _error_codes(blocked)
+
+    # 4) 单表 + 已声明去重但分区键未覆盖主键：同样拦截
+    partial = _single_table_plan(cast_to="DECIMAL(18,2)").model_copy(
+        update={
+            "dedup_strategy": DedupStrategy(
+                partition_keys=["order_amount"],
+                order_by_column="order_amount",
+            )
+        }
+    )
+    partial_result = _run_single_table_gate(
+        partial,
+        quality,
+        intent_text="重复的 order_id 只保留最后一条",
+    )
+    assert partial_result.passed is False
+    assert GateIssueCode.ERR_MISSING_PRIMARY_KEY_DEDUP.value in _error_codes(partial_result)
+
+
+def test_quality_rules_derived_from_explicit_natural_language() -> None:
+    """B 修复：需求里点名的过滤/非负/非空谓词必须确定性落成 QualityRule。"""
+    target = ProfileTable(
+        table_name="clean_access_logs",
+        columns=(
+            ProfileColumn(
+                name="log_id",
+                data_type="BIGINT",
+                nullable=False,
+                is_primary_key=True,
+            ),
+            ProfileColumn(name="response_latency_ms", data_type="VARCHAR", nullable=True),
+            ProfileColumn(name="http_status", data_type="INTEGER", nullable=True),
+        ),
+        primary_keys=("log_id",),
+        pii_columns={},
+    )
+    mappings = [
+        {
+            "source_table": "raw_access_logs",
+            "source_column": "log_id",
+            "target_column": "log_id",
+        },
+        {
+            "source_table": "raw_access_logs",
+            "source_column": "response_latency_ms",
+            "target_column": "response_latency_ms",
+        },
+        {
+            "source_table": "raw_access_logs",
+            "source_column": "http_status",
+            "target_column": "http_status",
+        },
+    ]
+
+    forbidden = derive_quality_rules_from_request(
+        "把 raw_access_logs 清洗后写入 clean_access_logs，"
+        "过滤 response_latency_ms 为 'TIMEOUT_CORRUPTED' 的记录",
+        mappings,
+        target,
+    )
+    assert [(rule["column"], rule["sql_predicate"]) for rule in forbidden] == [
+        ("response_latency_ms", "response_latency_ms <> 'TIMEOUT_CORRUPTED'")
+    ]
+    assert forbidden[0]["error_code"].startswith("ERR_RESPONSE_LATENCY_MS_")
+
+    required = derive_quality_rules_from_request(
+        "只保留 http_status 为 200 的记录", mappings, target
+    )
+    assert required[0]["sql_predicate"] == "http_status = 200"
+
+    negative = derive_quality_rules_from_request("http_status 不能为负", mappings, target)
+    assert negative[0]["sql_predicate"] == "http_status >= 0"
+
+    not_null = derive_quality_rules_from_request("log_id 不能为空", mappings, target)
+    assert not_null[0]["sql_predicate"] == "log_id IS NOT NULL"
+
+    # 语义模糊不清：绝不猜测具体谓词
+    assert derive_quality_rules_from_request(
+        "只保留 response_latency_ms 合法的记录", mappings, target
+    ) == []
+    # 未映射的列：绝不凭空生成规则
+    assert derive_quality_rules_from_request(
+        "过滤 nonexistent_col 为 'X' 的记录", mappings, target
+    ) == []
+    # 同一份需求重复出现同一谓词：去重后只保留一条
+    duplicated = derive_quality_rules_from_request(
+        "过滤 http_status 为 500 的记录；再次过滤 http_status 为 500 的记录",
+        mappings,
+        target,
+    )
+    assert len(duplicated) == 1
+
+
+def test_synthesizer_merges_derived_quality_rules_into_contract() -> None:
+    """合成的 QualityContract 必须优先包含 NL 推导规则，并保留 Schema 兜底规则。"""
+    source = ProfileTable(
+        table_name="clean_access_logs",
+        columns=(
+            ProfileColumn(
+                name="log_id",
+                data_type="BIGINT",
+                nullable=False,
+                is_primary_key=True,
+            ),
+            ProfileColumn(name="response_latency_ms", data_type="VARCHAR", nullable=True),
+        ),
+        primary_keys=("log_id",),
+        pii_columns={},
+    )
+    target = ProfileTable(
+        table_name="clean_access_logs",
+        columns=(
+            ProfileColumn(
+                name="log_id",
+                data_type="BIGINT",
+                nullable=False,
+                is_primary_key=True,
+            ),
+            ProfileColumn(name="response_latency_ms", data_type="VARCHAR", nullable=True),
+        ),
+        primary_keys=("log_id",),
+        pii_columns={},
+    )
+    synthesizer = DeterministicSynthesizer()
+    result = synthesizer.synthesize(
+        SynthesisRequest(
+            user_request=(
+                "把 raw_access_logs 清洗后写入 clean_access_logs，"
+                "过滤 response_latency_ms 为 TIMEOUT_CORRUPTED 的记录"
+            ),
+            slots={
+                "source_tables": ["clean_access_logs"],
+                "write_mode": "SHADOW_ATOMIC_SWAP",
+            },
+            source_profiles=(source,),
+            target_profile=target,
+        )
+    )
+    predicates = [rule["sql_predicate"] for rule in result.quality_contract["rules"]]
+    assert "response_latency_ms <> 'TIMEOUT_CORRUPTED'" in predicates
+
+
 def test_deterministic_static_gate_pii_masking_and_waiver() -> None:
     plan, quality, _ = _gate_inputs()
 
@@ -1985,9 +2159,75 @@ async def test_langgraph_plan_generator_llm_fallback() -> None:
     result = await graph.ainvoke(state, _graph_config(state))
 
     assert result["gate_passed"] is True
+    assert result["generation_provider"] == "DETERMINISTIC"
+    fallback_note = result["generation_fallback_note"]
+    assert isinstance(fallback_note, str) and "回退确定性合成" in fallback_note
     contents = " ".join(str(message.get("content")) for message in result["messages"])
     assert "回退确定性合成" in contents
     assert "LLM_HTTP_ERROR" not in contents
+
+
+async def test_langgraph_plan_generator_uses_injected_llm_client() -> None:
+    """注入真实客户端后，候选制品必须来自模型路径，并由门禁照常校验。"""
+
+    class _CapturingLlmClient:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+            self.prompts: list[tuple[str, str]] = []
+
+        async def complete_json(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            schema: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            self.prompts.append((system_prompt, user_prompt))
+            return json.loads(json.dumps(self._payload))
+
+        async def aclose(self) -> None:
+            return None
+
+    # 先用确定性引擎生成一份合法载荷，作为假模型的返回内容。
+    baseline_state, baseline_source, baseline_target = _make_graph_state(
+        _source_profiles(),
+        request=COMPLETE_REQUEST,
+    )
+    baseline = await build_etl_graph(
+        _make_runtime(baseline_source, baseline_target)
+    ).ainvoke(baseline_state, _graph_config(baseline_state))
+    assert baseline["gate_passed"] is True
+    payload = {
+        "etl_plan": baseline["candidate_etl_plan"],
+        "quality_contract": baseline["candidate_quality_contract"],
+        "runtime_supervision_contract": baseline["candidate_supervision_contract"],
+    }
+
+    state, source_datasource, target_datasource = _make_graph_state(
+        _source_profiles(),
+        request=COMPLETE_REQUEST,
+    )
+    fake_client = _CapturingLlmClient(payload)
+    graph = build_etl_graph(
+        _make_runtime(
+            source_datasource,
+            target_datasource,
+            llm_client=fake_client,
+        )
+    )
+    result = await graph.ainvoke(state, _graph_config(state))
+
+    assert result["gate_passed"] is True
+    assert result["generation_provider"] == "_CapturingLlmClient"
+    assert result["generation_fallback_note"] is None
+    assert result["candidate_etl_plan"] == payload["etl_plan"]
+
+    # Prompt 必须只含 Schema/槽位：不得携带样本、凭据或 secret_uri。
+    assert fake_client.prompts
+    _, user_prompt = fake_client.prompts[0]
+    assert "masked_samples" not in user_prompt
+    assert "secret_uri" not in user_prompt
+    assert "password" not in user_prompt.lower()
 
 
 def test_langgraph_route_after_gate_rules() -> None:

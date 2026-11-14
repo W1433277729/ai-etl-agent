@@ -30,6 +30,7 @@ from app.langgraph_agent.llm_provider import (
     ProfileTable,
     build_profile_table,
     build_profile_tables,
+    detect_dedup_intent,
     infer_join_clauses,
 )
 from app.langgraph_agent.state import EtlGraphState
@@ -63,7 +64,6 @@ _ORDER_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
         re.IGNORECASE,
     ),
 )
-_DEDUP_KEYWORDS = re.compile(r"(去重|dedup|取最新|最新一条|主键去重)", re.IGNORECASE)
 _DESC_DIRECTION = re.compile(r"(desc|降序|倒序|最新)", re.IGNORECASE)
 _ASC_DIRECTION = re.compile(r"(asc|升序)", re.IGNORECASE)
 _JOIN_EXPRESSION_RE = re.compile(
@@ -356,7 +356,7 @@ def extract_intent(
     # ---- 去重策略 ----
     dedup_required = (
         len(source_tables) > 1
-        or bool(_DEDUP_KEYWORDS.search(request))
+        or detect_dedup_intent(request)
         or bool(answers.get("dedup_required"))
     )
     raw_partition_keys = answers.get("dedup_partition_keys")

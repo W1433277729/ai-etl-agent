@@ -110,6 +110,7 @@ async def deterministic_gate_node(state: EtlGraphState) -> dict[str, Any]:
         source_profiles,
         target_profile,
         quality,
+        intent_text=state.get("user_request"),
     )
     status = (
         ConversationWorkflowStatusEnum.COMPLETED.value

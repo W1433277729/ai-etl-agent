@@ -136,6 +136,10 @@ class EtlGraphState(TypedDict, total=False):
 
     # ---- 会话与观测 ----
     messages: Annotated[list[dict[str, Any]], operator.add]
+    #: 本次候选制品的实际来源（``DETERMINISTIC`` 或客户端类名），供 API/前端展示。
+    generation_provider: str
+    #: LLM 不可用/输出非法时的确定性回退说明（供前端展示"已降级"，绝不包含凭据）。
+    generation_fallback_note: str | None
     # 使用枚举的 ``str`` 值而非枚举实例：LangGraph Checkpoint 走 msgpack 序列化，
     # 自定义 Enum 属于"未注册类型"（未来版本会直接拒绝反序列化）。写入值字符串
     # 既能被 JSON/msgpack 无损往返，也保证 ``/resume`` 跨版本恢复不会失败。
@@ -194,6 +198,8 @@ def build_initial_state(
         "repair_iteration_count": 0,
         "repair_history": [],
         "messages": [],
+        "generation_provider": "DETERMINISTIC",
+        "generation_fallback_note": None,
         "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
         "last_error": None,
     }

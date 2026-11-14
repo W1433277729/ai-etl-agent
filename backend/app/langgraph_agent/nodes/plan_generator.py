@@ -300,6 +300,8 @@ async def plan_generator_node(
         "gate_validation_errors": [],
         "gate_validation_warnings": [],
         "gate_ast_digest": "",
+        "generation_provider": provider_label,
+        "generation_fallback_note": fallback_note or None,
         "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
         "last_error": None,
         "messages": [{"role": "ASSISTANT", "content": message}],

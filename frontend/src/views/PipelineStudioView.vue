@@ -38,6 +38,8 @@ const {
   requirement,
   pipeline,
   chatResponse,
+  generationProvider,
+  generationFallbackNote,
   isGenerating,
   isResuming,
   isInterrupted,
@@ -82,18 +84,23 @@ const copiedKey = ref('')
 const openGateKey = ref('')
 let copyTimer: number | undefined
 
+const isLlmGeneration = computed(() => generationProvider.value !== 'DETERMINISTIC')
+const generationProviderLabel = computed(() =>
+  isLlmGeneration.value ? generationProvider.value : '确定性规则引擎',
+)
+
 const SCENARIO_PRESETS: Record<ScenarioKey, { title: string; detail: string; prompt: string }> = {
   'scenario-1': {
     title: '场景 1 · 宽表去重同步',
     detail: 'users + orders Join，按 order_id 去重保留最新一条，写入宽表影子表',
     prompt:
-      '将源端 users 与 orders 两表按 user_id 关联，按 order_id 分组、按 updated_at DESC 保留最新一条去重，同步到数仓宽表 dw_orders_wide；金额为负数的记录分流到错误表，影子表原子换入正式表。',
+      '将源端 users 与 orders 两表按 user_id 关联，按 order_id 分组、按 updated_at DESC 保留最新一条去重，同步到数仓宽表 user_orders_wide；金额为负数的记录分流到错误表，影子表原子换入正式表。',
   },
   'scenario-2': {
     title: '场景 2 · 日志清洗入库',
-    detail: '日志 JSON 清洗、缺失时间戳过滤，拒绝率 > 20% 触发硬中断',
+    detail: '日志清洗 + response_latency_ms 格式过滤，拒绝率 > 20% 触发硬中断',
     prompt:
-      '将源端日志表清洗后写入数仓日志明细表 dw_log_detail；过滤非法 JSON 与缺失 event_time 的记录，脏数据附带 error_code 分流到错误表，拒绝率超过 20% 时触发运行时监督硬中断。',
+      '将源端日志表 raw_access_logs 清洗后写入数仓日志明细表 clean_access_logs；过滤 response_latency_ms 为 TIMEOUT_CORRUPTED 的记录，脏数据附带 error_code 分流到错误表，拒绝率超过 20% 时触发运行时监督硬中断。',
   },
 }
 
@@ -371,6 +378,19 @@ onBeforeUnmount(() => {
           <span class="badge badge-cyan">Vue Flow DAG</span>
           <span class="badge badge-teal">Monaco HOCON</span>
           <span class="badge badge-amber">Deterministic Gate</span>
+          <span
+            v-if="chatResponse"
+            class="badge"
+            :class="isLlmGeneration ? 'badge-teal' : 'badge-outline'"
+            :title="
+              isLlmGeneration
+                ? `候选制品由 ${generationProvider} 生成；门禁仍为确定性校验`
+                : '候选制品由确定性规则合成引擎生成（离线可复现）'
+            "
+          >
+            生成引擎：{{ generationProviderLabel }}
+          </span>
+          <span v-if="generationFallbackNote" class="badge badge-amber">模型降级</span>
           <span v-if="pipeline" class="badge badge-outline">
             Pipeline {{ pipeline.id.slice(0, 8) }}
           </span>
@@ -408,6 +428,17 @@ onBeforeUnmount(() => {
         <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
       <span>{{ errorMessage }}</span>
+    </div>
+
+    <div v-if="generationFallbackNote" class="alert alert-warning">
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="M10 3v8m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.4" />
+      </svg>
+      <span>
+        {{ generationFallbackNote }}；本次候选制品已回退为确定性规则引擎生成，
+        门禁、冻结与四眼审批流程不受影响。
+      </span>
     </div>
 
     <div class="studio-workspace">

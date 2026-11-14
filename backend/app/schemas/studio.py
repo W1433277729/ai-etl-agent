@@ -276,6 +276,10 @@ class ChatResponse(BaseModel):
     session_id: uuid.UUID
     thread_id: str
     workflow_status: str
+    #: 候选制品来源：``DETERMINISTIC`` 或具体 LLM 客户端类名。
+    generation_provider: str = "DETERMINISTIC"
+    #: LLM 不可用时的确定性回退说明（前端展示"已降级"徽章）。
+    generation_fallback_note: str | None = None
     clarification_request: ClarificationRequestView | None = None
     candidate_etl_plan: dict[str, Any] | None = None
     candidate_hocon: str | None = None

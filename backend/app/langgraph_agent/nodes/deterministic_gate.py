@@ -45,6 +45,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from app.core.crypto_canonical import compute_sha256_hex
+from app.langgraph_agent.llm_provider import detect_dedup_intent
 from app.models.enums import GateStatusEnum
 from app.schemas.datasource import MetadataProfilePayload
 from app.schemas.etl_plan import (
@@ -1296,20 +1297,30 @@ def _check_dedup_strategy(
     plan: EtlPlan,
     target_profile: _ProfileView | None,
     transform_queries: Mapping[str, str],
+    *,
+    dedup_intent: bool = False,
 ) -> tuple[list[GateIssue], list[GateIssue]]:
     errors: list[GateIssue] = []
     warnings: list[GateIssue] = []
     keys, key_warnings = _required_dedup_keys(plan, target_profile)
     warnings.extend(key_warnings)
 
-    if len(plan.source_tables) > 1 and keys:
+    # 去重是硬要求的两类来源：
+    # 1. 多表 Join（行数必然放大，必须按主键收敛）；
+    # 2. 需求文本明确表达"去重 / 只保留最新一条"（单表同样可能含重复主键）。
+    # 第二类是 T3.3 自然语言槽位的兜底：即使意图解析漏掉，也绝不允许静默放行。
+    dedup_required = len(plan.source_tables) > 1 or dedup_intent
+    if dedup_required and keys:
         if plan.dedup_strategy is None:
+            reason = (
+                "多表 Join 且目标表存在主键，必须配置 dedup_strategy"
+                if len(plan.source_tables) > 1
+                else "需求声明了去重/仅保留最新记录，但 EtlPlan 未配置 dedup_strategy"
+            )
             errors.append(
                 GateIssue(
                     code=GateIssueCode.ERR_MISSING_PRIMARY_KEY_DEDUP,
-                    message=(
-                        f"多表 Join 且目标表存在主键，必须配置 dedup_strategy；需覆盖主键列 {keys}"
-                    ),
+                    message=f"{reason}；需覆盖主键列 {keys}",
                     severity=GateSeverity.ERROR,
                     location="dedup_strategy",
                     repairable=True,
@@ -1528,6 +1539,8 @@ class DeterministicStaticGate:
         source_profiles: Sequence[Any],
         target_profile: Any,
         quality_contract: QualityContract,
+        *,
+        intent_text: str | None = None,
     ) -> GateValidationResult:
         if not isinstance(etl_plan, EtlPlan):
             raise TypeError("etl_plan 必须是 EtlPlan 实例")
@@ -1596,6 +1609,7 @@ class DeterministicStaticGate:
             etl_plan,
             target_view,
             transform_queries,
+            dedup_intent=detect_dedup_intent(intent_text),
         )
         errors.extend(dedup_errors)
         warnings.extend(dedup_warnings)

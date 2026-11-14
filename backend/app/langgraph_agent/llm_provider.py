@@ -22,8 +22,10 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Protocol
+from urllib.parse import urlsplit
 
 import httpx
+import sqlglot
 
 __all__ = [
     "AnthropicClient",
@@ -42,7 +44,10 @@ __all__ = [
     "SynthesisResult",
     "build_profile_table",
     "build_profile_tables",
+    "create_llm_client_from_settings",
     "create_structured_llm_client",
+    "derive_quality_rules_from_request",
+    "detect_dedup_intent",
     "infer_join_clauses",
     "select_order_column",
 ]
@@ -79,6 +84,84 @@ _AMOUNT_COLUMN_HINTS: Final[tuple[str, ...]] = (
     "salary",
     "count",
 )
+
+#: 去重/仅保留最新记录的自然语言信号（确定性正则，不依赖 LLM）。
+#:
+#: 设计约束：
+#: - 必须覆盖常见中文/英文改写（"保留最后一条""最后修改的那条""keep the latest"），
+#:   避免用户明确要求去重却被静默忽略；
+#: - **不能**把"只保留 response_latency_ms 合法的记录"这类**过滤**语义误判为去重——
+#:   因此"只保留/只留"必须搭配"一条/1 条/最后/最新"才算去重意图。
+DEDUP_INTENT_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"去重|主键去重|dedup|deduplicate|distinct\s+on|duplicate"
+    r"|重复(?:的|记录|数据|行|值)?"
+    r"|取最新|保留最新|最新一条|最后一条"
+    r"|最后(?:修改|更新|写入|产生)的那条"
+    r"|只(?:保留|留)\s*(?:最后|最新)?\s*(?:一|1)\s*条"
+    r"|keep\s+(?:the\s+)?latest|keep\s+last"
+    r")",
+    re.IGNORECASE,
+)
+
+#: 需求文本中可安全映射为 ``QualityRule`` 的谓词模式（保守集合）。
+#:
+#: 只接受"需求里点名了真实列 + 明确给出比较关系/字面量"的句式；"合法/非合法"这类
+#: 语义模糊的表述**不会**被猜测为某个具体谓词（避免把过滤条件编造成错误规则）。
+_REQUEST_COLUMN_REF: Final[str] = r"[A-Za-z_][A-Za-z0-9_]*"
+_REQUEST_LITERAL_REF: Final[str] = (
+    r"""(?:['"“”‘’][^'"“”‘’]{1,64}['"“”‘’]|[A-Za-z0-9_.\-]{1,64})"""
+)
+_DERIVED_RULE_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (
+        re.compile(
+            rf"(?:过滤掉?|剔除|排除|去掉|去除|filter\s+out)\s*(?:所有)?\s*"
+            rf"(?P<column>{_REQUEST_COLUMN_REF})\s*(?:为|等于|==|=)\s*"
+            rf"(?P<literal>{_REQUEST_LITERAL_REF})",
+            re.IGNORECASE,
+        ),
+        "FORBID",
+    ),
+    (
+        re.compile(
+            rf"(?:只保留|仅保留|只留)\s*(?:所有)?\s*"
+            rf"(?P<column>{_REQUEST_COLUMN_REF})\s*(?:为|等于|==|=)\s*"
+            rf"(?P<literal>{_REQUEST_LITERAL_REF})",
+            re.IGNORECASE,
+        ),
+        "REQUIRE",
+    ),
+    (
+        re.compile(
+            rf"(?P<column>{_REQUEST_COLUMN_REF})\s*(?:不能|不得|禁止|不可)\s*(?:为|是)?\s*负",
+            re.IGNORECASE,
+        ),
+        "NON_NEGATIVE",
+    ),
+    (
+        re.compile(
+            rf"(?:过滤掉?|剔除|排除|去掉|去除)\s*(?:所有)?\s*负(?:数)?\s*(?:的)?\s*"
+            rf"(?P<column>{_REQUEST_COLUMN_REF})",
+            re.IGNORECASE,
+        ),
+        "NON_NEGATIVE",
+    ),
+    (
+        re.compile(
+            rf"(?P<column>{_REQUEST_COLUMN_REF})\s*(?:不能|不得|不可|禁止)\s*(?:为)?\s*空",
+            re.IGNORECASE,
+        ),
+        "NOT_NULL",
+    ),
+)
+
+#: 推导规则的错误码后缀与中文说明。
+_DERIVED_RULE_META: Final[dict[str, tuple[str, str]]] = {
+    "FORBID": ("INVALID_VALUE", "不得等于需求中明确排除的取值"),
+    "REQUIRE": ("UNEXPECTED_VALUE", "只允许等于需求中明确要求的取值"),
+    "NON_NEGATIVE": ("NEGATIVE", "不得为负数"),
+    "NOT_NULL": ("NULL", "不得为空"),
+}
 _TARGET_ALIASES: Final[dict[str, tuple[str, ...]]] = {
     "user_name": ("full_name", "name", "username", "customer_name", "user_name"),
     "customer_name": ("full_name", "name", "customer_name", "user_name"),
@@ -230,10 +313,60 @@ class LlmProviderConfig:
                 "LLM_MAX_TOKENS_INVALID",
                 "max_output_tokens 必须大于 0",
             )
+        if not 0.0 <= self.temperature <= 1.0:
+            raise LlmConfigurationError(
+                "LLM_TEMPERATURE_INVALID",
+                "temperature 必须位于 [0, 1]",
+            )
+        if self.base_url:
+            parsed = urlsplit(self.base_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                raise LlmConfigurationError(
+                    "LLM_BASE_URL_INVALID",
+                    "base_url 必须是合法的 http(s) URL",
+                )
+            if parsed.username is not None or parsed.password is not None:
+                raise LlmConfigurationError(
+                    "LLM_BASE_URL_INVALID",
+                    "base_url 不得包含内嵌凭据（凭据只允许走 API Key）",
+                )
+
+    @classmethod
+    def from_settings(cls, settings: Any) -> LlmProviderConfig:
+        """从 :class:`app.core.config.Settings` 构造配置（应用运行时唯一入口）。
+
+        与 ``from_environment`` 的差异：直接读取 ``Settings`` 字段（因此
+        ``backend/.env`` 中的 ``ETL_LLM_*`` 会生效），并把 ``SecretStr`` 解包为
+        内存字符串——解包结果只存在于本对象与 HTTP 客户端内存中，绝不写日志。
+        """
+        provider = str(getattr(settings, "etl_llm_provider", None) or "DETERMINISTIC")
+        provider = provider.strip().upper()
+        raw_key = getattr(settings, "etl_llm_api_key", None)
+        if hasattr(raw_key, "get_secret_value"):
+            raw_key = raw_key.get_secret_value()
+        api_key = str(raw_key).strip() if raw_key is not None else ""
+        base_url = str(getattr(settings, "etl_llm_base_url", None) or "").strip()
+        model = str(getattr(settings, "etl_llm_model", None) or "").strip()
+        timeout_value = getattr(settings, "etl_llm_timeout_seconds", None)
+        tokens_value = getattr(settings, "etl_llm_max_output_tokens", None)
+        temperature_value = getattr(settings, "etl_llm_temperature", None)
+        return cls(
+            provider=provider,  # type: ignore[arg-type]
+            api_key=api_key or None,
+            base_url=(base_url or _DEFAULT_BASE_URLS.get(provider, "")).rstrip("/"),
+            model=model or _DEFAULT_MODELS.get(provider, ""),
+            timeout_seconds=float(timeout_value) if timeout_value is not None else 30.0,
+            max_output_tokens=int(tokens_value) if tokens_value is not None else 4096,
+            temperature=float(temperature_value) if temperature_value is not None else 0.0,
+        )
 
     @classmethod
     def from_environment(cls) -> LlmProviderConfig:
-        """从 ``ETL_LLM_*`` 环境变量构造配置（不读取任何明文凭据到日志）。"""
+        """从 ``ETL_LLM_*`` 环境变量构造配置（不读取任何明文凭据到日志）。
+
+        保留该入口用于脚本/工具与向后兼容；应用运行时请使用 ``from_settings``
+        以便 ``backend/.env`` 生效。
+        """
         provider = (os.environ.get("ETL_LLM_PROVIDER") or "DETERMINISTIC").strip().upper()
         api_key = (os.environ.get("ETL_LLM_API_KEY") or "").strip() or None
         base_url = (os.environ.get("ETL_LLM_BASE_URL") or "").strip()
@@ -242,6 +375,7 @@ class LlmProviderConfig:
         default_model = _DEFAULT_MODELS.get(provider, "")
         timeout_raw = (os.environ.get("ETL_LLM_TIMEOUT_SECONDS") or "").strip()
         tokens_raw = (os.environ.get("ETL_LLM_MAX_OUTPUT_TOKENS") or "").strip()
+        temperature_raw = (os.environ.get("ETL_LLM_TEMPERATURE") or "").strip()
         try:
             timeout_seconds = float(timeout_raw) if timeout_raw else 30.0
         except ValueError as exc:
@@ -256,6 +390,13 @@ class LlmProviderConfig:
                 "LLM_MAX_TOKENS_INVALID",
                 "ETL_LLM_MAX_OUTPUT_TOKENS 不是合法整数",
             ) from exc
+        try:
+            temperature = float(temperature_raw) if temperature_raw else 0.0
+        except ValueError as exc:
+            raise LlmConfigurationError(
+                "LLM_TEMPERATURE_INVALID",
+                "ETL_LLM_TEMPERATURE 不是合法数字",
+            ) from exc
         return cls(
             provider=provider,  # type: ignore[arg-type]
             api_key=api_key,
@@ -263,6 +404,7 @@ class LlmProviderConfig:
             model=model or default_model,
             timeout_seconds=timeout_seconds,
             max_output_tokens=max_output_tokens,
+            temperature=temperature,
         )
 
 
@@ -541,6 +683,18 @@ def create_structured_llm_client(
     return OpenAICompatibleClient.from_config(resolved, client=client)
 
 
+def create_llm_client_from_settings(
+    settings: Any,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> StructuredLlmClient | None:
+    """应用装配入口：从 ``Settings`` 构造受管 LLM 客户端（未启用返回 ``None``）。"""
+    return create_structured_llm_client(
+        LlmProviderConfig.from_settings(settings),
+        client=client,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 只读元数据快照视图
 # ---------------------------------------------------------------------------
@@ -660,6 +814,17 @@ def _type_family(raw_type: str) -> str:
 
 def _is_numeric_family(family: str) -> bool:
     return family in {"INTEGER", "DECIMAL", "FLOAT"}
+
+
+def detect_dedup_intent(text: object) -> bool:
+    """判断需求文本是否表达了去重 / 仅保留最新记录的意图。
+
+    供意图解析（是否触发去重槽位）与确定性门禁（是否必须存在 dedup_strategy）共用，
+    保证"用户说了要只留一条"与"制品必须真的去重"之间不存在静默缺口。
+    """
+    if not isinstance(text, str):
+        return False
+    return bool(DEDUP_INTENT_PATTERN.search(text))
 
 
 def _json_value_kind(family: str) -> str:
@@ -832,7 +997,9 @@ class DeterministicSynthesizer:
             "write_mode": write_mode,
             "pii_waivers": [],
         }
-        quality = self._build_quality_contract(source_profiles, target, mappings)
+        quality = self._build_quality_contract(
+            source_profiles, target, mappings, request.user_request
+        )
         supervision = self._build_supervision_contract(source_profiles, quality)
         return SynthesisResult(
             plan=plan,
@@ -951,9 +1118,16 @@ class DeterministicSynthesizer:
         source_profiles: Sequence[ProfileTable],
         target: ProfileTable,
         mappings: Sequence[Mapping[str, Any]],
+        user_request: str = "",
     ) -> dict[str, Any]:
-        rules: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
+        # 需求文本中显式声明的谓词优先（用户说了"过滤 X 为 Y"就必须真的分流），
+        # 其后追加 Schema 启发式规则（金额非负 / 非空）作为兜底默认值。
+        rules: list[dict[str, Any]] = derive_quality_rules_from_request(
+            user_request, mappings, target
+        )
+        seen: set[tuple[str, str]] = {
+            (str(rule["column"]), str(rule["sql_predicate"])) for rule in rules
+        }
         profiles_by_table = {profile.table_name: profile for profile in source_profiles}
         for mapping in mappings:
             target_column = target.column(str(mapping["target_column"]))
@@ -999,6 +1173,113 @@ class DeterministicSynthesizer:
             "max_amplification_ratio": 1.2,
             "max_rejection_rate": float(quality_contract.get("max_rejection_rate", 0.20)),
         }
+
+
+def _unquote_literal(raw: str) -> str:
+    """去掉需求文本中值两端的引号（中英文引号均可）。"""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] in "\"'“”‘’" and text[-1] in "\"'“”‘’":
+        text = text[1:-1].strip()
+    return text
+
+
+def _comparison_literal(target: ProfileTable, column_name: str, value: str) -> str:
+    """按目标列类型渲染字面量：数值列用裸数字，其余用转义后的 SQL 字符串。"""
+    column = target.column(column_name)
+    family = column.family if column is not None else "OTHER"
+    if _is_numeric_family(family) and re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+        return value
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _predicate_parses(predicate: str) -> bool:
+    """用 sqlglot 预校验谓词可解析，避免把不可编译片段写进制品。"""
+    try:
+        sqlglot.parse_one(
+            f"SELECT 1 FROM __quality_probe WHERE {predicate}"  # noqa: S608 - 仅静态解析，绝不执行
+        )
+    except Exception:  # noqa: BLE001 —— 任何解析失败都视为不安全
+        return False
+    return True
+
+
+def derive_quality_rules_from_request(
+    user_request: str,
+    mappings: Sequence[Mapping[str, Any]],
+    target: ProfileTable,
+) -> list[dict[str, Any]]:
+    """从需求文本确定性推导质量规则（保守、可解释、绝不猜测）。
+
+    仅处理同时满足三个条件的句子：
+
+    1. 明确点名了**已映射的真实列**（源列或目标列，大小写不敏感）；
+    2. 明确给出比较关系（``为/等于/==``）与字面量，或明确的否定语义（负数/空）；
+    3. 生成的谓词能被 ``sqlglot`` 解析（否则放弃，交由门禁/PDP 处理）。
+
+    因此"只保留 response_latency_ms 合法的记录"这类无法安全落成具体谓词的表述**不会**
+    被臆测，避免把过滤语义编造成错误的质量规则。返回值保持确定性顺序（句式表顺序 +
+    文本出现顺序），并已按 ``(column, sql_predicate)`` 去重。
+    """
+    request = user_request if isinstance(user_request, str) else ""
+    if not request.strip() or not mappings:
+        return []
+
+    by_target: dict[str, str] = {}
+    by_source: dict[str, str] = {}
+    for mapping in mappings:
+        target_column = str(mapping.get("target_column") or "").strip()
+        source_column = str(mapping.get("source_column") or "").strip()
+        if target_column:
+            by_target.setdefault(target_column.lower(), target_column)
+        if source_column and target_column:
+            by_source.setdefault(source_column.lower(), target_column)
+
+    def resolve(raw: str) -> str | None:
+        key = raw.strip().strip("`").lower()
+        if not key:
+            return None
+        return by_target.get(key) or by_source.get(key)
+
+    rules: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for pattern, kind in _DERIVED_RULE_PATTERNS:
+        for match in pattern.finditer(request):
+            column = resolve(match.group("column") or "")
+            if column is None:
+                continue
+            if kind in {"FORBID", "REQUIRE"}:
+                value = _unquote_literal(match.group("literal") or "")
+                if not value:
+                    continue
+                operator = "<>" if kind == "FORBID" else "="
+                predicate = (
+                    f"{column} {operator} {_comparison_literal(target, column, value)}"
+                )
+            elif kind == "NON_NEGATIVE":
+                predicate = f"{column} >= 0"
+            else:
+                predicate = f"{column} IS NOT NULL"
+
+            if not _predicate_parses(predicate):
+                continue
+            signature = (column, predicate)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            suffix = re.sub(r"[^A-Za-z0-9_]", "_", column).upper()
+            code_kind, description = _DERIVED_RULE_META[kind]
+            rules.append(
+                {
+                    "rule_id": f"{code_kind}_{suffix}"[:64],
+                    "column": column,
+                    "sql_predicate": predicate,
+                    "error_code": f"ERR_{suffix}_{code_kind}"[:64],
+                    "description": f"{column} {description}（由需求文本确定性推导）",
+                }
+            )
+            if len(rules) >= 8:
+                return rules
+    return rules
 
 
 def _amount_rule(target_column: str) -> dict[str, Any]:

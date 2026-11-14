@@ -159,6 +159,8 @@ export const useStudioStore = defineStore('studio', () => {
   const session = ref<ConversationSession | null>(null)
   const requirement = ref('')
   const chatResponse = ref<ChatResponse | null>(null)
+  const generationProvider = ref<string>('DETERMINISTIC')
+  const generationFallbackNote = ref<string | null>(null)
   const isGenerating = ref(false)
   const isResuming = ref(false)
   const errorMessage = ref('')
@@ -416,6 +418,8 @@ export const useStudioStore = defineStore('studio', () => {
 
   function applyChatResponse(response: ChatResponse): void {
     chatResponse.value = response
+    generationProvider.value = response.generation_provider || 'DETERMINISTIC'
+    generationFallbackNote.value = response.generation_fallback_note || null
     if (response.status === 'INTERRUPTED_CLARIFICATION' && response.clarification_request) {
       const next: Record<string, string | boolean> = {}
       for (const question of response.clarification_request.questions) {
@@ -665,6 +669,8 @@ export const useStudioStore = defineStore('studio', () => {
     session,
     requirement,
     chatResponse,
+    generationProvider,
+    generationFallbackNote,
     isGenerating,
     isResuming,
     errorMessage,

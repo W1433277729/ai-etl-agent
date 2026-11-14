@@ -228,6 +228,10 @@ export interface ChatResponse {
   session_id: string
   thread_id: string
   workflow_status: ConversationWorkflowStatus | string
+  /** 候选制品来源：`DETERMINISTIC` 或具体 LLM 客户端类名。 */
+  generation_provider: string
+  /** LLM 不可用/输出非法时的确定性回退说明。 */
+  generation_fallback_note: string | null
   clarification_request: ClarificationRequest | null
   candidate_etl_plan: EtlPlan | null
   candidate_hocon: string | null

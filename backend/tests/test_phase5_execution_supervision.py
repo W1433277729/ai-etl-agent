@@ -50,6 +50,11 @@ from app.core.security import get_current_user
 from app.harness.capability_issuer import HARNESS_TOOL_ROLLBACK
 from app.harness.outbox_service import DISPATCH_SEATUNNEL_JOB
 from app.harness.tool_broker import get_redis_client, get_tool_broker
+from app.langgraph_agent.llm_provider import (
+    ProfileColumn,
+    ProfileTable,
+    derive_quality_rules_from_request,
+)
 from app.models.enums import DataSourceTypeEnum, ExecutionStatusEnum, OutboxStatusEnum
 from app.schemas.etl_plan import (
     DedupStrategy,
@@ -2094,3 +2099,80 @@ async def test_execution_metrics_series_round_trip_and_fallback() -> None:
     assert "secret" not in str(invalid.value.detail)
 
     clear_redis_client_cache()
+
+
+# ===========================================================================
+# 自然语言推导的质量规则必须能被数据面真实执行（B 修复的端到端证明）
+# ===========================================================================
+async def test_nl_derived_quality_rule_is_executed_by_data_plane(workdir: Path) -> None:
+    """需求文本推导出的谓词必须真的分流数据，而不是只停留在 Schema 里。"""
+    source_path = workdir / "nl_rule_source.db"
+    target_path = workdir / "nl_rule_target.db"
+    _seed_shop_source(source_path)
+    _seed_shop_target(target_path)
+
+    plan = _shop_plan()
+    target_profile = ProfileTable(
+        table_name="order_wide",
+        columns=(
+            ProfileColumn(
+                name="order_id",
+                data_type="BIGINT",
+                nullable=False,
+                is_primary_key=True,
+            ),
+            ProfileColumn(name="status", data_type="VARCHAR", nullable=True),
+            ProfileColumn(name="amount", data_type="DECIMAL", nullable=True),
+        ),
+        primary_keys=("order_id",),
+        pii_columns={},
+    )
+    mappings = [
+        {
+            "source_table": mapping.source_table,
+            "source_column": mapping.source_column,
+            "target_column": mapping.target_column,
+        }
+        for mapping in plan.field_mappings
+    ]
+    derived = derive_quality_rules_from_request(
+        "汇总订单与用户，只保留 status 为 'PAID' 的记录",
+        mappings,
+        target_profile,
+    )
+    assert [(rule["column"], rule["sql_predicate"]) for rule in derived] == [
+        ("status", "status = 'PAID'")
+    ]
+    quality = QualityContract(
+        rules=[QualityRule(**rule) for rule in derived],
+        max_rejection_rate=0.20,
+    )
+
+    source = SqliteStreamingConnection(source_path, read_only=True)
+    target = SqliteStreamingConnection(target_path)
+    client = SeaTunnelZetaClient(mode=ExecutionMode.EMBEDDED)
+    try:
+        result = await client.execute(
+            plan=plan,
+            quality=quality,
+            source_connection=source,
+            target_connection=target,
+            batch_size=50,
+        )
+        assert result.status is JobExecutionStatus.FINISHED
+        # 去重后 4 行；status='' 的 order_id=1003 被推导规则分流
+        assert result.metrics.valid_write_rows == 3
+        assert result.metrics.error_redirect_rows == 1
+        assert result.metrics.rejection_rate == pytest.approx(0.25)
+
+        error_rows = _fetch_rows(
+            target_path,
+            "SELECT order_id, error_code, rule_expr FROM order_wide_err",
+        )
+        assert [row["order_id"] for row in error_rows] == [1003]
+        assert error_rows[0]["error_code"] == derived[0]["error_code"]
+        assert error_rows[0]["rule_expr"] == "status = 'PAID'"
+    finally:
+        await source.close()
+        await target.close()
+        await client.aclose()

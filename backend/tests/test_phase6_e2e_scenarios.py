@@ -29,9 +29,12 @@ from app.benchmark.demo_scenarios import (
     SCENARIO1_EXPECTED_VALID_ROWS,
     SCENARIO2_EXPECTED_ERROR_ROWS,
     SCENARIO2_EXPECTED_READ_ROWS,
+    SCENARIO2_SOURCE_PROFILES,
+    SCENARIO2_TARGET_PROFILE,
     DemoEnvironment,
     DemoScenarioResult,
     count_table_rows,
+    generate_plan_via_graph,
     run_scenario1,
     run_scenario2,
     scenario2_aborted_status,
@@ -51,7 +54,12 @@ from app.harness.tool_broker import (
     ToolBroker,
 )
 from app.models.enums import ExecutionStatusEnum, PreparationStatusEnum, RiskLevelEnum
-from app.worker.seatunnel_client import SqliteStreamingConnection
+from app.supervision.monitor import BreachType, HardAbortSignal, RuntimeSupervisor
+from app.worker.seatunnel_client import (
+    ExecutionMode,
+    SeaTunnelZetaClient,
+    SqliteStreamingConnection,
+)
 from app.worker.tasks import (
     ATOMIC_SWAP_PUBLISHED,
     EXECUTION_ABORTED_BY_SUPERVISOR,
@@ -747,3 +755,135 @@ def asyncio_run(coroutine: Any) -> Any:
     import asyncio as _asyncio
 
     return _asyncio.run(coroutine)
+
+
+# ===========================================================================
+# B 修复验收：纯自然语言（无 demo enricher）必须生成场景 2 的质量规则
+# ===========================================================================
+async def test_nl_only_prompt_derives_scenario2_quality_rule(workdir: Path) -> None:
+    """Studio 纯自然语言路径必须把"过滤 response_latency_ms 为 X"落成真实质量规则。
+
+    修复前：``quality_contract.rules == []``（规则只由 demo enricher 注入），
+    导致浏览器里重新生成场景 2 时拒绝率恒为 0、永远不会触发 20% 硬中断。
+    """
+    env = await build_demo_environment(workdir)
+    scenario2 = env.scenario2
+    outcome = await generate_plan_via_graph(
+        pipeline_id=uuid.uuid4(),
+        tenant_id=env.tenant_id,
+        maker_id=env.users["maker"].user_id,
+        user_request=(
+            "把 raw_access_logs 清洗后写入 clean_access_logs，"
+            "过滤 response_latency_ms 为 TIMEOUT_CORRUPTED 的记录"
+        ),
+        source_ds=scenario2.source_ds,
+        target_ds=scenario2.target_ds,
+        source_profiles=SCENARIO2_SOURCE_PROFILES,
+        target_profile=SCENARIO2_TARGET_PROFILE,
+        resume_answers=None,
+    )
+    assert outcome.interrupted is False
+    assert outcome.gate_passed is True
+    assert outcome.gate_report["errors"] == []
+
+    matching = [
+        rule for rule in outcome.quality.rules if rule.column == "response_latency_ms"
+    ]
+    assert [rule.sql_predicate for rule in matching] == [
+        "response_latency_ms <> 'TIMEOUT_CORRUPTED'"
+    ]
+    rule = matching[0]
+    assert rule.error_code.startswith("ERR_RESPONSE_LATENCY_MS_")
+    # 规则必须真的进入 HOCON 错误分流分支（而不是只存在于 Pydantic 对象里）
+    assert rule.sql_predicate in outcome.hocon
+    assert rule.error_code in outcome.hocon
+    # 27% 拒绝率由真实数据面计算，supervision 阈值仍为 20%
+    assert outcome.supervision.max_rejection_rate == pytest.approx(0.20)
+
+
+async def test_nl_derived_rule_triggers_supervisor_abort_on_real_data(
+    workdir: Path,
+) -> None:
+    """纯自然语言生成的规则 + 真实数据面 = 27% 拒绝率触发硬中断（不再依赖 enricher）。"""
+    env = await build_demo_environment(workdir)
+    scenario2 = env.scenario2
+    outcome = await generate_plan_via_graph(
+        pipeline_id=uuid.uuid4(),
+        tenant_id=env.tenant_id,
+        maker_id=env.users["maker"].user_id,
+        user_request=(
+            "把 raw_access_logs 清洗后写入 clean_access_logs，"
+            "过滤 response_latency_ms 为 TIMEOUT_CORRUPTED 的记录"
+        ),
+        source_ds=scenario2.source_ds,
+        target_ds=scenario2.target_ds,
+        source_profiles=SCENARIO2_SOURCE_PROFILES,
+        target_profile=SCENARIO2_TARGET_PROFILE,
+        resume_answers=None,
+    )
+    assert outcome.gate_passed is True
+
+    supervisor = RuntimeSupervisor(contract=outcome.supervision, job_id="nl-s2")
+    snapshots: list[Any] = []
+
+    async def on_metrics(snapshot: Any) -> None:
+        snapshots.append(snapshot)
+        await supervisor.check(snapshot)
+
+    source = SqliteStreamingConnection(env.dataset.log_source_path, read_only=True)
+    target = SqliteStreamingConnection(env.dataset.log_target_path)
+    client = SeaTunnelZetaClient(mode=ExecutionMode.EMBEDDED)
+    try:
+        with pytest.raises(HardAbortSignal) as signal:
+            await client.execute(
+                plan=outcome.plan,
+                quality=outcome.quality,
+                source_connection=source,
+                target_connection=target,
+                on_metrics=on_metrics,
+                batch_size=1000,
+            )
+        snapshot = snapshots[-1]
+        assert snapshot.read_rows == SCENARIO2_EXPECTED_READ_ROWS == 500
+        assert snapshot.error_redirect_rows == SCENARIO2_EXPECTED_ERROR_ROWS == 135
+        assert snapshot.rejection_rate == pytest.approx(0.27)
+        assert signal.value.breach.breach_type is BreachType.REJECTION_RATE
+        assert supervisor.aborted is True
+        # 硬中断发生在 Swap 之前：影子表绝不允许被发布为正式表
+        assert await count_table_rows(env.dataset.log_target_path, "clean_access_logs") == 1
+    finally:
+        await source.close()
+        await target.close()
+        await client.aclose()
+
+
+# ===========================================================================
+# A 修复验收：单表 + 同义改写去重必须中断澄清，而不是静默丢弃
+# ===========================================================================
+async def test_nl_paraphrase_single_table_dedup_now_interrupts(workdir: Path) -> None:
+    """修复前："重复的 log_id 只保留最后一条" 既不去重、门禁也放行（静默错误）。"""
+    env = await build_demo_environment(workdir)
+    scenario2 = env.scenario2
+    outcome = await generate_plan_via_graph(
+        pipeline_id=uuid.uuid4(),
+        tenant_id=env.tenant_id,
+        maker_id=env.users["maker"].user_id,
+        user_request=(
+            "把 raw_access_logs 里重复的 log_id 只保留最后一条，"
+            "清洗后写入 clean_access_logs"
+        ),
+        source_ds=scenario2.source_ds,
+        target_ds=scenario2.target_ds,
+        source_profiles=SCENARIO2_SOURCE_PROFILES,
+        target_profile=SCENARIO2_TARGET_PROFILE,
+        resume_answers={"dedup_order_by_column": "log_ts"},
+    )
+    assert outcome.interrupted is True
+    assert outcome.clarification_request is not None
+    slots = {question["slot"] for question in outcome.clarification_request["questions"]}
+    assert "dedup_order_by_column" in slots
+
+    assert outcome.plan.dedup_strategy is not None
+    assert outcome.plan.dedup_strategy.partition_keys == ["log_id"]
+    assert outcome.plan.dedup_strategy.order_by_column == "log_ts"
+    assert outcome.gate_passed is True
