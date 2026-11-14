@@ -8,8 +8,11 @@
 #   redis          : Replay Guard 原子拦截 + 实时指标缓存 + Pub/Sub
 #   seatunnel-zeta : 数据面引擎（SeaTunnel Zeta 3.1.0 单节点，REST API v2，端口 5801）
 #
-# 所有密钥均通过 .env（参考 .env.example）注入，严禁把真实密码写入本文件。
-# 启动：docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+# 所有基础设施密钥通过 deploy/.env（模板 deploy/.env.example）注入，严禁把真实密码
+# 写入本文件。应用侧变量（数据库连接串 / Ed25519 / LLM 等）不在本编排内，见
+# backend/.env.example → backend/.env。
+# 启动：docker compose -f deploy/docker-compose.yml up -d
+#       （compose 会自动加载同目录 deploy/.env；也可显式 --env-file deploy/.env）
 # =============================================================================
 
 name: etl-agent-platform

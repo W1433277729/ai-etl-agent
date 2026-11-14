@@ -4,7 +4,8 @@
 # 说明：
 #   - 「控制面」= FastAPI + LangGraph + PostgreSQL（元数据/门禁/审批/令牌/监督）
 #   - 「数据面」= SeaTunnel Zeta（或本地 Embedded Streaming Runner）
-#   - 所有命令都不含明文凭据；密钥通过 deploy/.env 注入（见 deploy/.env.example）
+#   - 所有命令都不含明文凭据；基础设施变量走 deploy/.env（模板 deploy/.env.example），
+#     应用运行变量走 backend/.env（模板 backend/.env.example），两者互不读取。
 #
 # 常用目标：
 #   make up            启动本地靶场（control-pg / target-dw-pg / source-mysql / redis / seatunnel-zeta）
