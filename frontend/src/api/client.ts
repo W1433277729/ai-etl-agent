@@ -48,6 +48,7 @@ export interface TokenResponse {
   tenant_id: string
   roles: RoleEnum[]
   display_name: string
+  project_id?: string | null
 }
 
 /** GET /api/v1/auth/me -> UserProfileResponse */
@@ -57,6 +58,7 @@ export interface UserProfile {
   username: string
   display_name: string
   roles: RoleEnum[]
+  project_id?: string | null
 }
 
 /** GET /api/v1/auth/demo-personas -> DemoPersonaResponse[]（永不含密码） */
@@ -90,6 +92,8 @@ export interface OverviewSummary {
 // Token 存取（仅浏览器端）
 // ---------------------------------------------------------------------------
 export const ACCESS_TOKEN_STORAGE_KEY = 'etl_agent.access_token'
+export const ACTIVE_PROJECT_STORAGE_KEY = 'etl_agent.active_project'
+export const UNAUTHORIZED_EVENT = 'etl:unauthorized'
 
 // localStorage 在隐私模式 / 沙箱 iframe 中可能不可写；内存副本保证当前会话仍可鉴权。
 let memoryToken: string | null = null
@@ -111,6 +115,30 @@ export function setStoredToken(token: string): void {
     window.localStorage.setItem(ACCESS_TOKEN_STORAGE_KEY, token)
   } catch {
     // 降级为纯内存会话，不打断登录流程。
+  }
+}
+
+let memoryProjectId: string | null = null
+
+export function getActiveProjectId(): string | null {
+  if (memoryProjectId) return memoryProjectId
+  try {
+    return window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function setActiveProjectId(projectId: string | null): void {
+  memoryProjectId = projectId
+  try {
+    if (projectId) {
+      window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, projectId)
+    } else {
+      window.localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY)
+    }
+  } catch {
+    /* 忽略存储失败 */
   }
 }
 
@@ -295,6 +323,10 @@ apiClient.interceptors.request.use((config) => {
   if (token) {
     config.headers.set('Authorization', `Bearer ${token}`)
   }
+  const projectId = getActiveProjectId()
+  if (projectId) {
+    config.headers.set('X-Project-Id', projectId)
+  }
   return config
 })
 
@@ -308,6 +340,9 @@ apiClient.interceptors.response.use(
       const serverMessage = normalizeMessage(axiosError.response?.data)
       if (status === 401) {
         clearStoredToken()
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
+        }
       }
       const message = serverMessage || detail || axiosError.message || '请求失败'
       return Promise.reject(new ApiError(message, status, detail))

@@ -20,7 +20,9 @@
 
 SHELL := /bin/bash
 COMPOSE := docker compose -f deploy/docker-compose.yml
-PYTHON ?= python
+# Windows / POSIX 自动探测 backend/.venv；也可显式 `make ... PYTHON=...` 覆盖。
+VENV_PY := $(firstword $(wildcard backend/.venv/Scripts/python.exe backend/.venv/bin/python))
+PYTHON ?= $(if $(VENV_PY),$(VENV_PY),python)
 BACKEND := backend
 PYTEST := $(PYTHON) -m pytest
 API_BASE ?= http://127.0.0.1:8000
@@ -30,7 +32,7 @@ OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
 SECURITY_APPROVER_TOKEN ?= $(shell echo "$${SECURITY_APPROVER_TOKEN}")
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down logs ps migrate seed seed-demo test test-phase5 test-phase6 benchmark lint fmt api worker beat frontend-build clean
+.PHONY: help install up down logs ps migrate seed seed-demo e2e-real test test-phase5 test-phase6 benchmark benchmark-real lint fmt api worker beat dev frontend-build clean
 
 help: ## 显示所有可用命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -67,6 +69,9 @@ migrate: ## 执行 Alembic 迁移到最新版本（创建 18 张核心表 + 不�
 seed: ## 写入演示租户 + 5 个独立角色账号 + 项目成员关系（幂等，需先 migrate）
 	cd $(BACKEND) && $(PYTHON) -m app.scripts.seed_control_plane
 
+e2e-real: ## 真实 MySQL -> SeaTunnel Zeta -> PostgreSQL 端到端验收（需先 make up / api / worker）
+	cd $(BACKEND) && $(PYTHON) -m app.scripts.e2e_real
+
 seed-demo: ## 通过 API 一键初始化两大演示业务场景（需 API 已启动 + 已 seed）
 	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/seed-demo-environment" \
 		-H "Authorization: Bearer $(OPERATOR_TOKEN)" \
@@ -75,9 +80,8 @@ seed-demo: ## 通过 API 一键初始化两大演示业务场景（需 API 已�
 # ---------------------------------------------------------------------------
 # 服务
 # ---------------------------------------------------------------------------
-api: ## 启动控制面 API（开发模式，热重载）
-	cd $(BACKEND) && $(PYTHON) -m uvicorn app.main:app --reload \
-		--host $${API_HOST:-127.0.0.1} --port $${API_PORT:-8000}
+api: ## 启动控制面 API（Windows 必需的 SelectorEventLoop 启动器）
+	cd $(BACKEND) && $(PYTHON) -m app.serve
 
 worker: ## 启动 Celery Worker（数据面执行队列）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
@@ -86,14 +90,17 @@ worker: ## 启动 Celery Worker（数据面执行队列）
 beat: ## 启动 Celery Beat（Outbox Relay 每 5 秒投递）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app beat --loglevel=INFO
 
+dev: ## 本地一键启动 API + Worker + Beat（三进程托管，Ctrl+C 全部关闭）
+	cd $(BACKEND) && $(PYTHON) -m app.scripts.dev_stack
+
 frontend-build: ## 前端生产构建
 	cd frontend && npm install && npm run build
 
 # ---------------------------------------------------------------------------
 # 质量门禁
 # ---------------------------------------------------------------------------
-test: ## 后端全量回归（Phase 1 ~ Phase 6）
-	cd $(BACKEND) && $(PYTEST) tests -v
+test: ## 后端离线全量回归（不含需要 Docker 的 integration）
+	cd $(BACKEND) && $(PYTEST) tests -m "not integration" -v
 
 test-phase5: ## 数据面执行与运行时监督（T5.1 ~ T5.4）
 	cd $(BACKEND) && $(PYTEST) tests/test_phase5_execution_supervision.py -v
@@ -105,6 +112,9 @@ benchmark: ## 运行 L0/L1/L2 分层评测（需要 SECURITY_APPROVER 或 AUDITO
 	@curl -fsS -X POST "$(API_BASE)/api/v1/benchmark/run" \
 		-H "Authorization: Bearer $(SECURITY_APPROVER_TOKEN)" \
 		-H "Content-Type: application/json" -d '{}' | $(PYTHON) -m json.tool
+
+benchmark-real: ## 真实 L2 Benchmark：MySQL -> SeaTunnel Zeta -> PostgreSQL（需 up/api/worker/beat）
+	cd $(BACKEND) && BENCHMARK_ENV=real $(PYTEST) tests/test_phase7_real_benchmark.py -m integration -v
 
 lint: ## 静态检查（ruff）
 	cd $(BACKEND) && $(PYTHON) -m ruff check app tests

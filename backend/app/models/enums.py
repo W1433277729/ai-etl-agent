@@ -97,7 +97,9 @@ class DataSourceTypeEnum(StrEnum):
     DORIS = "DORIS"
     CLICKHOUSE = "CLICKHOUSE"
     CSV = "CSV"
+    JSON = "JSON"
     PARQUET = "PARQUET"
+    EXCEL = "EXCEL"
     S3 = "S3"
     REST_API = "REST_API"
 

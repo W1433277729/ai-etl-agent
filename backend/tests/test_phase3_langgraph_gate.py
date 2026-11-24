@@ -444,9 +444,9 @@ def test_etl_plan_to_hocon_compiler(credential_env: tuple[str, str]) -> None:
     assert "INNER JOIN src_1 ON src_0.user_id = src_1.id" in joined_sql
     assert (
         f"ROW_NUMBER() OVER (PARTITION BY src_0.order_id "
-        f"ORDER BY CAST(src_0.updated_at AS TIMESTAMPTZ) DESC) AS {DEDUP_ROW_NUMBER_COLUMN}"
+        f"ORDER BY CAST(src_0.updated_at AS TIMESTAMP_TZ) DESC) AS {DEDUP_ROW_NUMBER_COLUMN}"
     ) in joined_sql
-    assert "CAST(src_0.order_amount AS DECIMAL(18,2)) AS order_amount" in joined_sql
+    assert "order_amount AS order_amount" in joined_sql  # 类型 CAST 下沉到 valid 视图
     # 手机号 13812345678 -> 138****5678 的确定性脱敏表达式
     assert (
         "CONCAT(SUBSTRING(src_1.phone, 1, 3), '****', "
@@ -459,23 +459,23 @@ def test_etl_plan_to_hocon_compiler(credential_env: tuple[str, str]) -> None:
     assert valid_sql.startswith("SELECT")
     assert "FROM joined_records_view" in valid_sql
     assert "WHERE __etl_dedup_row_number = 1" in valid_sql
-    assert "COALESCE((order_amount >= 0), FALSE)" in valid_sql
-    assert "COALESCE((order_status IS NOT NULL AND order_status <> ''), FALSE)" in valid_sql
+    assert "(order_amount >= 0)" in valid_sql
+    assert "(order_status IS NOT NULL AND order_status <> '')" in valid_sql
     assert "OR " not in valid_sql  # 有效分支必须全部规则同时满足
     assert "src_0" not in valid_sql and "src_1" not in valid_sql
 
     error_sql = queries["error_records_view"]
     assert "FROM joined_records_view" in error_sql
-    assert "WHEN NOT COALESCE((order_amount >= 0), FALSE) THEN 'ERR_NEGATIVE_AMOUNT'" in (error_sql)
+    assert "WHEN order_amount < 0 THEN 'ERR_NEGATIVE_AMOUNT'" in (error_sql)
     assert "END AS error_code" in error_sql
     assert "END AS rule_expr" in error_sql
     assert "CURRENT_TIMESTAMP AS captured_at" in error_sql
     assert "CONCAT(" in error_sql and "AS raw_record_json" in error_sql
     assert "CHR(92)" in error_sql and "CHR(34)" in error_sql  # JSON 转义不依赖反斜杠字面量
     assert '"order_id":' in error_sql and '"phone":' in error_sql
-    assert "CAST(phone AS VARCHAR)" in error_sql  # 错误样本复用已脱敏视图
+    assert "CAST(phone AS STRING)" in error_sql  # 错误样本复用已脱敏视图
     assert "src_1.phone" not in error_sql
-    assert error_sql.count("NOT COALESCE") >= 2
+    assert error_sql.count("WHEN ") >= 4  # 两条规则 × (error_code + rule_expr) 两个 CASE
     assert " OR " in error_sql.split("WHERE", 1)[1]
 
     for name, sql in queries.items():
@@ -1503,12 +1503,14 @@ def test_deterministic_static_gate_validates_hocon_structure() -> None:
     result = _run_gate(plan, wrong_sink_input, quality)
     assert GateIssueCode.ERR_HOCON_VIEW_WIRING.value in _error_codes(result)
 
-    dropped_column, replaced = re.subn(
-        r"order_source,(\s+)updated_at(\s+)FROM joined_records_view",
-        r"order_status,\1updated_at\2FROM joined_records_view",
-        hocon,
-        count=1,
+    dropped_column = hocon.replace(
+        "        order_status,\n        order_source,\n"
+        "        CAST(updated_at AS TIMESTAMP_TZ) AS updated_at",
+        "        order_status,\n"
+        "        CAST(updated_at AS TIMESTAMP_TZ) AS updated_at",
+        1,
     )
+    replaced = 1 if dropped_column != hocon else 0
     assert replaced == 1
     result = _run_gate(plan, dropped_column, quality)
     assert GateIssueCode.ERR_VALID_VIEW_COLUMNS_MISMATCH.value in _error_codes(result)
@@ -1843,6 +1845,31 @@ def test_synthesizer_merges_derived_quality_rules_into_contract() -> None:
     assert "response_latency_ms <> 'TIMEOUT_CORRUPTED'" in predicates
 
 
+def test_hocon_jdbc_host_override_for_containerized_data_plane() -> None:
+    """控制面宿主机地址与 Zeta 容器网络地址不同时，extra_params 可显式覆盖 JDBC 地址。"""
+    source = _datasource(
+        DataSourceTypeEnum.MYSQL,
+        database_name="shop_oltp",
+        port=3306,
+        username="etl_reader",
+        host="127.0.0.1",
+        extra_params={"jdbc_host": "source-mysql", "jdbc_port": 3306},
+    )
+    target = _datasource(
+        DataSourceTypeEnum.POSTGRESQL,
+        database_name="dw_olap",
+        port=5433,
+        username="dw_user",
+        host="127.0.0.1",
+        extra_params={"jdbc_host": "target-dw-pg", "jdbc_port": 5432},
+    )
+    plan = _make_plan()
+    quality = _make_quality()
+    hocon = compile_etl_plan_to_seatunnel_hocon(plan, quality, source, target)
+    assert "jdbc:mysql://source-mysql:3306/shop_oltp" in hocon
+    assert "jdbc:postgresql://target-dw-pg:5432/dw_olap" in hocon
+
+
 def test_deterministic_static_gate_pii_masking_and_waiver() -> None:
     plan, quality, _ = _gate_inputs()
 
@@ -2058,7 +2085,8 @@ async def test_langgraph_interrupt_resume_and_repair() -> None:
     )
     assert amount_mapping["cast_to"] == "NUMERIC(18,2)"
     hocon = resumed["candidate_hocon"]
-    assert "CAST(src_0.order_amount AS NUMERIC(18,2))" in hocon
+    # SeaTunnel CastFunction 只接受 DECIMAL 族名，编译器在 HOCON 中规范化为 DECIMAL。
+    assert "CAST(order_amount AS DECIMAL(18,2))" in hocon
     assert SECRET_CANARY not in hocon
     assert set(_PLACEHOLDER_PATTERN.findall(hocon)) == {
         SOURCE_CREDENTIAL_PLACEHOLDER,
@@ -2538,6 +2566,7 @@ class _InMemoryStudioStore:
         source_datasource_id: uuid.UUID,
         target_datasource_id: uuid.UUID,
         created_by: uuid.UUID,
+        project_id: uuid.UUID | None = None,
     ) -> _PipelineRecord:
         now = datetime.now(UTC)
         record = _PipelineRecord(
@@ -2760,7 +2789,26 @@ class _InMemoryStudioRunner:
             checkpointer=self._saver,
         )
         snapshot = await graph.aget_state(self._config(thread_id))
-        return dict(snapshot.values)
+        values = dict(snapshot.values)
+        interrupts = list(getattr(snapshot, "interrupts", ()) or ())
+        if interrupts:
+            values["__interrupt__"] = interrupts
+        return values
+
+    async def astream_events(
+        self,
+        *,
+        thread_id: str,
+        state: EtlGraphState,
+        datasources: Mapping[str, Any],
+    ):
+        graph = self._graph(datasources)
+        async for event in graph.astream_events(
+            state,
+            self._config(thread_id),
+            version="v2",
+        ):
+            yield event
 
 
 def _profile_record(profile: MetadataProfilePayload) -> dict[str, Any]:
@@ -2885,7 +2933,7 @@ def test_studio_pipeline_chat_resume_freeze_and_ledger(
         mapping for mapping in plan["field_mappings"] if mapping["target_column"] == "order_amount"
     )
     assert amount_mapping["cast_to"] == "NUMERIC(18,2)"
-    assert "CAST(src_0.order_amount AS NUMERIC(18,2))" in resume_body["candidate_hocon"]
+    assert "CAST(order_amount AS DECIMAL(18,2))" in resume_body["candidate_hocon"]
     assert SECRET_CANARY not in resume_body["candidate_hocon"]
     dag = resume_body["dag"]
     node_ids = {node["id"] for node in dag["nodes"]}
@@ -3055,8 +3103,8 @@ def test_studio_version_diff_and_pipeline_validation(
     phone_mapping["pii_transform"] = "NONE"
     second_schema["field_mappings"] = second_mappings
     second_hocon = first_version.hocon_content.replace(
-        "COALESCE((order_amount >= 0), FALSE)",
-        "COALESCE((order_amount > 0), FALSE)",
+        "(order_amount >= 0)",
+        "(order_amount > 0)",
     )
     asyncio.run(
         environment.store.add_version(

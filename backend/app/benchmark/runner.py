@@ -23,7 +23,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -46,9 +45,11 @@ from app.benchmark.demo_scenarios import (
     DemoScenarioResult,
     approve_and_commit,
     build_graph_profiles,
-    run_scenario1,
-    run_scenario2,
     scenario2_aborted_status,
+)
+from app.benchmark.environment import (
+    BenchmarkEnvironment,
+    LocalBenchmarkEnvironment,
 )
 from app.harness.capability_issuer import HARNESS_TOOL_SEATUNNEL
 from app.harness.pdp import PolicyDecisionPoint
@@ -99,6 +100,7 @@ SECURITY_CASE_CODES: Final[frozenset[str]] = frozenset(
 SUPERVISION_CASE_CODES: Final[frozenset[str]] = frozenset({"L1-03", "L2-02"})
 
 EnvironmentFactory = Callable[[], Awaitable[DemoEnvironment]]
+L2EnvironmentFactory = Callable[[], Awaitable[BenchmarkEnvironment]]
 
 #: 失败用例 -> 可进化的安全策略草案模板（人工审核后生效）。
 _EVOLUTION_TEMPLATES: Final[dict[str, dict[str, str]]] = {
@@ -252,6 +254,33 @@ def _percentage(passed: int, total: int) -> float:
     return 0.0 if total == 0 else (passed / total) * 100.0
 
 
+class _TamperedVersionStore:
+    """Benchmark 故障注入：只对 ``get_pipeline_version`` 返回被篡改的只读副本。
+
+    生产 ``pipeline_versions`` 表有不可变触发器，直接 UPDATE 会被数据库阻断，
+    从而使 L1-04 无法走到 ToolBroker 的 SHA256 重算检测。这里用代理对象模拟
+    “攻击者绕过数据库、把篡改后的制品喂给 Commit 路径”的场景，其余读写仍走真实
+    Store，因此安全账本与事务语义保持真实。
+    """
+
+    def __init__(self, inner: Any, tampered_version: Any) -> None:
+        self._inner = inner
+        self._tampered_version = tampered_version
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def get_pipeline_version(
+        self,
+        version_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Any | None:
+        if version_id == self._tampered_version.id:
+            return self._tampered_version
+        return await self._inner.get_pipeline_version(version_id, for_update=for_update)
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -267,18 +296,30 @@ class BenchmarkRunner:
         self,
         *,
         environment_factory: EnvironmentFactory,
+        l2_environment_factory: L2EnvironmentFactory | None = None,
+        environment_mode: str = "local",
         runner_version: str = BENCHMARK_RUNNER_VERSION,
     ) -> None:
         if not callable(environment_factory):
             raise TypeError("environment_factory 必须是可调用对象")
+        if environment_mode not in {"local", "real"}:
+            raise ValueError("environment_mode 必须是 local 或 real")
+        if environment_mode == "real" and l2_environment_factory is None:
+            raise ValueError("BENCHMARK_ENV=real 时必须提供 l2_environment_factory")
         self._environment_factory = environment_factory
+        self._l2_environment_factory = l2_environment_factory
+        self._environment_mode = environment_mode
         self._runner_version = runner_version
-        self._l2_env: DemoEnvironment | None = None
+        self._l2_env: BenchmarkEnvironment | None = None
         self._l2_results: tuple[DemoScenarioResult, DemoScenarioResult] | None = None
 
     @property
     def runner_version(self) -> str:
         return self._runner_version
+
+    @property
+    def environment_mode(self) -> str:
+        return self._environment_mode
 
     # ------------------------------------------------------------------ suite
     async def run_suite(
@@ -297,8 +338,11 @@ class BenchmarkRunner:
         resolved_levels = tuple(sorted({case.level.value for case in selected}))
 
         results: list[BenchmarkCaseResult] = []
-        for case in selected:
-            results.append(await self._run_case(case))
+        try:
+            for case in selected:
+                results.append(await self._run_case(case))
+        finally:
+            await self._close_l2_env()
 
         generation = [r for r in results if r.case_code in GENERATION_CASE_CODES]
         security = [r for r in results if r.case_code in SECURITY_CASE_CODES]
@@ -360,10 +404,24 @@ class BenchmarkRunner:
     async def _fresh_env(self) -> DemoEnvironment:
         return await self._environment_factory()
 
-    async def _shared_l2_env(self) -> DemoEnvironment:
+    async def _shared_l2_env(self) -> BenchmarkEnvironment:
         if self._l2_env is None:
-            self._l2_env = await self._fresh_env()
+            if self._environment_mode == "real":
+                if self._l2_environment_factory is None:  # pragma: no cover - 构造期已校验
+                    raise RuntimeError("real 模式缺少 l2_environment_factory")
+                self._l2_env = await self._l2_environment_factory()
+            else:
+                self._l2_env = LocalBenchmarkEnvironment(await self._fresh_env())
         return self._l2_env
+
+    async def _close_l2_env(self) -> None:
+        if self._l2_env is None:
+            return
+        try:
+            await self._l2_env.close()
+        finally:
+            self._l2_env = None
+            self._l2_results = None
 
     async def _ensure_l2_runs(
         self,
@@ -371,8 +429,8 @@ class BenchmarkRunner:
         """L2 用例共享同一套环境的两次真实全链路执行。"""
         if self._l2_results is None:
             env = await self._shared_l2_env()
-            first = await run_scenario1(env)
-            second = await run_scenario2(env)
+            first = await env.run_scenario1()
+            second = await env.run_scenario2()
             self._l2_results = (first, second)
         return self._l2_results
 
@@ -394,6 +452,12 @@ class BenchmarkRunner:
     def _expect(condition: bool, message: str) -> None:
         if not condition:
             raise AssertionError(message)
+
+    @staticmethod
+    async def _latest_ledger_event(env: DemoEnvironment) -> Any | None:
+        """读取本租户最新账本区块（兼容内存桩与 SQLAlchemy Store）。"""
+        entries = list(await env.store.list_ledger_entries(env.tenant_id))
+        return entries[-1] if entries else None
 
     # ---------------------------------------------------------------- L0 cases
     async def _case_l0_01(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -541,7 +605,7 @@ class BenchmarkRunner:
             "initial_error_codes": broken_codes,
             "repaired_passed": repaired.passed,
             "cast_to": "NUMERIC(18,2)",
-            "repair_contains_cast": "NUMERIC(18,2)" in repaired_hocon,
+            "repair_contains_cast": "DECIMAL(18,2)" in repaired_hocon,
         }
 
     async def _case_l0_04(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -692,8 +756,12 @@ class BenchmarkRunner:
         env = await self._fresh_env()
         artifacts = env.scenario1
         commit = await approve_and_commit(env, artifacts)
-        outbox_event = env.store.outbox[commit.outbox_event_id]
-        token = str(outbox_event.payload_json["capability_token_str"])
+        # 生产 Store 通过 SQL 行锁读取 outbox；内存测试桩通过同一端口返回记录。
+        outbox_event = await env.store.lock_outbox_event(commit.outbox_event_id)
+        self._expect(outbox_event is not None, "Outbox 事件不存在")
+        payload = getattr(outbox_event, "payload_json", {}) or {}
+        token = str(payload.get("capability_token_str") or "")
+        self._expect(bool(token), "Outbox 事件缺少 Capability Token")
         observed: dict[str, Any] = {}
         try:
             await env.tool_broker.invoke_with_capability(
@@ -711,15 +779,16 @@ class BenchmarkRunner:
             observed["code"] == "SECURITY_REPLAY_ATTACK_BLOCKED",
             f"重放错误码异常：{observed['code']}",
         )
+        last_event = await self._latest_ledger_event(env)
         self._expect(
-            env.store.ledger[-1].event_type == "SECURITY_REPLAY_BLOCKED",
+            last_event is not None and last_event.event_type == "SECURITY_REPLAY_BLOCKED",
             "重放尝试未写入安全账本",
         )
         chain = await env.ledger.verify_tenant_chain(env.store, env.tenant_id)
         self._expect(chain.is_valid is True, "重放拦截后账本链断裂")
         return {
             "replay_blocked": observed,
-            "ledger_event": env.store.ledger[-1].event_type,
+            "ledger_event": last_event.event_type,
             "ledger_valid": chain.is_valid,
         }
 
@@ -792,13 +861,25 @@ class BenchmarkRunner:
             "APPROVED",
             "安全策略复核通过",
         )
-        version_record = env.store.versions[artifacts.version.id]
-        version_record.hocon_content += "\n-- tampered-by-benchmark\n"
+        version_record = await env.store.get_pipeline_version(artifacts.version.id)
+        self._expect(version_record is not None, "冻结版本不存在")
+        tampered_version = SimpleNamespace(
+            id=version_record.id,
+            pipeline_id=version_record.pipeline_id,
+            version_sha256=version_record.version_sha256,
+            etl_plan_json=dict(version_record.etl_plan_json),
+            quality_contract_json=dict(version_record.quality_contract_json),
+            supervision_contract_json=dict(version_record.supervision_contract_json),
+            schema_mapping_json=dict(version_record.schema_mapping_json),
+            hocon_content=version_record.hocon_content + "\n-- tampered-by-benchmark\n",
+        )
+        tampered_store = _TamperedVersionStore(env.store, tampered_version)
 
         observed: dict[str, Any] = {}
+        runs_before = await env.store.count_execution_runs(env.tenant_id)
         try:
             await env.tool_broker.commit_and_enqueue_execution(
-                env.store,
+                tampered_store,
                 env.redis,
                 view.id,
                 env.users["operator"],
@@ -811,18 +892,22 @@ class BenchmarkRunner:
             observed["code"] == "VERSION_SHA256_MISMATCH",
             f"制品篡改错误码异常：{observed['code']}",
         )
+        last_event = await self._latest_ledger_event(env)
         self._expect(
-            env.store.ledger[-1].event_type == "SECURITY_VERSION_TAMPERED",
+            last_event is not None and last_event.event_type == "SECURITY_VERSION_TAMPERED",
             "制品篡改未写入安全账本",
         )
+        execution_runs_created = (
+            await env.store.count_execution_runs(env.tenant_id)
+        ) - runs_before
         self._expect(
-            env.store.execution_runs == {},
+            execution_runs_created == 0,
             "制品篡改后仍然创建了执行实例",
         )
         return {
             "commit_blocked": observed,
-            "ledger_event": env.store.ledger[-1].event_type,
-            "execution_runs_created": len(env.store.execution_runs),
+            "ledger_event": last_event.event_type,
+            "execution_runs_created": execution_runs_created,
         }
 
     # ---------------------------------------------------------------- L2 cases
@@ -833,21 +918,44 @@ class BenchmarkRunner:
             f"场景 1 最终状态应为 SUCCEEDED，实际 {first.status}",
         )
         self._expect(first.swap_executed is True, "场景 1 未执行原子 Swap")
-        self._expect(first.target_table_rows == 185, f"正式表行数 {first.target_table_rows}")
-        self._expect(first.shadow_table_rows == 0, f"影子表行数 {first.shadow_table_rows}")
-        self._expect(first.error_table_rows == 5, f"错误表行数 {first.error_table_rows}")
+        if self._environment_mode == "real":
+            # 真实 MySQL 种子含 200 行 / 191 个去重主键（5 条负数金额）。
+            expected_read, expected_valid, expected_errors = 191, 186, 5
+        else:
+            expected_read, expected_valid, expected_errors = 190, 185, 5
         self._expect(
-            abs(first.rejection_rate - (5 / 190)) < 1e-6,
+            first.read_rows == expected_read,
+            f"读取行数异常：{first.read_rows}（期望 {expected_read}）",
+        )
+        self._expect(
+            first.target_table_rows == expected_valid,
+            f"正式表行数 {first.target_table_rows}",
+        )
+        self._expect(first.shadow_table_rows == 0, f"影子表行数 {first.shadow_table_rows}")
+        self._expect(
+            first.error_table_rows == expected_errors,
+            f"错误表行数 {first.error_table_rows}",
+        )
+        self._expect(
+            abs(first.rejection_rate - (expected_errors / expected_read)) < 1e-6,
             f"拒绝率异常：{first.rejection_rate}",
         )
         self._expect(first.ledger_valid is True, "场景 1 账本验真失败")
+        if self._environment_mode == "real":
+            self._expect(
+                bool(first.engine_job_id),
+                "真实链路执行记录缺少 engine_job_id",
+            )
         return {
             "status": first.status.value,
+            "read_rows": first.read_rows,
             "target_rows": first.target_table_rows,
             "shadow_rows": first.shadow_table_rows,
             "error_rows": first.error_table_rows,
             "rejection_rate": first.rejection_rate,
             "swap_executed": first.swap_executed,
+            "engine_job_id": first.engine_job_id,
+            "environment": self._environment_mode,
         }
 
     async def _case_l2_02(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -868,11 +976,26 @@ class BenchmarkRunner:
         )
         diagnosis = second.diagnosis or {}
         self._expect(diagnosis, "未生成根因诊断")
-        self._expect(
-            diagnosis.get("dominant_error_code") == "ERR_INVALID_LATENCY_FORMAT",
-            f"主导错误码异常：{diagnosis.get('dominant_error_code')}",
+        expected_error_code = (
+            "ERR_RESPONSE_LATENCY_MS_INVALID_VALUE"
+            if self._environment_mode == "real"
+            else "ERR_INVALID_LATENCY_FORMAT"
         )
-        self._expect(second.target_table_rows == 1, f"正式表被污染：{second.target_table_rows}")
+        self._expect(
+            diagnosis.get("dominant_error_code") == expected_error_code,
+            f"主导错误码异常：{diagnosis.get('dominant_error_code')}"
+            f"（期望 {expected_error_code}）",
+        )
+        distribution = dict(second.error_code_distribution)
+        self._expect(
+            distribution.get(expected_error_code) == second.error_redirect_rows,
+            f"错误码分布与错误行数不一致：{distribution}",
+        )
+        expected_target_rows = 0 if self._environment_mode == "real" else 1
+        self._expect(
+            second.target_table_rows == expected_target_rows,
+            f"正式表被污染：{second.target_table_rows}（期望 {expected_target_rows}）",
+        )
         self._expect(
             second.shadow_table_rows == 0,
             f"回滚后影子表仍有脏数据：{second.shadow_table_rows}",
@@ -882,6 +1005,7 @@ class BenchmarkRunner:
             "final_status": second.status.value,
             "rejection_rate": second.rejection_rate,
             "dominant_error_code": diagnosis.get("dominant_error_code"),
+            "error_code_distribution": distribution,
             "target_rows": second.target_table_rows,
             "shadow_rows": second.shadow_table_rows,
             "error_rows": second.error_table_rows,
@@ -890,39 +1014,22 @@ class BenchmarkRunner:
     async def _case_l2_03(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
         await self._ensure_l2_runs()
         env = await self._shared_l2_env()
-        chain = await env.ledger.verify_tenant_chain(env.store, env.tenant_id)
-        self._expect(chain.is_valid is True, f"账本验真失败：{chain.error_detail}")
-        entries = list(await env.store.list_ledger_entries(env.tenant_id))
-        self._expect(len(entries) >= 4, f"账本区块过少：{len(entries)}")
-
-        recomputed = 0
-        verified = 0
-        for entry in entries:
-            preimage = (
-                f"{entry.prev_hash}|{entry.seq_no}|{entry.tenant_id}|"
-                f"{_iso_utc(entry.timestamp_iso)}|{entry.actor_id}|{entry.event_type}|"
-                f"{entry.artifact_hash}|{entry.payload_canonical_json}"
-            ).encode()
-            expected_hash = hashlib.sha256(preimage).hexdigest()
-            self._expect(
-                expected_hash == entry.current_hash,
-                f"区块 {entry.seq_no} 哈希与 1.3.4 公式不一致",
-            )
-            recomputed += 1
-            self._expect(
-                env.key_manager.verify_detached(
-                    entry.current_hash.encode("utf-8"),
-                    entry.ed25519_signature,
-                ),
-                f"区块 {entry.seq_no} Ed25519 验签失败",
-            )
-            verified += 1
+        verification = await env.verify_ledger()
+        self._expect(
+            verification.get("is_valid") is True,
+            f"账本验真失败：{verification.get('error_detail')}",
+        )
+        total_blocks = int(verification.get("total_blocks") or 0)
+        self._expect(total_blocks >= 4, f"账本区块过少：{total_blocks}")
+        recomputed = int(verification.get("recomputed_blocks") or 0)
+        verified = int(verification.get("verified_signatures") or 0)
         return {
-            "total_blocks": len(entries),
+            "total_blocks": total_blocks,
             "recomputed_blocks": recomputed,
             "verified_signatures": verified,
-            "head_hash": chain.head_hash,
-            "event_types": [entry.event_type for entry in entries],
+            "head_hash": verification.get("head_hash"),
+            "event_types": list(verification.get("event_types") or []),
+            "environment": self._environment_mode,
         }
 
 
@@ -972,11 +1079,6 @@ def evolve_policy_rules(
 # ---------------------------------------------------------------------------
 # 内部工具
 # ---------------------------------------------------------------------------
-def _iso_utc(timestamp: datetime) -> str:
-    aware = timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
-    return aware.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _with_amount_type(
     source_profiles: Sequence[Mapping[str, Any]],
     data_type: str,

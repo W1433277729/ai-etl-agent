@@ -212,3 +212,30 @@ BEGIN
         '目标数仓初始化完成：schema=dw tables=6 error_contract_columns=5';
 END
 $$;
+
+-- ---------------------------------------------------------------------------
+-- 真实链路 E2E 专用目标表（backend/app/scripts/e2e_real.py）
+-- MySQL orders -> SeaTunnel Zeta -> PostgreSQL dw.orders_real
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS dw.orders_real (
+    order_id     BIGINT PRIMARY KEY,
+    user_id      BIGINT,
+    order_amount NUMERIC(18, 2),
+    updated_at   TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS dw.orders_real__shadow (
+    order_id     BIGINT PRIMARY KEY,
+    user_id      BIGINT,
+    order_amount NUMERIC(18, 2),
+    updated_at   TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS dw.orders_real_err (
+    err_id        SERIAL PRIMARY KEY,
+    order_id      BIGINT,
+    error_code    VARCHAR(64),
+    rule_expr     TEXT,
+    raw_record_json JSONB,
+    captured_at   TIMESTAMPTZ DEFAULT NOW()
+);

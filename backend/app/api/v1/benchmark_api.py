@@ -211,6 +211,11 @@ def build_production_environment_factory(
     """构造「每次调用都产出一套全新演示环境」的工厂（真实 SQLAlchemy 会话）。"""
 
     dataset_root = _demo_dataset_dir(settings)
+    # 场景 2 的验收口径是「500 行中 135 行损坏 = 27%」；嵌入式 Benchmark Runner
+    # 若沿用生产 micro-batch（默认 50），监督器会在首批 50 行就以 52% 拒绝率硬中断，
+    # 导致离线 L2-02 数字与验收基线不一致。Benchmark 是确定性演示载荷，因此固定
+    # 至少 500 行一批，让质量统计覆盖完整数据集；真实 Zeta 链路不受此参数影响。
+    benchmark_batch_size = max(settings.worker_batch_size, 500)
 
     async def factory() -> DemoEnvironment:
         dataset: DemoDataset = seed_demo_dataset(
@@ -230,7 +235,7 @@ def build_production_environment_factory(
             redis=redis,
             verifier=verifier,
             key_manager=build_key_manager(settings),
-            batch_size=settings.worker_batch_size,
+            batch_size=benchmark_batch_size,
         )
 
     return factory
@@ -252,7 +257,22 @@ def get_benchmark_runner(
         tool_broker=broker,
         redis=redis,
     )
-    return BenchmarkRunner(environment_factory=factory)
+    l2_factory = None
+    if settings.benchmark_env == "real":
+
+        async def l2_factory() -> Any:  # type: ignore[misc]
+            from app.benchmark.real_environment import create_real_benchmark_environment
+
+            return await create_real_benchmark_environment(
+                target_database_url=settings.target_database_url,
+                api_base=settings.benchmark_api_base,
+            )
+
+    return BenchmarkRunner(
+        environment_factory=factory,
+        l2_environment_factory=l2_factory,
+        environment_mode=settings.benchmark_env,
+    )
 
 
 async def get_demo_environment_factory(

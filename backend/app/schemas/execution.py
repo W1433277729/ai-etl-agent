@@ -73,6 +73,7 @@ class ExecutionRunSchema(BaseModel):
     rejection_rate: float | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    paused: bool = False
     created_at: datetime
     updated_at: datetime
 

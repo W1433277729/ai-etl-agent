@@ -718,6 +718,8 @@ class DemoScenarioResult:
     preparation_fingerprint: str | None = None
     rollback: ExecutionOutcome | None = None
     aborted_status: ExecutionStatusEnum | None = None
+    error_code_distribution: dict[str, int] = field(default_factory=dict)
+    engine_job_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -740,6 +742,8 @@ class DemoScenarioResult:
             "artifact_sha256": self.artifact_sha256,
             "preparation_fingerprint": self.preparation_fingerprint,
             "rollback": self.rollback.to_dict() if self.rollback is not None else None,
+            "error_code_distribution": dict(self.error_code_distribution),
+            "engine_job_id": self.engine_job_id,
         }
 
 
@@ -1315,12 +1319,15 @@ async def run_scenario1(env: DemoEnvironment) -> DemoScenarioResult:
     artifacts = env.scenario1
     run_view = await approve_and_commit(env, artifacts)
     relay_report = await outbox_relay_workflow(env.worker_context)
-    if relay_report.dispatched != 1:
+    # 共享 PostgreSQL 的 Benchmark 可能同时存在其他用例的 PENDING outbox 事件，
+    # 因此只要求本次 relay 至少投递一条，而不是严格等于 1。
+    if relay_report.dispatched < 1:
         raise RuntimeError(f"Outbox Relay 未投递执行事件：{relay_report}")
 
     run = await env.store.get_execution_run(run_view.execution_run_id)
     report = await env.store.get_quality_report(run_view.execution_run_id)
     chain = await env.ledger.verify_tenant_chain(env.store, env.tenant_id)
+    ledger_entries = list(await env.store.list_ledger_entries(env.tenant_id))
     target_rows = await count_table_rows(env.dataset.target_path, artifacts.plan.target_table)
     shadow_rows = await count_table_rows(env.dataset.target_path, artifacts.plan.shadow_table)
     error_rows = await count_table_rows(env.dataset.target_path, artifacts.plan.error_table)
@@ -1336,7 +1343,7 @@ async def run_scenario1(env: DemoEnvironment) -> DemoScenarioResult:
         target_table_rows=target_rows,
         shadow_table_rows=shadow_rows,
         error_table_rows=error_rows,
-        ledger_event_types=[entry.event_type for entry in env.store.ledger],
+        ledger_event_types=[entry.event_type for entry in ledger_entries],
         ledger_valid=chain.is_valid,
         ledger_head_hash=chain.head_hash,
         diagnosis=getattr(run, "root_cause_diagnosis_json", None),
@@ -1349,6 +1356,9 @@ async def run_scenario1(env: DemoEnvironment) -> DemoScenarioResult:
                 "",
             )
         ),
+        error_code_distribution=dict(
+            getattr(report, "error_code_distribution", None) or {}
+        ),
     )
 
 
@@ -1360,7 +1370,7 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
     artifacts = env.scenario2
     run_view = await approve_and_commit(env, artifacts)
     relay_report = await outbox_relay_workflow(env.worker_context)
-    if relay_report.dispatched != 1:
+    if relay_report.dispatched < 1:
         raise RuntimeError(f"Outbox Relay 未投递执行事件：{relay_report}")
 
     run_id = run_view.execution_run_id
@@ -1385,6 +1395,7 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
     )
     rolled_back = await env.store.get_execution_run(run_id)
     chain = await env.ledger.verify_tenant_chain(env.store, env.tenant_id)
+    ledger_entries = list(await env.store.list_ledger_entries(env.tenant_id))
     target_rows = await count_table_rows(
         env.dataset.log_target_path,
         artifacts.plan.target_table,
@@ -1410,7 +1421,7 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
         target_table_rows=target_rows,
         shadow_table_rows=shadow_rows,
         error_table_rows=error_rows,
-        ledger_event_types=[entry.event_type for entry in env.store.ledger],
+        ledger_event_types=[entry.event_type for entry in ledger_entries],
         ledger_valid=chain.is_valid,
         ledger_head_hash=chain.head_hash,
         diagnosis=getattr(run, "root_cause_diagnosis_json", None),
@@ -1419,6 +1430,9 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
         preparation_fingerprint=str(getattr(preparation, "preparation_fingerprint", "")),
         rollback=rollback_outcome,
         aborted_status=aborted_status,
+        error_code_distribution=dict(
+            getattr(report, "error_code_distribution", None) or {}
+        ),
     )
 
 

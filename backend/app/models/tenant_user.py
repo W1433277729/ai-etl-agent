@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint, text
+from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -30,6 +30,38 @@ class Tenant(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     project_members: Mapped[list[ProjectMember]] = relationship(
         back_populates="tenant",
+        cascade="all, delete-orphan",
+    )
+    projects: Mapped[list[Project]] = relationship(
+        back_populates="tenant",
+        cascade="all, delete-orphan",
+    )
+
+
+class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """租户内项目：资源隔离与成员角色绑定的边界。"""
+
+    __tablename__ = "projects"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "code", name="uq_projects_tenant_code"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
+
+    tenant: Mapped[Tenant] = relationship(back_populates="projects")
+    members: Mapped[list[ProjectMember]] = relationship(
+        back_populates="project",
         cascade="all, delete-orphan",
     )
 
@@ -62,15 +94,15 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 
 class ProjectMember(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """租户内角色绑定；联合唯一 ``(tenant_id, user_id, role)``。"""
+    """项目内角色绑定；联合唯一 ``(project_id, user_id, role)``。"""
 
     __tablename__ = "project_members"
     __table_args__ = (
         UniqueConstraint(
-            "tenant_id",
+            "project_id",
             "user_id",
             "role",
-            name="uq_project_members_tenant_user_role",
+            name="uq_project_members_project_user_role",
         ),
     )
 
@@ -78,6 +110,12 @@ class ProjectMember(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         PGUUID(as_uuid=True),
         ForeignKey("tenants.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=True,
         index=True,
     )
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -93,4 +131,5 @@ class ProjectMember(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     tenant: Mapped[Tenant] = relationship(back_populates="project_members")
+    project: Mapped[Project | None] = relationship(back_populates="members")
     user: Mapped[User] = relationship(back_populates="memberships")

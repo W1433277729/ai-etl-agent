@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { storeToRefs } from 'pinia'
 import { computed } from 'vue'
+import { ElMessage } from 'element-plus'
+import { useRouter } from 'vue-router'
+import {
+  ArrowDown,
+  DataLine,
+  Refresh,
+  SwitchButton,
+} from '@element-plus/icons-vue'
 
 import {
   PERSONA_CATALOG,
@@ -8,6 +15,7 @@ import {
   useAuthStore,
   type PersonaDefinition,
 } from '@/stores/authStore'
+import { useProjectStore } from '@/stores/projectStore'
 
 const emit = defineEmits<{
   (
@@ -24,573 +32,315 @@ const props = withDefaults(
 )
 
 const auth = useAuthStore()
-const { currentUser, currentRole, activePersonaKey, isSwitching, authError } =
-  storeToRefs(auth)
+const projectStore = useProjectStore()
+const router = useRouter()
 
 const canSeedDemo = computed(() => {
-  const role = currentRole.value
+  const role = auth.currentRole
   return role === 'MAKER' || role === 'OPERATOR' || role === 'SECURITY_APPROVER'
 })
 
 const activeMeta = computed(() =>
-  currentRole.value ? ROLE_META[currentRole.value] : null,
+  auth.currentRole ? ROLE_META[auth.currentRole] : null,
 )
+
+const initials = computed(() => auth.displayName.slice(0, 1) || 'U')
+const currentRoleShort = computed(() => auth.activePersona?.shortLabel ?? '演示账号')
 
 function isActive(persona: PersonaDefinition): boolean {
   return (
-    activePersonaKey.value === persona.key ||
-    currentUser.value?.username === persona.username
+    auth.activePersonaKey === persona.key ||
+    auth.currentUser?.username === persona.username
   )
 }
 
-async function selectPersona(persona: PersonaDefinition): Promise<void> {
-  if (isSwitching.value || isActive(persona)) {
-    return
-  }
+async function selectPersona(command: string): Promise<void> {
+  if (auth.isSwitching || !command) return
+  const persona = PERSONA_CATALOG.find((item) => item.key === command)
+  if (!persona || isActive(persona)) return
   try {
     await auth.switchPersona(persona.key)
+    await projectStore.loadProjects(auth.currentUser?.project_id ?? null)
+    ElMessage.success(`已切换为「${auth.displayName} · ${auth.roleLabel}」视角`)
   } catch {
-    // 错误已写入 authStore.authError，由本组件底部横幅展示。
+    ElMessage.error(auth.authError || '角色切换失败，请确认控制面已启动')
   }
+}
+
+function onDemoCommand(command: string): void {
+  if (command === 'reset' || command === 'scenario-1' || command === 'scenario-2' || command === 'seed-demo') {
+    emit('demo-action', command)
+    return
+  }
+  if (command === 'logout') {
+    projectStore.reset()
+    auth.logout()
+    ElMessage.success('已退出登录')
+    void router.replace({ name: 'login' })
+  }
+}
+
+function onProjectChange(projectId: string): void {
+  projectStore.switchProject(projectId)
+  ElMessage.success(`已切换到「${projectStore.activeProject?.name ?? '项目'}」`)
+  window.setTimeout(() => window.location.reload(), 250)
 }
 </script>
 
 <template>
-  <section class="role-bar" aria-label="演示角色切换与当前权限">
-    <div class="role-bar-main">
-      <div class="persona-rail">
-        <span class="rail-label">演示视角</span>
-        <div class="persona-list" role="group" aria-label="五种演示角色">
-          <button
+  <div class="role-actions">
+    <el-select
+      v-if="projectStore.projects.length > 0"
+      :model-value="projectStore.activeProjectId ?? ''"
+      size="small"
+      class="project-select"
+      placeholder="选择项目"
+      @change="onProjectChange"
+    >
+      <el-option
+        v-for="project in projectStore.projects"
+        :key="project.id"
+        :label="`${project.name} · ${project.code}`"
+        :value="project.id"
+      />
+    </el-select>
+    <el-tag v-if="activeMeta" size="small" effect="plain" round class="role-actions__role">
+      {{ activeMeta.label }}
+    </el-tag>
+    <el-tag size="small" type="info" effect="plain" round class="role-actions__tenant">
+      租户 {{ auth.tenantShort }}
+    </el-tag>
+
+    <el-dropdown trigger="click" :disabled="auth.isSwitching" @command="selectPersona">
+      <el-button class="role-actions__switch" :loading="auth.isSwitching">
+        <el-icon><SwitchButton /></el-icon>
+        <span class="role-actions__label">切换演示角色</span>
+        <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+      </el-button>
+      <template #dropdown>
+        <el-dropdown-menu class="persona-menu">
+          <el-dropdown-item
             v-for="persona in PERSONA_CATALOG"
             :key="persona.key"
-            type="button"
-            class="persona-chip"
-            :class="{ active: isActive(persona) }"
-            :disabled="isSwitching"
-            :aria-pressed="isActive(persona)"
-            :title="persona.responsibility"
-            @click="selectPersona(persona)"
+            :command="persona.key"
+            :disabled="isActive(persona)"
           >
-            <span class="avatar" :style="{ background: persona.accent }">
-              {{ persona.initials }}
-            </span>
-            <span class="persona-copy">
-              <span class="role-name">{{ persona.roleLabel }}</span>
-              <span class="persona-name">{{ persona.shortLabel }} · {{ persona.name }}</span>
-            </span>
-            <svg
-              v-if="isActive(persona)"
-              class="active-mark"
-              viewBox="0 0 20 20"
-              aria-hidden="true"
-            >
-              <path
-                d="M5 10.4 8.2 13.6 15 6.8"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
+            <div class="persona-option">
+              <span class="persona-option__dot" :style="{ background: persona.accent }" />
+              <div class="persona-option__meta">
+                <strong>{{ persona.roleLabel }}</strong>
+                <span>{{ persona.initials }} · {{ persona.name }} · {{ persona.username }}</span>
+              </div>
+              <span v-if="isActive(persona)" class="persona-option__active">当前</span>
+            </div>
+          </el-dropdown-item>
+        </el-dropdown-menu>
+      </template>
+    </el-dropdown>
+
+    <el-dropdown trigger="click" @command="onDemoCommand">
+      <el-button class="role-actions__demo">
+        <el-icon><DataLine /></el-icon>
+        <span class="role-actions__label">演示数据</span>
+        <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+      </el-button>
+      <template #dropdown>
+        <el-dropdown-menu>
+          <el-dropdown-item command="reset">
+            <el-icon><Refresh /></el-icon>
+            一键重置演示会话
+          </el-dropdown-item>
+          <el-dropdown-item command="scenario-1" divided>场景 1 · 订单去重同步</el-dropdown-item>
+          <el-dropdown-item command="scenario-2">场景 2 · 脏数据硬中断</el-dropdown-item>
+          <el-dropdown-item
+            command="seed-demo"
+            divided
+            :disabled="props.demoSeeding || !canSeedDemo"
+          >
+            <el-icon><DataLine /></el-icon>
+            {{ props.demoSeeding ? '正在初始化…' : '初始化双场景演示数据' }}
+          </el-dropdown-item>
+        </el-dropdown-menu>
+      </template>
+    </el-dropdown>
+
+    <el-dropdown trigger="click" @command="onDemoCommand">
+      <div class="user-chip">
+        <el-avatar :size="34" class="user-chip__avatar">{{ initials }}</el-avatar>
+        <div class="user-chip__meta">
+          <strong>{{ auth.displayName }}</strong>
+          <span>{{ currentRoleShort }} · {{ auth.roleLabel }}</span>
         </div>
+        <el-icon class="user-chip__arrow"><ArrowDown /></el-icon>
       </div>
+      <template #dropdown>
+        <el-dropdown-menu>
+          <el-dropdown-item disabled>
+            {{ auth.currentUser?.username ?? '未登录' }} · 租户 {{ auth.tenantShort }}
+          </el-dropdown-item>
+          <el-dropdown-item command="reset" divided>
+            <el-icon><Refresh /></el-icon>
+            重新签发当前身份 JWT
+          </el-dropdown-item>
+          <el-dropdown-item command="logout">
+            <el-icon><SwitchButton /></el-icon>
+            退出登录
+          </el-dropdown-item>
+        </el-dropdown-menu>
+      </template>
+    </el-dropdown>
 
-      <div class="role-summary">
-        <span class="summary-label">当前权限</span>
-        <span class="role-badge" :class="`tone-${activeMeta?.tone ?? 'slate'}`">
-          <span class="pulse" />
-          {{ activeMeta?.label ?? '未登录' }}
-        </span>
-        <div v-if="activeMeta" class="permission-list">
-          <span
-            v-for="permission in activeMeta.permissions"
-            :key="permission"
-            class="permission-chip"
-          >
-            {{ permission }}
-          </span>
-        </div>
-      </div>
-    </div>
-
-    <div class="role-bar-foot">
-      <div class="identity">
-        <span class="live-dot" :class="{ offline: !currentUser }" />
-        <span class="identity-name">{{ currentUser?.display_name ?? '等待控制面登录' }}</span>
-        <span class="separator">/</span>
-        <code class="identity-username">{{ currentUser?.username ?? 'anonymous' }}</code>
-        <span class="tenant-chip">
-          租户 {{ currentUser ? currentUser.tenant_id.slice(0, 8) : '--------' }}
-        </span>
-        <span v-if="isSwitching" class="switching">正在重新签发 JWT…</span>
-      </div>
-
-      <div class="security-chips">
-        <span class="security-chip">
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path
-              d="M6 9V7a4 4 0 0 1 8 0v2m-9 0h10v7H5V9Z"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-              stroke-linejoin="round"
-            />
-          </svg>
-          零明文凭据
-        </span>
-        <span class="security-chip neutral">JWT 已签发 · 60 分钟</span>
-
-        <span class="demo-actions" role="group" aria-label="演示数据快捷入口">
-          <span class="demo-label">演示数据</span>
-          <button
-            type="button"
-            class="demo-button"
-            title="清除本地会话并以当前角色重新登录，刷新全部工作台数据"
-            @click="emit('demo-action', 'reset')"
-          >
-            一键重置
-          </button>
-          <button
-            type="button"
-            class="demo-button"
-            title="订单去重同步场景：跳转 Pipeline Studio 并携带场景入口参数"
-            @click="emit('demo-action', 'scenario-1')"
-          >
-            场景 1
-          </button>
-          <button
-            type="button"
-            class="demo-button"
-            title="脏数据超限硬中断场景：跳转 Pipeline Studio 并携带场景入口参数"
-            @click="emit('demo-action', 'scenario-2')"
-          >
-            场景 2
-          </button>
-          <button
-            type="button"
-            class="demo-button seed-button"
-            :disabled="props.demoSeeding || !canSeedDemo || isSwitching"
-            :title="
-              canSeedDemo
-                ? '调用 POST /api/v1/benchmark/seed-demo-environment 初始化双场景演示数据'
-                : '仅 Maker / Operator / Security Approver 可初始化演示环境'
-            "
-            @click="emit('demo-action', 'seed-demo')"
-          >
-            {{ props.demoSeeding ? '初始化中…' : '初始化数据' }}
-          </button>
-        </span>
-      </div>
-    </div>
-
-    <p v-if="authError" class="role-error">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path
-          d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
-      {{ authError }}
-    </p>
-  </section>
+  </div>
 </template>
 
 <style scoped>
-.role-bar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  padding: 12px 28px 10px;
-  background: rgba(255, 255, 255, 0.92);
-  border-bottom: 1px solid var(--border);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 8px 24px -20px rgba(15, 23, 42, 0.5);
-}
-
-.role-bar-main {
-  display: flex;
-  align-items: center;
-  gap: 18px;
-  flex-wrap: wrap;
-}
-
-.persona-rail {
+.role-actions {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
-}
-
-.rail-label {
-  flex: none;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  color: var(--slate-500);
-  text-transform: uppercase;
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-  line-height: 1;
-}
-
-.persona-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.persona-chip {
+  flex-shrink: 0;
   position: relative;
-  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.project-select {
+  width: 190px;
+}
+
+.role-actions__role {
+  border-color: #dbe4ff;
+  color: var(--app-primary);
+  background: var(--app-primary-soft);
+  font-weight: 600;
+}
+
+.role-actions__tenant {
+  color: #64748b;
+}
+
+.role-actions__switch {
+  --el-button-bg-color: #ffffff;
+  --el-button-border-color: #dbe4ff;
+  color: var(--app-primary);
+  font-weight: 500;
+}
+
+.role-actions__demo {
+  font-weight: 500;
+}
+
+.role-actions__label {
+  margin: 0 4px;
+}
+
+.persona-menu {
+  min-width: 268px;
+}
+
+.persona-option {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px 6px 6px;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  background: var(--slate-100);
-  color: var(--ink-700);
-  cursor: pointer;
-  transition:
-    border-color 0.16s ease,
-    background 0.16s ease,
-    transform 0.16s ease;
+  gap: 10px;
+  min-width: 230px;
+  padding: 3px 0;
 }
 
-.persona-chip:hover:not(:disabled) {
-  background: #fff;
-  border-color: var(--slate-300);
-  transform: translateY(-1px);
+.persona-option__dot {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  border-radius: 50%;
 }
 
-.persona-chip.active {
-  background: #fff;
-  border-color: var(--brand);
-  box-shadow: 0 6px 18px -10px rgba(79, 70, 229, 0.7);
-}
-
-.persona-chip:disabled {
-  cursor: progress;
-  opacity: 0.65;
-}
-
-.avatar {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  color: #fff;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  flex: none;
-}
-
-.persona-copy {
+.persona-option__meta {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  line-height: 1.2;
+  line-height: 1.35;
+  flex: 1;
 }
 
-.role-name {
-  font-size: 12px;
-  font-weight: 700;
+.persona-option__meta strong {
+  font-size: 13px;
+  color: var(--app-text-strong);
 }
 
-.persona-name {
-  font-size: 10px;
-  color: var(--slate-500);
-  letter-spacing: 0.02em;
+.persona-option__meta span {
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
-.active-mark {
-  width: 14px;
-  height: 14px;
-  color: var(--brand);
-  margin-left: 2px;
+.persona-option__active {
+  font-size: 11px;
+  color: var(--app-primary);
 }
 
-.role-summary {
+.user-chip {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-  padding-left: 16px;
-  border-left: 1px dashed var(--slate-200);
-}
-
-.summary-label {
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--slate-500);
-  letter-spacing: 0.08em;
-}
-
-.role-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.tone-brand {
-  color: #4338ca;
-  background: #eef2ff;
-}
-
-.tone-cyan {
-  color: #0369a1;
-  background: #e0f2fe;
-}
-
-.tone-teal {
-  color: #0f766e;
-  background: #ccfbf1;
-}
-
-.tone-amber {
-  color: #b45309;
-  background: #fef3c7;
-}
-
-.tone-violet {
-  color: #6d28d9;
-  background: #f3e8ff;
-}
-
-.pulse {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
-}
-
-.permission-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.permission-chip {
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--slate-600);
-  background: var(--slate-100);
-  border: 1px solid var(--slate-200);
-  padding: 2px 7px;
-  border-radius: 6px;
-  white-space: nowrap;
-}
-
-.role-bar-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-top: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--slate-100);
-}
-
-.identity {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--slate-500);
-}
-
-.live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.16);
-}
-
-.live-dot.offline {
-  background: var(--slate-400);
-  box-shadow: 0 0 0 3px rgba(148, 163, 184, 0.16);
-}
-
-.identity-name {
-  font-weight: 700;
-  color: var(--ink-700);
-}
-
-.separator {
-  color: var(--slate-300);
-}
-
-.identity-username {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-radius: 5px;
-  padding: 1px 5px;
-}
-
-.tenant-chip {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--slate-500);
-  border: 1px solid var(--slate-200);
-  border-radius: 5px;
-  padding: 1px 5px;
-}
-
-.switching {
-  color: var(--brand-600);
-  font-weight: 600;
-}
-
-.security-chips {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.security-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #047857;
-  background: #ecfdf5;
-  border: 1px solid #d1fae5;
-  padding: 2px 7px;
-  border-radius: 999px;
-}
-
-.security-chip svg {
-  width: 11px;
-  height: 11px;
-}
-
-.security-chip.neutral {
-  color: var(--slate-600);
-  background: var(--slate-100);
-  border-color: var(--slate-200);
-}
-
-.demo-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 2px 3px 2px 8px;
-  border: 1px solid var(--slate-200);
-  border-radius: 999px;
-  background: #fff;
-}
-
-.demo-label {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--slate-500);
-  letter-spacing: 0.04em;
-}
-
-.demo-button {
-  border: none;
-  background: var(--slate-100);
-  color: var(--ink-700);
-  font-size: 10px;
-  font-weight: 700;
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: 4px 8px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: background 0.15s ease;
+  transition: background 0.16s ease;
 }
 
-.demo-button:hover {
-  background: var(--brand-soft);
-  color: var(--brand-600);
+.user-chip:hover {
+  background: #f1f5f9;
 }
 
-.demo-button:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-
-.seed-button {
-  background: #ecfdf5;
-  color: #047857;
-}
-
-.seed-button:hover:not(:disabled) {
-  background: #d1fae5;
-  color: #047857;
-}
-
-.role-error {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 8px 0 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
-  font-size: 11px;
+.user-chip__avatar {
+  background: linear-gradient(135deg, #3b82f6, #1d4ed8);
+  color: #fff;
   font-weight: 600;
 }
 
-.role-error svg {
-  width: 13px;
-  height: 13px;
-  flex: none;
+.user-chip__meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.user-chip__meta strong {
+  font-size: 13px;
+  color: var(--app-text-strong);
+}
+
+.user-chip__meta span {
+  font-size: 11px;
+  color: var(--app-text-muted);
+}
+
+.user-chip__arrow {
+  color: #94a3b8;
+}
+
+
+@media (max-width: 1360px) {
+  .role-actions__role,
+  .role-actions__tenant {
+    display: none;
+  }
+
+  .project-select {
+    width: 150px;
+  }
 }
 
 @media (max-width: 1100px) {
-  .role-bar {
-    padding: 10px 18px 8px;
+  .user-chip__meta {
+    display: none;
   }
+}
 
-  .role-summary {
-    border-left: none;
-    padding-left: 0;
-  }
-
-  .rail-label {
-    writing-mode: horizontal-tb;
-    transform: none;
+@media (max-width: 900px) {
+  .role-actions__label {
+    display: none;
   }
 }
 
 @media (max-width: 720px) {
-  .role-bar {
-    position: static;
-  }
-
-  .persona-list {
-    gap: 4px;
-  }
-
-  .persona-chip {
-    padding: 4px 7px 4px 4px;
-  }
-
-  .permission-list {
+  .role-actions__demo {
     display: none;
   }
 }

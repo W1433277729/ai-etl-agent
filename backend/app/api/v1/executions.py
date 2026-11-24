@@ -328,6 +328,12 @@ def _workflow_http_error(exc: ExecutionWorkflowError) -> HTTPException:
     return http_error
 
 
+def _run_in_project(run: Any, project_id: uuid.UUID | None) -> bool:
+    if project_id is None:
+        return True
+    return getattr(run, "project_id", None) in (None, project_id)
+
+
 def _require_operator(user: UserContext) -> None:
     if RoleEnum.OPERATOR not in user.roles:
         raise HTTPException(
@@ -357,8 +363,13 @@ async def list_executions(
         limit=limit,
         offset=offset,
     )
+    records = [record for record in records if _run_in_project(record, user.project_id)]
     items = [await _run_view(store, record) for record in records]
-    total = await store.count_execution_runs(user.tenant_id, status=status_filter)
+    total = (
+        len(items)
+        if user.project_id is not None
+        else await store.count_execution_runs(user.tenant_id, status=status_filter)
+    )
     return ExecutionListResponse(items=items, total=int(total))
 
 
@@ -376,7 +387,11 @@ async def get_execution_detail(
     redis: Any = Depends(get_redis_client),
 ) -> Any:
     run = await store.get_execution_run(run_id)
-    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+    if (
+        run is None
+        or getattr(run, "tenant_id", None) != user.tenant_id
+        or not _run_in_project(run, user.project_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="EXECUTION_RUN_NOT_FOUND",
@@ -434,7 +449,11 @@ async def abort_execution(
 ) -> Any:
     _require_operator(user)
     run = await store.get_execution_run(run_id)
-    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+    if (
+        run is None
+        or getattr(run, "tenant_id", None) != user.tenant_id
+        or not _run_in_project(run, user.project_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="EXECUTION_RUN_NOT_FOUND",
@@ -471,6 +490,129 @@ async def abort_execution(
 
 
 # ---------------------------------------------------------------------------
+# 暂停 / 恢复 / 日志
+# ---------------------------------------------------------------------------
+_PAUSABLE = frozenset(
+    {
+        ExecutionStatusEnum.QUEUED,
+        ExecutionStatusEnum.STARTING,
+        ExecutionStatusEnum.RUNNING_SHADOW,
+        ExecutionStatusEnum.VERIFYING_QUALITY,
+        ExecutionStatusEnum.SWAPPING_ATOMIC,
+        ExecutionStatusEnum.ROLLING_BACK,
+    }
+)
+
+
+def _append_log(run: Any, message: str, level: str = "INFO") -> None:
+    logs = list(getattr(run, "log_tail", None) or [])
+    logs.append(
+        {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "level": level,
+            "message": message[:2000],
+        }
+    )
+    run.log_tail = logs[-200:]
+
+
+async def _control_run(
+    run_id: uuid.UUID,
+    *,
+    pause: bool,
+    user: UserContext,
+    store: ExecutionStore,
+    redis: Any,
+) -> Any:
+    _require_operator(user)
+    run = await store.get_execution_run(run_id, for_update=True)
+    if (
+        run is None
+        or getattr(run, "tenant_id", None) != user.tenant_id
+        or not _run_in_project(run, user.project_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="EXECUTION_RUN_NOT_FOUND",
+        )
+    if _status_of(run) not in _PAUSABLE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="EXECUTION_NOT_RUNNING",
+        )
+    run.paused = pause
+    run.updated_at = datetime.now(UTC)
+    _append_log(
+        run,
+        "操作员请求暂停，等待当前批次边界" if pause else "操作员请求恢复执行",
+        "WARNING" if pause else "INFO",
+    )
+    await store.commit()
+    key = f"etl:run:{run_id}:control"
+    try:
+        if pause:
+            await redis.set(key, "pause", ex=86400)
+        else:
+            await redis.set(key, "run", ex=86400)
+    except Exception:  # noqa: BLE001 - 控制旁路不可用时仅依赖 DB 标记
+        logger.warning("execution_control_redis_unavailable run_id=%s", run_id)
+    return run
+
+
+@router.post(
+    "/{run_id}/pause",
+    summary="OPERATOR 暂停运行（在当前批次边界生效）",
+)
+async def pause_execution(
+    run_id: uuid.UUID,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+    redis: Any = Depends(get_redis_client),
+) -> Any:
+    run = await _control_run(run_id, pause=True, user=user, store=store, redis=redis)
+    return {"run": execution_run_view(run), "paused": True}
+
+
+@router.post(
+    "/{run_id}/resume",
+    summary="OPERATOR 恢复运行",
+)
+async def resume_execution(
+    run_id: uuid.UUID,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+    redis: Any = Depends(get_redis_client),
+) -> Any:
+    run = await _control_run(run_id, pause=False, user=user, store=store, redis=redis)
+    return {"run": execution_run_view(run), "paused": False}
+
+
+@router.get(
+    "/{run_id}/logs",
+    summary="查询运行日志（execution_runs.log_tail）",
+)
+async def get_execution_logs(
+    run_id: uuid.UUID,
+    user: UserContext = Depends(get_current_user),
+    store: ExecutionStore = Depends(get_execution_store),
+) -> Any:
+    run = await store.get_execution_run(run_id)
+    if (
+        run is None
+        or getattr(run, "tenant_id", None) != user.tenant_id
+        or not _run_in_project(run, user.project_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="EXECUTION_RUN_NOT_FOUND",
+        )
+    return {
+        "run_id": str(run_id),
+        "items": list(getattr(run, "log_tail", None) or []),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 受管回滚
 # ---------------------------------------------------------------------------
 @router.post(
@@ -490,7 +632,11 @@ async def rollback_execution(
 ) -> Any:
     _require_operator(user)
     run = await store.get_execution_run(run_id)
-    if run is None or getattr(run, "tenant_id", None) != user.tenant_id:
+    if (
+        run is None
+        or getattr(run, "tenant_id", None) != user.tenant_id
+        or not _run_in_project(run, user.project_id)
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="EXECUTION_RUN_NOT_FOUND",

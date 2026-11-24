@@ -105,6 +105,20 @@ logs/
 *.db
 *.sqlite
 *.sqlite3
+*.db-shm
+*.db-wal
+*.db-journal
+# 本地演示数据集（pytest / Benchmark 运行时生成，按 uuid 分目录）
+backend/var/
+# Celery Beat 本地调度状态（含 -shm / -wal 变体）
+celerybeat-schedule
+celerybeat-schedule-*
+# 测试/脚本运行时产生的临时标识
+.tmp_run_id.txt
+.tmp-esbuild/
+# 可选挂载的 JDBC 驱动/connector 二进制文件
+deploy/seatunnel/connectors/*.jar
+deploy/seatunnel/lib/*.jar
 deploy/data/
 deploy/logs/
 deploy/docker-compose.override.yml

@@ -33,6 +33,7 @@ class TokenResponse(_AuthSchema):
     tenant_id: UUID
     roles: list[RoleEnum]
     display_name: str
+    project_id: UUID | None = None
 
 
 class UserProfileResponse(_AuthSchema):
@@ -43,6 +44,7 @@ class UserProfileResponse(_AuthSchema):
     username: str
     display_name: str
     roles: list[RoleEnum]
+    project_id: UUID | None = None
 
 
 class DemoPersonaResponse(_AuthSchema):

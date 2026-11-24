@@ -25,11 +25,9 @@ hazelcast:
     rest-api:
       enabled: true
       endpoint-groups:
+        # 与 SeaTunnel 官方 config/hazelcast.yaml 默认一致：只启用 CLUSTER_WRITE 与 DATA。
+        # Hazelcast RestEndpointGroup 不存在 CLUSTER_DATA 枚举值（会触发 schema 校验失败）。
         CLUSTER_WRITE:
-          enabled: true
-        CLUSTER_READ:
-          enabled: true
-        CLUSTER_DATA:
           enabled: true
         DATA:
           enabled: true

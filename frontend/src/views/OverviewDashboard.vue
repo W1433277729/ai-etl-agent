@@ -1,8 +1,19 @@
 <script setup lang="ts">
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { RouterLink } from 'vue-router'
+import {
+  CircleCheck,
+  Clock,
+  Coin,
+  Connection,
+  DataLine,
+  Lock,
+  MagicStick,
+  Refresh,
+  TrendCharts,
+} from '@element-plus/icons-vue'
 
 import { describeApiError, overviewApi, type OverviewSummary } from '@/api/client'
 import { useAuthStore } from '@/stores/authStore'
@@ -36,7 +47,7 @@ const TYPE_LABELS: Record<string, string> = {
 const ENVIRONMENT_META: Record<string, { label: string; color: string }> = {
   DEV: { label: 'DEV 开发', color: '#94a3b8' },
   STAGING: { label: 'STAGING 预发', color: '#f59e0b' },
-  PROD: { label: 'PROD 生产', color: '#4f46e5' },
+  PROD: { label: 'PROD 生产', color: '#1d4ed8' },
 }
 
 const STATUS_ORDER = [
@@ -56,7 +67,7 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
   QUEUED: { label: '排队中', color: '#94a3b8' },
   STARTING: { label: '启动中', color: '#38bdf8' },
   RUNNING_SHADOW: { label: '影子表写入', color: '#0ea5e9' },
-  VERIFYING_QUALITY: { label: '质量校验', color: '#6366f1' },
+  VERIFYING_QUALITY: { label: '质量校验', color: '#4f7bf0' },
   SWAPPING_ATOMIC: { label: '原子 Swap', color: '#8b5cf6' },
   SUCCEEDED: { label: '成功', color: '#16a34a' },
   ABORTED_BY_SUPERVISOR: { label: '监督硬中断', color: '#dc2626' },
@@ -66,9 +77,9 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
 }
 
 const PALETTE = [
-  '#4f46e5',
+  '#1d4ed8',
   '#0ea5e9',
-  '#0d9488',
+  '#0f766e',
   '#f59e0b',
   '#ec4899',
   '#8b5cf6',
@@ -105,10 +116,6 @@ const successRatePct = computed(() => {
 })
 
 const successRateText = computed(() => `${successRatePct.value.toFixed(1)}%`)
-
-const ringStyle = computed<CSSProperties>(() => ({
-  background: `conic-gradient(#4f46e5 ${successRatePct.value}%, #eef2ff 0deg)`,
-}))
 
 const typeEntries = computed(() =>
   Object.entries(summary.value?.datasource_type_distribution ?? {})
@@ -148,7 +155,18 @@ const lastUpdatedText = computed(() => {
   return lastUpdatedAt.value.toLocaleTimeString('zh-CN', { hour12: false })
 })
 
-const quickLinks = computed(() => [
+interface QuickLink {
+  to: string
+  kicker: string
+  title: string
+  description: string
+  metric: string
+  action: string
+  tone: 'brand' | 'amber' | 'cyan' | 'teal'
+  icon: Component
+}
+
+const quickLinks = computed<QuickLink[]>(() => [
   {
     to: '/studio',
     kicker: 'DESIGN',
@@ -157,7 +175,7 @@ const quickLinks = computed(() => [
     metric: '6 项静态门禁',
     action: '开始设计',
     tone: 'brand',
-    icon: 'M4 5h16v14H4zM8 9l3 3-3 3M13 15h4',
+    icon: MagicStick,
   },
   {
     to: '/operations',
@@ -167,7 +185,7 @@ const quickLinks = computed(() => [
     metric: `${pendingApprovalTotal.value} 张待审批准备单`,
     action: '进入审批',
     tone: 'amber',
-    icon: 'M12 8v4l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z',
+    icon: Clock,
   },
   {
     to: '/datasources',
@@ -177,7 +195,7 @@ const quickLinks = computed(() => [
     metric: `${datasourceTotal.value} 个已接入数据源`,
     action: '管理资产',
     tone: 'cyan',
-    icon: 'M12 3c4.97 0 9 1.34 9 3s-4.03 3-9 3-9-1.34-9-3 4.03-3 9-3zM3 6v6c0 1.66 4.03 3 9 3s9-1.34 9-3V6M3 12v6c0 1.66 4.03 3 9 3s9-1.34 9-3v-6',
+    icon: Connection,
   },
   {
     to: '/benchmark',
@@ -187,27 +205,22 @@ const quickLinks = computed(() => [
     metric: `${metadataProfileTotal.value} 份元数据快照`,
     action: '查看治理',
     tone: 'teal',
-    icon: 'M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4zM9 12l2 2 4-4',
+    icon: Lock,
   },
 ])
 
+const approvalFlow = [
+  { title: 'Maker 冻结准备单', detail: '静态门禁全通过后写入不可变版本', tag: 'Preparation' },
+  { title: 'Checker 1 数据审批', detail: 'DATA_REVIEW 槽位独立决策', tag: 'DATA_REVIEW' },
+  { title: 'Checker 2 安全审批', detail: 'SECURITY_REVIEW 槽位独立决策', tag: 'SECURITY_REVIEW' },
+  { title: 'Operator Commit', detail: '签发 Ed25519 单次令牌并投递 Outbox', tag: '300s TTL' },
+]
+
 const guardrails = [
-  {
-    title: '受管凭据',
-    detail: 'AES-256-GCM / Vault KV v2，响应零明文',
-  },
-  {
-    title: '只读探查',
-    detail: '会话级 READ ONLY · 5 秒超时 · LIMIT 10',
-  },
-  {
-    title: '四眼 SoD',
-    detail: 'Maker ≠ Checker 1 ≠ Checker 2 · 禁止自批',
-  },
-  {
-    title: '单次令牌',
-    detail: 'Ed25519 · 300 秒 TTL · Replay Guard',
-  },
+  { title: '受管凭据', detail: 'AES-256-GCM / Vault KV v2，响应零明文' },
+  { title: '只读探查', detail: '会话级 READ ONLY · 5 秒超时 · LIMIT 10' },
+  { title: '四眼 SoD', detail: 'Maker ≠ Checker 1 ≠ Checker 2 · 禁止自批' },
+  { title: '单次令牌', detail: 'Ed25519 · 300 秒 TTL · Replay Guard' },
 ]
 
 // ---------------------------------------------------------------------------
@@ -299,10 +312,10 @@ function renderTypeChart(): void {
   const option: EChartsOption = {
     tooltip: {
       trigger: 'item',
-      backgroundColor: '#0f172a',
+      backgroundColor: 'rgba(15, 23, 42, 0.92)',
       borderWidth: 0,
       padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 11 },
+      textStyle: { color: '#f8fafc', fontSize: 12 },
       formatter: hasData ? '{b}<br/>{c} 个数据源 · {d}%' : '',
     },
     legend: {
@@ -310,10 +323,10 @@ function renderTypeChart(): void {
       bottom: 0,
       left: 'center',
       icon: 'circle',
-      itemWidth: 7,
-      itemHeight: 7,
-      itemGap: 12,
-      textStyle: { color: '#475569', fontSize: 10.5 },
+      itemWidth: 8,
+      itemHeight: 8,
+      itemGap: 14,
+      textStyle: { color: '#64748b', fontSize: 11 },
     },
     series: [
       hasData
@@ -336,10 +349,10 @@ function renderTypeChart(): void {
                 show: true,
                 position: 'center',
                 formatter: '{b}\n{d}%',
-                fontSize: 11,
+                fontSize: 12,
                 fontWeight: 700,
                 color: '#1e293b',
-                lineHeight: 16,
+                lineHeight: 18,
               },
             },
             data: entries.map((entry, index) => ({
@@ -358,7 +371,7 @@ function renderTypeChart(): void {
               position: 'center',
               formatter: '暂无数据',
               color: '#94a3b8',
-              fontSize: 11,
+              fontSize: 12,
             },
             data: [{ value: 1, itemStyle: { color: '#eef2f7' } }],
           },
@@ -371,14 +384,14 @@ function renderEnvironmentChart(): void {
   if (!environmentChart) return
   const entries = environmentEntries.value
   const option: EChartsOption = {
-    grid: { left: 6, right: 12, top: 28, bottom: 4, containLabel: true },
+    grid: { left: 6, right: 12, top: 30, bottom: 4, containLabel: true },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
-      backgroundColor: '#0f172a',
+      backgroundColor: 'rgba(15, 23, 42, 0.92)',
       borderWidth: 0,
       padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 11 },
+      textStyle: { color: '#f8fafc', fontSize: 12 },
       formatter: '{b}<br/>{c} 个数据源',
     },
     xAxis: {
@@ -386,24 +399,24 @@ function renderEnvironmentChart(): void {
       data: entries.map((entry) => entry.label),
       axisLine: { lineStyle: { color: '#e2e8f0' } },
       axisTick: { show: false },
-      axisLabel: { color: '#64748b', fontSize: 10 },
+      axisLabel: { color: '#64748b', fontSize: 11 },
     },
     yAxis: {
       type: 'value',
       minInterval: 1,
       splitLine: { lineStyle: { color: '#eef2f7' } },
-      axisLabel: { color: '#94a3b8', fontSize: 10 },
+      axisLabel: { color: '#94a3b8', fontSize: 11 },
     },
     series: [
       {
         type: 'bar',
-        barWidth: 28,
+        barWidth: 30,
         itemStyle: { borderRadius: [6, 6, 0, 0] },
         label: {
           show: true,
           position: 'top',
           color: '#475569',
-          fontSize: 10.5,
+          fontSize: 11,
           fontWeight: 600,
         },
         data: entries.map((entry) => ({
@@ -421,39 +434,39 @@ function renderStatusChart(): void {
   const entries = statusEntries.value
   const hasData = entries.length > 0
   const option: EChartsOption = {
-    grid: { left: 6, right: 40, top: 8, bottom: 6, containLabel: true },
+    grid: { left: 6, right: 44, top: 8, bottom: 6, containLabel: true },
     tooltip: {
       trigger: 'axis',
       axisPointer: { type: 'shadow' },
-      backgroundColor: '#0f172a',
+      backgroundColor: 'rgba(15, 23, 42, 0.92)',
       borderWidth: 0,
       padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 11 },
+      textStyle: { color: '#f8fafc', fontSize: 12 },
       formatter: '{b}<br/>{c} 次运行',
     },
     xAxis: {
       type: 'value',
       minInterval: 1,
       splitLine: { lineStyle: { color: '#eef2f7' } },
-      axisLabel: { color: '#94a3b8', fontSize: 10 },
+      axisLabel: { color: '#94a3b8', fontSize: 11 },
     },
     yAxis: {
       type: 'category',
       data: hasData ? entries.map((entry) => entry.label).reverse() : ['暂无运行记录'],
       axisLine: { show: false },
       axisTick: { show: false },
-      axisLabel: { color: '#475569', fontSize: 10.5 },
+      axisLabel: { color: '#475569', fontSize: 11 },
     },
     series: [
       {
         type: 'bar',
-        barWidth: 14,
+        barWidth: 16,
         itemStyle: { borderRadius: [0, 5, 5, 0] },
         label: {
           show: hasData,
           position: 'right',
           color: '#475569',
-          fontSize: 10,
+          fontSize: 11,
           fontWeight: 600,
         },
         data: hasData
@@ -528,326 +541,203 @@ function formatDateTime(value: string | null | undefined): string {
 </script>
 
 <template>
-  <div class="overview-view">
-    <section class="hero card">
-      <div class="hero-glow" aria-hidden="true" />
-      <div class="hero-main">
-        <p class="eyebrow">Control Plane / Tenant Posture</p>
-        <h2>{{ greeting }}，{{ auth.displayName }}</h2>
-        <p class="hero-sub">
-          当前以
-          <strong>{{ auth.roleLabel }}</strong>
-          视角查看租户资产与运行态势。所有指标均由
+  <div class="page overview-page">
+    <section class="page-hero">
+      <div class="page-hero__body">
+        <div class="page-hero__eyebrow">
+          <el-icon><DataLine /></el-icon>
+          <span>Control Plane · Tenant Posture</span>
+        </div>
+        <h1>{{ greeting }}，{{ auth.displayName }}</h1>
+        <p>
+          当前以 <strong>{{ auth.roleLabel }}</strong> 视角查看租户资产与运行态势。所有指标由
           <code class="code-inline">/api/v1/overview/summary</code>
           实时聚合，不返回任何凭据或业务明细。
         </p>
-        <div class="hero-chips">
-          <span class="badge badge-brand">{{ auth.roleLabel }}</span>
-          <span class="badge badge-green">零明文凭据</span>
-          <span class="badge badge-outline">租户 {{ auth.tenantShort }}</span>
-          <span class="badge badge-slate">生成于 {{ generatedAtText }}</span>
+        <div class="hero-tags">
+          <el-tag size="small" effect="plain" round>{{ auth.roleLabel }}</el-tag>
+          <el-tag size="small" type="success" effect="plain" round>零明文凭据</el-tag>
+          <el-tag size="small" type="info" effect="plain" round>租户 {{ auth.tenantShort }}</el-tag>
+          <span class="hero-time">生成于 {{ generatedAtText }}</span>
         </div>
       </div>
-      <div class="hero-actions">
-        <button
-          type="button"
-          class="btn"
-          :disabled="refreshing"
-          title="重新拉取总览聚合指标"
-          @click="loadSummary(true)"
-        >
-          <svg :class="{ spin: refreshing }" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          {{ refreshing ? '同步中…' : '刷新指标' }}
-        </button>
-        <RouterLink to="/datasources" class="btn btn-primary">
-          接入数据源
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              d="M5 12h14m-5-5 5 5-5 5"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.9"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
+      <div class="page-hero__actions">
+        <el-button :loading="refreshing" @click="loadSummary(true)">
+          <el-icon><Refresh /></el-icon>
+          刷新指标
+        </el-button>
+        <RouterLink to="/datasources">
+          <el-button type="primary">接入数据源</el-button>
         </RouterLink>
       </div>
     </section>
 
-    <div class="sync-strip">
-      <span class="sync-dot" :class="{ active: autoRefresh }" />
+    <div class="sync-note">
+      <span class="sync-note__dot" :class="{ 'is-active': autoRefresh }" />
       <span>{{ autoRefresh ? '指标每 60 秒自动刷新' : '自动刷新已暂停' }}</span>
-      <span class="sync-sep">·</span>
+      <span class="sync-note__sep">·</span>
       <span>最近同步 {{ lastUpdatedText }}</span>
-      <button type="button" class="sync-toggle" @click="toggleAutoRefresh">
+      <el-button link type="primary" size="small" @click="toggleAutoRefresh">
         {{ autoRefresh ? '暂停' : '恢复' }}
-      </button>
+      </el-button>
     </div>
 
-    <div v-if="errorMessage" class="alert alert-danger overview-alert">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path
-          d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
-      <div>
-        <strong>总览指标加载失败：</strong>{{ errorMessage }}
-        <button type="button" class="alert-retry" @click="loadSummary()">重试</button>
-      </div>
-    </div>
+    <el-alert
+      v-if="errorMessage"
+      type="error"
+      show-icon
+      :closable="false"
+      title="总览指标加载失败"
+      :description="errorMessage"
+    >
+      <template #default>
+        <div class="alert-line">
+          <span>总览指标加载失败：{{ errorMessage }}</span>
+          <el-button link type="danger" size="small" @click="loadSummary()">重试</el-button>
+        </div>
+      </template>
+    </el-alert>
 
-    <div v-if="loading && !summary" class="kpi-grid">
-      <div v-for="index in 4" :key="index" class="card kpi-skeleton">
-        <span class="skeleton" style="width: 42%; height: 11px" />
-        <span class="skeleton" style="width: 58%; height: 30px; margin-top: 14px" />
-        <span class="skeleton" style="width: 76%; height: 10px; margin-top: 14px" />
+    <div v-if="loading && !summary" class="metric-grid">
+      <div v-for="index in 4" :key="index" class="metric-card">
+        <el-skeleton :rows="2" animated />
       </div>
     </div>
 
     <template v-if="summary">
-      <div class="kpi-grid">
-        <article class="kpi-card card accent-brand">
-          <header class="kpi-head">
-            <span class="kpi-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M12 3c4.97 0 9 1.34 9 3s-4.03 3-9 3-9-1.34-9-3 4.03-3 9-3zM3 6v6c0 1.66 4.03 3 9 3s9-1.34 9-3V6M3 12v6c0 1.66 4.03 3 9 3s9-1.34 9-3v-6"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </span>
-            <span class="kpi-label">数据源连接数</span>
-            <span class="kpi-tag">{{ typeEntries.length }} 类</span>
-          </header>
-          <div class="kpi-value-row">
-            <strong class="kpi-value">{{ datasourceTotal }}</strong>
-            <span class="kpi-unit">个</span>
+      <section class="metric-grid">
+        <article class="metric-card" style="--metric-accent: #1d4ed8; --metric-bg: #eff4ff">
+          <div class="metric-card__top">
+            <span class="metric-card__label">数据源连接数</span>
+            <span class="metric-card__icon"><el-icon><Coin /></el-icon></span>
           </div>
-          <p class="kpi-caption">
-            {{ environmentEntries.filter((entry) => entry.value > 0).length }} 套环境 ·
-            API 响应仅暴露 <code class="code-inline">secret://</code> 引用
-          </p>
-          <RouterLink to="/datasources" class="kpi-link">管理数据源 →</RouterLink>
+          <strong class="metric-card__value">{{ datasourceTotal }}</strong>
+          <span class="metric-card__hint">
+            {{ typeEntries.length }} 类 · {{ environmentEntries.filter((e) => e.value > 0).length }} 套环境
+          </span>
         </article>
 
-        <article class="kpi-card card accent-cyan">
-          <header class="kpi-head">
-            <span class="kpi-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M4 5h16v14H4zM8 9l3 3-3 3M13 15h4"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </span>
-            <span class="kpi-label">Pipeline 数量</span>
-            <span class="kpi-tag">Design</span>
-          </header>
-          <div class="kpi-value-row">
-            <strong class="kpi-value">{{ pipelineTotal }}</strong>
-            <span class="kpi-unit">条</span>
+        <article class="metric-card" style="--metric-accent: #0ea5e9; --metric-bg: #f0f9ff">
+          <div class="metric-card__top">
+            <span class="metric-card__label">Pipeline 数量</span>
+            <span class="metric-card__icon"><el-icon><MagicStick /></el-icon></span>
           </div>
-          <p class="kpi-caption">
-            已有 <strong>{{ metadataProfileTotal }}</strong> 份脱敏元数据快照可用于 Schema 对齐
-          </p>
-          <RouterLink to="/studio" class="kpi-link">进入 Pipeline Studio →</RouterLink>
+          <strong class="metric-card__value">{{ pipelineTotal }}</strong>
+          <span class="metric-card__hint">{{ metadataProfileTotal }} 份脱敏元数据快照可用于 Schema 对齐</span>
         </article>
 
-        <article class="kpi-card card accent-amber">
-          <header class="kpi-head">
-            <span class="kpi-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M12 8v4l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </span>
-            <span class="kpi-label">待审批门禁</span>
-            <span class="kpi-tag">SoD</span>
-          </header>
-          <div class="kpi-value-row">
-            <strong class="kpi-value">{{ pendingApprovalTotal }}</strong>
-            <span class="kpi-unit">张</span>
+        <article class="metric-card" style="--metric-accent: #b45309; --metric-bg: #fffbeb">
+          <div class="metric-card__top">
+            <span class="metric-card__label">待审批门禁</span>
+            <span class="metric-card__icon"><el-icon><Clock /></el-icon></span>
           </div>
-          <p class="kpi-caption">
-            FROZEN_PENDING_APPROVAL + PARTIALLY_APPROVED 准备单，需四眼独立审批
-          </p>
-          <RouterLink to="/operations" class="kpi-link">前往审批控制台 →</RouterLink>
+          <strong class="metric-card__value">{{ pendingApprovalTotal }}</strong>
+          <span class="metric-card__hint">待审批 / 部分通过准备单，需四眼独立审批</span>
         </article>
 
-        <article class="kpi-card card accent-green">
-          <header class="kpi-head">
-            <span class="kpi-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  d="M4 19V9m5 10V5m5 14v-7m5 7V3"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </span>
-            <span class="kpi-label">运行成功率</span>
-            <span class="kpi-tag">{{ executionTotal }} 次</span>
-          </header>
-          <div class="kpi-value-row">
-            <strong class="kpi-value">{{ successRateText }}</strong>
-            <span class="kpi-ring" :style="ringStyle" aria-hidden="true">
-              <span>{{ successCount }}/{{ executionTotal }}</span>
-            </span>
+        <article class="metric-card" style="--metric-accent: #16a34a; --metric-bg: #ecfdf5">
+          <div class="metric-card__top">
+            <span class="metric-card__label">运行成功率</span>
+            <span class="metric-card__icon"><el-icon><TrendCharts /></el-icon></span>
           </div>
-          <p class="kpi-caption">
-            成功率 = SUCCEEDED / 全部执行记录；硬中断与失败状态均计入分母
-          </p>
-          <RouterLink to="/operations" class="kpi-link">查看运行监控 →</RouterLink>
+          <div class="success-row">
+            <strong class="metric-card__value">{{ successRateText }}</strong>
+            <el-progress
+              type="circle"
+              :percentage="successRatePct"
+              :width="52"
+              :stroke-width="6"
+              :format="() => `${successCount}/${executionTotal}`"
+            />
+          </div>
+          <span class="metric-card__hint">SUCCEEDED / 全部执行记录；硬中断与失败均计入分母</span>
         </article>
-      </div>
+      </section>
 
-      <section class="chart-section">
+      <section>
         <div class="section-head">
           <div>
-            <p class="eyebrow">Resource Topology</p>
-            <h2 class="section-title">核心资源分布</h2>
-            <p class="section-sub">数据源类型、部署环境与执行状态均由同一个聚合接口返回</p>
+            <h2>核心资源分布</h2>
+            <p>数据源类型、部署环境与执行状态均由同一个聚合接口返回</p>
           </div>
-          <span class="badge badge-outline">ECharts · 实时聚合</span>
+          <el-tag size="small" effect="plain" round>ECharts · 实时聚合</el-tag>
         </div>
 
         <div class="chart-grid">
-          <article class="card chart-card">
-            <header class="chart-head">
-              <div>
-                <h3>数据源类型分布</h3>
-                <p>异构接入类型占比</p>
+          <el-card shadow="never" class="chart-card">
+            <template #header>
+              <div class="chart-card__head">
+                <div>
+                  <h3>数据源类型分布</h3>
+                  <p>异构接入类型占比</p>
+                </div>
+                <strong class="chart-card__value">{{ datasourceTotal }}</strong>
               </div>
-              <span class="chart-count">{{ datasourceTotal }}</span>
-            </header>
+            </template>
             <div ref="typeChartEl" class="chart-canvas" role="img" aria-label="数据源类型分布饼图" />
-            <div v-if="typeEntries.length === 0" class="chart-empty">尚未接入任何数据源</div>
-          </article>
+          </el-card>
 
-          <article class="card chart-card">
-            <header class="chart-head">
-              <div>
-                <h3>部署环境分布</h3>
-                <p>DEV / STAGING / PROD</p>
+          <el-card shadow="never" class="chart-card">
+            <template #header>
+              <div class="chart-card__head">
+                <div>
+                  <h3>部署环境分布</h3>
+                  <p>DEV / STAGING / PROD</p>
+                </div>
+                <el-tag size="small" effect="plain" round>Environment</el-tag>
               </div>
-              <span class="badge badge-cyan">Environment</span>
-            </header>
+            </template>
             <div
               ref="environmentChartEl"
               class="chart-canvas"
               role="img"
               aria-label="数据源部署环境柱状图"
             />
-            <div v-if="datasourceTotal === 0" class="chart-empty">暂无环境数据</div>
-          </article>
+          </el-card>
 
-          <article class="card chart-card">
-            <header class="chart-head">
-              <div>
-                <h3>执行状态分布</h3>
-                <p>{{ executionTotal }} 次物理运行</p>
+          <el-card shadow="never" class="chart-card">
+            <template #header>
+              <div class="chart-card__head">
+                <div>
+                  <h3>执行状态分布</h3>
+                  <p>{{ executionTotal }} 次物理运行</p>
+                </div>
+                <el-tag size="small" type="success" effect="plain" round>{{ successRateText }}</el-tag>
               </div>
-              <span class="badge badge-green">{{ successRateText }}</span>
-            </header>
+            </template>
             <div ref="statusChartEl" class="chart-canvas" role="img" aria-label="执行状态分布条形图" />
-            <div v-if="statusEntries.length === 0" class="chart-empty">尚无执行记录</div>
-          </article>
+          </el-card>
         </div>
       </section>
 
-      <section class="card approval-overview">
+      <el-card shadow="never" class="approval-card">
         <div class="approval-copy">
-          <p class="eyebrow">Four-Eyes Gate</p>
-          <h2 class="section-title">待审批门禁概况</h2>
-          <p class="section-sub">
+          <h2>待审批门禁概况</h2>
+          <p>
             当前有 <strong>{{ pendingApprovalTotal }}</strong> 张准备单等待四眼审批。
             服务端在行级锁内强制校验 Maker ≠ Checker 1 ≠ Checker 2，且仅 OPERATOR 可 Commit。
           </p>
-          <RouterLink to="/operations" class="btn btn-primary approval-cta">
-            处理 {{ pendingApprovalTotal }} 张待审批
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                d="M5 12h14m-5-5 5 5-5 5"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.9"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+          <RouterLink to="/operations">
+            <el-button type="primary">处理 {{ pendingApprovalTotal }} 张待审批</el-button>
           </RouterLink>
         </div>
         <ol class="approval-flow">
-          <li class="flow-step">
-            <span class="flow-index">01</span>
-            <div>
-              <strong>Maker 冻结准备单</strong>
-              <p>静态门禁全通过后写入不可变版本</p>
+          <li v-for="(step, index) in approvalFlow" :key="step.title">
+            <span class="approval-flow__index">{{ String(index + 1).padStart(2, '0') }}</span>
+            <div class="approval-flow__copy">
+              <strong>{{ step.title }}</strong>
+              <span>{{ step.detail }}</span>
             </div>
-            <span class="flow-badge badge-slate">Preparation</span>
-          </li>
-          <li class="flow-step">
-            <span class="flow-index">02</span>
-            <div>
-              <strong>Checker 1 数据审批</strong>
-              <p>DATA_REVIEW 槽位独立决策</p>
-            </div>
-            <span class="flow-badge badge-cyan">DATA_REVIEW</span>
-          </li>
-          <li class="flow-step">
-            <span class="flow-index">03</span>
-            <div>
-              <strong>Checker 2 安全审批</strong>
-              <p>SECURITY_REVIEW 槽位独立决策</p>
-            </div>
-            <span class="flow-badge badge-teal">SECURITY_REVIEW</span>
-          </li>
-          <li class="flow-step">
-            <span class="flow-index">04</span>
-            <div>
-              <strong>Operator Commit</strong>
-              <p>签发 Ed25519 单次令牌并投递 Outbox</p>
-            </div>
-            <span class="flow-badge badge-amber">300s TTL</span>
+            <el-tag size="small" effect="plain" round>{{ step.tag }}</el-tag>
           </li>
         </ol>
-      </section>
+      </el-card>
 
-      <section class="quick-section">
+      <section>
         <div class="section-head">
           <div>
-            <p class="eyebrow">Shortcuts</p>
-            <h2 class="section-title">快捷导航</h2>
-            <p class="section-sub">直达设计、审批、资产与治理工作台</p>
+            <h2>快捷导航</h2>
+            <p>直达设计、审批、资产与治理工作台</p>
           </div>
         </div>
         <div class="quick-grid">
@@ -855,396 +745,101 @@ function formatDateTime(value: string | null | undefined): string {
             v-for="link in quickLinks"
             :key="link.to"
             :to="link.to"
-            class="quick-card card"
+            class="quick-card"
             :class="`tone-${link.tone}`"
           >
-            <span class="quick-icon">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  :d="link.icon"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.7"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
+            <span class="quick-card__icon">
+              <el-icon :size="18"><component :is="link.icon" /></el-icon>
             </span>
-            <span class="quick-kicker">{{ link.kicker }}</span>
-            <strong class="quick-title">{{ link.title }}</strong>
-            <p class="quick-desc">{{ link.description }}</p>
-            <span class="quick-foot">
-              <span class="quick-metric">{{ link.metric }}</span>
-              <span class="quick-action">{{ link.action }} →</span>
+            <span class="quick-card__kicker">{{ link.kicker }}</span>
+            <strong>{{ link.title }}</strong>
+            <p>{{ link.description }}</p>
+            <span class="quick-card__foot">
+              <span>{{ link.metric }}</span>
+              <span>{{ link.action }} →</span>
             </span>
           </RouterLink>
         </div>
       </section>
 
-      <section class="guardrail-strip">
-        <div class="guardrail-label">
-          <span class="guardrail-dot" />
+      <div class="guardrail-strip">
+        <span class="guardrail-strip__label">
+          <el-icon><CircleCheck /></el-icon>
           平台红线已启用
-        </div>
-        <div
-          v-for="guardrail in guardrails"
-          :key="guardrail.title"
-          class="guardrail-item"
-        >
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path
-              d="M10 2.5 17 6v4.5c0 4-2.8 6.7-7 8-4.2-1.3-7-4-7-8V6l7-3.5Z"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linejoin="round"
-            />
-            <path
-              d="m7 10 2 2 4-4"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
+        </span>
+        <div v-for="guardrail in guardrails" :key="guardrail.title" class="guardrail-item">
+          <el-icon><CircleCheck /></el-icon>
           <div>
             <strong>{{ guardrail.title }}</strong>
             <span>{{ guardrail.detail }}</span>
           </div>
         </div>
-      </section>
+      </div>
     </template>
 
-    <div v-else-if="!loading" class="card empty-state">
-      <span class="empty-glyph">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path
-            d="M4 19V9m5 10V5m5 14v-7m5 7V3"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.7"
-            stroke-linecap="round"
-          />
-        </svg>
-      </span>
-      <strong>暂无总览数据</strong>
-      <p>控制面返回空聚合结果。请确认已登录且当前租户已接入数据源。</p>
-      <button type="button" class="btn btn-primary" @click="loadSummary()">重新加载</button>
-    </div>
+    <el-empty v-else-if="!loading" description="暂无总览数据">
+      <p class="empty-hint">控制面返回空聚合结果。请确认已登录且当前租户已接入数据源。</p>
+      <el-button type="primary" @click="loadSummary()">重新加载</el-button>
+    </el-empty>
   </div>
 </template>
 
 <style scoped>
-.overview-view {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+.overview-page {
+  max-width: 100%;
 }
 
-.hero {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 22px 24px;
-  overflow: hidden;
-  background:
-    linear-gradient(120deg, #ffffff 0%, #fbfbff 52%, #f3f4ff 100%);
-}
-
-.hero-glow {
-  position: absolute;
-  right: -60px;
-  top: -90px;
-  width: 280px;
-  height: 280px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(79, 70, 229, 0.16), transparent 68%);
-  pointer-events: none;
-}
-
-.hero-main {
-  max-width: 820px;
-  min-width: 0;
-}
-
-.hero h2 {
-  margin: 0 0 6px;
-  font-size: 21px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
-}
-
-.hero-sub {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--slate-600);
-}
-
-.hero-sub strong {
-  color: var(--brand-600);
-}
-
-.hero-chips {
+.hero-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  align-items: center;
+  gap: 8px;
   margin-top: 12px;
 }
 
-.hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding-top: 6px;
+.hero-time {
+  font-size: 11.5px;
+  color: #94a3b8;
 }
 
-.sync-strip {
+.sync-note {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   padding: 0 4px;
-  font-size: 10.5px;
-  color: var(--slate-500);
+  margin-top: -6px;
+  font-size: 12px;
+  color: var(--app-text-muted);
 }
 
-.sync-dot {
-  width: 6px;
-  height: 6px;
+.sync-note__dot {
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--slate-300);
+  background: #cbd5e1;
 }
 
-.sync-dot.active {
+.sync-note__dot.is-active {
   background: #22c55e;
   box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14);
 }
 
-.sync-sep {
-  color: var(--slate-300);
+.sync-note__sep {
+  color: #cbd5e1;
 }
 
-.sync-toggle {
-  border: none;
-  background: transparent;
-  color: var(--brand-600);
-  font-size: 10.5px;
-  font-weight: 700;
-  cursor: pointer;
-  padding: 0 2px;
-}
-
-.overview-alert {
-  align-items: center;
-  justify-content: space-between;
-}
-
-.overview-alert > svg {
-  width: 16px;
-  height: 16px;
-  flex: none;
-}
-
-.alert-retry {
-  margin-left: 10px;
-  border: none;
-  background: transparent;
-  color: #b91c1c;
-  font-size: 11px;
-  font-weight: 800;
-  text-decoration: underline;
-  cursor: pointer;
-}
-
-.kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.kpi-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  padding: 15px 16px 13px;
-  overflow: hidden;
-}
-
-.kpi-card::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-}
-
-.accent-brand::before {
-  background: linear-gradient(180deg, #6366f1, #4338ca);
-}
-
-.accent-cyan::before {
-  background: linear-gradient(180deg, #38bdf8, #0284c7);
-}
-
-.accent-amber::before {
-  background: linear-gradient(180deg, #fbbf24, #d97706);
-}
-
-.accent-green::before {
-  background: linear-gradient(180deg, #4ade80, #16a34a);
-}
-
-.kpi-head {
+.alert-line {
   display: flex;
   align-items: center;
-  gap: 7px;
-}
-
-.kpi-icon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  border-radius: 8px;
-  background: var(--slate-100);
-  color: var(--slate-600);
-  flex: none;
-}
-
-.accent-brand .kpi-icon {
-  background: var(--brand-soft);
-  color: var(--brand-600);
-}
-
-.accent-cyan .kpi-icon {
-  background: #e0f2fe;
-  color: #0369a1;
-}
-
-.accent-amber .kpi-icon {
-  background: #fef3c7;
-  color: #b45309;
-}
-
-.accent-green .kpi-icon {
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.kpi-icon svg {
-  width: 15px;
-  height: 15px;
-}
-
-.kpi-label {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--slate-600);
-}
-
-.kpi-tag {
-  margin-left: auto;
-  font-size: 9.5px;
-  font-weight: 700;
-  color: var(--slate-400);
-  background: var(--slate-50);
-  border: 1px solid var(--slate-200);
-  padding: 1px 6px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-.kpi-value-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
-  margin-top: 8px;
+  flex-wrap: wrap;
 }
 
-.kpi-value {
-  font-size: 30px;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  line-height: 1;
-  color: var(--ink-900);
-  font-variant-numeric: tabular-nums;
-}
-
-.kpi-unit {
-  align-self: flex-end;
-  margin-bottom: 2px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--slate-400);
-  margin-right: auto;
-}
-
-.kpi-ring {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  flex: none;
-}
-
-.kpi-ring::before {
-  content: '';
-  position: absolute;
-  inset: 5px;
-  border-radius: 50%;
-  background: #fff;
-}
-
-.kpi-ring span {
-  position: relative;
-  z-index: 1;
-  font-size: 8.5px;
-  font-weight: 800;
-  color: var(--slate-600);
-  font-variant-numeric: tabular-nums;
-}
-
-.kpi-caption {
-  margin: 9px 0 0;
-  font-size: 10.5px;
-  line-height: 1.55;
-  color: var(--slate-500);
-}
-
-.kpi-caption strong {
-  color: var(--ink-700);
-}
-
-.kpi-link {
-  margin-top: auto;
-  padding-top: 9px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--brand-600);
-}
-
-.kpi-link:hover {
-  text-decoration: underline;
-}
-
-.kpi-skeleton {
+.success-row {
   display: flex;
-  flex-direction: column;
-  padding: 18px;
-  min-height: 138px;
-}
-
-.chart-section {
-  margin-top: 2px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .chart-grid {
@@ -1253,142 +848,126 @@ function formatDateTime(value: string | null | undefined): string {
   gap: 12px;
 }
 
-.chart-card {
-  position: relative;
-  padding: 14px 15px 10px;
-  min-width: 0;
+.chart-card :deep(.el-card__body) {
+  padding: 12px 14px 10px;
 }
 
-.chart-head {
+.chart-card :deep(.el-card__header) {
+  padding: 13px 16px;
+}
+
+.chart-card__head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
 }
 
-.chart-head h3 {
+.chart-card__head h3 {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
-.chart-head p {
+.chart-card__head p {
   margin: 2px 0 0;
-  font-size: 10px;
-  color: var(--slate-400);
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
-.chart-count {
+.chart-card__value {
   font-size: 22px;
-  font-weight: 800;
+  font-weight: 700;
   line-height: 1;
-  color: var(--ink-900);
+  color: var(--app-text-strong);
   font-variant-numeric: tabular-nums;
 }
 
 .chart-canvas {
-  width: 100%;
-  height: 218px;
-  margin-top: 4px;
+  height: 224px;
 }
 
-.chart-empty {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 52%;
-  text-align: center;
-  font-size: 10.5px;
-  color: var(--slate-400);
-  pointer-events: none;
-}
-
-.approval-overview {
+.approval-card :deep(.el-card__body) {
   display: grid;
   grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr);
-  gap: 22px;
-  padding: 20px 22px;
-  background:
-    linear-gradient(120deg, #ffffff 0%, #fbfcff 60%, #f6f7ff 100%);
+  gap: 24px;
+  padding: 22px;
 }
 
 .approval-copy {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  min-width: 0;
 }
 
-.approval-copy .section-sub {
-  margin-top: 6px;
-  line-height: 1.65;
+.approval-copy h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--app-text-strong);
 }
 
-.approval-copy .section-sub strong {
-  color: var(--amber);
+.approval-copy p {
+  margin: 8px 0 16px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
-.approval-cta {
-  align-self: flex-start;
-  margin-top: 14px;
+.approval-copy strong {
+  color: #b45309;
 }
 
 .approval-flow {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.flow-step {
+.approval-flow li {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 10px 11px;
-  border: 1px solid var(--border);
+  gap: 10px;
+  padding: 12px 13px;
+  border: 1px solid #eef2f7;
   border-radius: 11px;
-  background: #fff;
+  background: #fbfdff;
 }
 
-.flow-index {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
+.approval-flow__index {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  background: var(--app-primary-soft);
+  color: var(--app-primary);
+  font-size: 10.5px;
   font-weight: 700;
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-radius: 5px;
-  padding: 2px 5px;
-  flex: none;
 }
 
-.flow-step div {
+.approval-flow__copy {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  flex: 1;
 }
 
-.flow-step strong {
-  display: block;
-  font-size: 11px;
-  color: var(--ink-800);
+.approval-flow__copy strong {
+  font-size: 12.5px;
+  color: var(--app-text-strong);
 }
 
-.flow-step p {
-  margin: 2px 0 0;
-  font-size: 9.5px;
-  line-height: 1.45;
-  color: var(--slate-500);
-}
-
-.flow-badge {
-  margin-left: auto;
-  flex: none;
-  font-size: 8px;
-}
-
-.quick-section {
+.approval-flow__copy span {
   margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--app-text-muted);
 }
 
 .quick-grid {
@@ -1400,151 +979,144 @@ function formatDateTime(value: string | null | undefined): string {
 .quick-card {
   display: flex;
   flex-direction: column;
-  padding: 14px 15px;
+  padding: 16px 17px;
+  border: 1px solid var(--app-border);
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.04);
   transition:
-    transform 0.16s ease,
-    box-shadow 0.16s ease,
-    border-color 0.16s ease;
+    transform 0.18s ease,
+    box-shadow 0.18s ease,
+    border-color 0.18s ease;
 }
 
 .quick-card:hover {
   transform: translateY(-2px);
   border-color: #d7dcf8;
-  box-shadow: var(--shadow-md);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.09);
 }
 
-.quick-icon {
+.quick-card__icon {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
+  margin-bottom: 10px;
   border-radius: 9px;
-  margin-bottom: 8px;
-  background: var(--brand-soft);
-  color: var(--brand-600);
+  background: var(--app-primary-soft);
+  color: var(--app-primary);
 }
 
-.quick-card.tone-amber .quick-icon {
-  background: #fef3c7;
+.quick-card.tone-amber .quick-card__icon {
+  background: #fffbeb;
   color: #b45309;
 }
 
-.quick-card.tone-cyan .quick-icon {
-  background: #e0f2fe;
+.quick-card.tone-cyan .quick-card__icon {
+  background: #f0f9ff;
   color: #0369a1;
 }
 
-.quick-card.tone-teal .quick-icon {
-  background: #ccfbf1;
+.quick-card.tone-teal .quick-card__icon {
+  background: #effbf6;
   color: #0f766e;
 }
 
-.quick-icon svg {
-  width: 17px;
-  height: 17px;
+.quick-card__kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  color: #94a3b8;
 }
 
-.quick-kicker {
-  font-size: 8.5px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
-  color: var(--slate-400);
-}
-
-.quick-title {
+.quick-card strong {
   margin-top: 2px;
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--app-text-strong);
 }
 
-.quick-desc {
-  margin: 4px 0 10px;
-  font-size: 10.5px;
-  line-height: 1.55;
-  color: var(--slate-500);
+.quick-card p {
+  margin: 5px 0 12px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--app-text-muted);
 }
 
-.quick-foot {
+.quick-card__foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid var(--slate-100);
+  padding-top: 9px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--app-primary);
 }
 
-.quick-metric {
-  font-size: 9.5px;
-  font-weight: 700;
-  color: var(--brand-600);
-}
-
-.quick-action {
-  font-size: 9.5px;
-  font-weight: 700;
-  color: var(--slate-400);
+.quick-card__foot span:last-child {
+  color: #94a3b8;
+  font-weight: 500;
 }
 
 .guardrail-strip {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 20px;
   flex-wrap: wrap;
-  padding: 12px 18px;
+  padding: 14px 18px;
   border: 1px dashed #d7dcf0;
   border-radius: 13px;
-  background: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 255, 255, 0.65);
 }
 
-.guardrail-label {
+.guardrail-strip__label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: var(--slate-600);
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--app-text);
   white-space: nowrap;
 }
 
-.guardrail-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.14);
+.guardrail-strip__label .el-icon {
+  color: #16a34a;
 }
 
 .guardrail-item {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 150px;
+  gap: 8px;
+  min-width: 170px;
 }
 
-.guardrail-item svg {
-  width: 16px;
-  height: 16px;
+.guardrail-item .el-icon {
   color: #0f766e;
-  flex: none;
 }
 
 .guardrail-item div {
   display: flex;
   flex-direction: column;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
 .guardrail-item strong {
-  font-size: 10px;
-  color: var(--ink-700);
+  font-size: 11.5px;
+  color: var(--app-text-strong);
 }
 
 .guardrail-item span {
-  font-size: 9px;
-  color: var(--slate-500);
+  font-size: 10.5px;
+  color: var(--app-text-muted);
+}
+
+.empty-hint {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--app-text-muted);
 }
 
 @media (max-width: 1400px) {
@@ -1555,37 +1127,19 @@ function formatDateTime(value: string | null | undefined): string {
   .chart-card:last-child {
     grid-column: span 2;
   }
-
-  .chart-card:last-child .chart-canvas {
-    height: 190px;
-  }
 }
 
 @media (max-width: 1200px) {
-  .kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .quick-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .approval-overview {
+  .approval-card :deep(.el-card__body) {
     grid-template-columns: 1fr;
-    gap: 16px;
   }
 }
 
 @media (max-width: 760px) {
-  .hero {
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .hero-actions {
-    width: 100%;
-  }
-
   .chart-grid {
     grid-template-columns: 1fr;
   }
@@ -1594,7 +1148,6 @@ function formatDateTime(value: string | null | undefined): string {
     grid-column: span 1;
   }
 
-  .kpi-grid,
   .quick-grid,
   .approval-flow {
     grid-template-columns: 1fr;

@@ -20,7 +20,9 @@ export const DATASOURCE_TYPE_VALUES = [
   'DORIS',
   'CLICKHOUSE',
   'CSV',
+  'JSON',
   'PARQUET',
+  'EXCEL',
   'S3',
   'REST_API',
 ] as const
@@ -97,6 +99,18 @@ export interface DataSourceCreateRequest {
 // ---------------------------------------------------------------------------
 // 只读连通性探测契约
 // ---------------------------------------------------------------------------
+export interface DataSourceUpdateRequest {
+  name?: string
+  host?: string
+  port?: number
+  database_name?: string
+  username?: string
+  raw_secret?: string
+  extra_params?: Record<string, unknown>
+  sensitivity_level?: SensitivityLevel
+  status?: DataSourceStatus
+}
+
 export interface ConnectionTestResponse {
   reachable: boolean
   latency_ms: number
@@ -160,6 +174,21 @@ export const datasourceApi = {
   async create(payload: DataSourceCreateRequest): Promise<DataSource> {
     const { data } = await apiClient.post<DataSource>('/datasources', payload)
     return data
+  },
+
+  async update(
+    datasourceId: string,
+    payload: DataSourceUpdateRequest,
+  ): Promise<DataSource> {
+    const { data } = await apiClient.patch<DataSource>(
+      `/datasources/${datasourceId}`,
+      payload,
+    )
+    return data
+  },
+
+  async remove(datasourceId: string): Promise<void> {
+    await apiClient.delete(`/datasources/${datasourceId}`)
   },
 
   async testConnection(datasourceId: string): Promise<ConnectionTestResponse> {

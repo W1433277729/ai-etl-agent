@@ -122,6 +122,19 @@ class StudioPipelineResponse(BaseModel):
     updated_at: datetime
 
 
+class PipelineListItem(StudioPipelineResponse):
+    """流水线列表项：附带项目归属与当前版本摘要。"""
+
+    project_id: uuid.UUID | None = None
+    current_version_sha256: str | None = None
+    version_total: int = 0
+
+
+class PipelineListResponse(BaseModel):
+    items: list[PipelineListItem]
+    total: int
+
+
 class ConversationSessionResponse(BaseModel):
     """对话会话响应；``pending_clarification`` 为结构化澄清表单。"""
 

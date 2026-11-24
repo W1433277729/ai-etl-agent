@@ -1,4 +1,4 @@
-import { apiClient } from '@/api/client'
+import { apiClient, getActiveProjectId, getStoredToken } from '@/api/client'
 
 /**
  * Pipeline Studio API 强类型客户端。
@@ -52,6 +52,17 @@ export interface StudioPipeline {
   status: PipelineStatus
   created_at: string
   updated_at: string
+}
+
+export interface PipelineListItem extends StudioPipeline {
+  project_id: string | null
+  current_version_sha256: string | null
+  version_total: number
+}
+
+export interface PipelineListResponse {
+  items: PipelineListItem[]
+  total: number
 }
 
 export interface ConversationSession {
@@ -245,6 +256,118 @@ export interface ResumeRequest {
 }
 
 // ---------------------------------------------------------------------------
+// 实时事件流（SSE）
+// ---------------------------------------------------------------------------
+export type StudioEventType =
+  | 'node.started'
+  | 'node.completed'
+  | 'clarification'
+  | 'gate.completed'
+  | 'artifact.ready'
+  | 'run.completed'
+  | 'run.failed'
+
+export interface StudioEvent {
+  event_id: string
+  type: StudioEventType | string
+  node: string
+  status: string
+  payload: Record<string, unknown>
+  timestamp: string
+}
+
+interface StreamCallbacks {
+  onEvent(event: StudioEvent): void
+  signal?: AbortSignal
+  lastEventId?: string | null
+}
+
+function apiBase(): string {
+  return (apiClient.defaults.baseURL || '/api/v1').replace(/\/+$/, '')
+}
+
+function streamHeaders(lastEventId?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'text/event-stream',
+    'Content-Type': 'application/json',
+  }
+  const token = getStoredToken()
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  const projectId = getActiveProjectId()
+  if (projectId) {
+    headers['X-Project-Id'] = projectId
+  }
+  if (lastEventId) {
+    headers['Last-Event-ID'] = lastEventId
+  }
+  return headers
+}
+
+/** 解析单个 SSE 帧（``id:`` / ``event:`` / ``data:``）。 */
+export function parseSseFrame(frame: string): StudioEvent | null {
+  let data = ''
+  for (const line of frame.replace(/\r\n/g, '\n').split('\n')) {
+    if (line.startsWith('data:')) {
+      data += (data ? '\n' : '') + line.slice(5).trimStart()
+    }
+  }
+  if (!data) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(data) as StudioEvent
+    if (parsed && typeof parsed.type === 'string') {
+      return parsed
+    }
+  } catch {
+    // 心跳/注释帧或半包数据：交由调用方继续读取。
+  }
+  return null
+}
+
+async function consumeEventStream(
+  response: Response,
+  onEvent: (event: StudioEvent) => void,
+): Promise<ChatResponse | null> {
+  if (!response.body) {
+    throw new Error('当前浏览器不支持流式响应')
+  }
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalResponse: ChatResponse | null = null
+  let failure: string | null = null
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) {
+      break
+    }
+    buffer += decoder.decode(value, { stream: true })
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      const event = parseSseFrame(frame)
+      if (event) {
+        onEvent(event)
+        if (event.type === 'run.completed' && event.payload) {
+          finalResponse = event.payload as unknown as ChatResponse
+        } else if (event.type === 'run.failed') {
+          failure = String(event.payload?.error_code || 'GRAPH_EXECUTION_FAILED')
+        }
+      }
+      boundary = buffer.indexOf('\n\n')
+    }
+  }
+  if (failure) {
+    throw new Error(`STREAM_RUN_FAILED:${failure}`)
+  }
+  return finalResponse
+}
+
+// ---------------------------------------------------------------------------
 // Immutable PipelineVersion / Diff
 // ---------------------------------------------------------------------------
 export interface FreezeVersionRequest {
@@ -334,6 +457,11 @@ export interface VersionDiffResponse {
 // API
 // ---------------------------------------------------------------------------
 export const studioApi = {
+  async listPipelines(): Promise<PipelineListResponse> {
+    const { data } = await apiClient.get<PipelineListResponse>('/studio/pipelines')
+    return data
+  },
+
   async createPipeline(payload: CreatePipelineRequest): Promise<CreatePipelineResponse> {
     const { data } = await apiClient.post<CreatePipelineResponse>('/studio/pipelines', payload)
     return data
@@ -345,6 +473,56 @@ export const studioApi = {
       payload,
     )
     return data
+  },
+
+  /**
+   * 流式运行 LangGraph：`fetch + ReadableStream` 解析 `text/event-stream`。
+   *
+   * 原生 `EventSource` 无法携带 Authorization 头，因此这里显式使用 fetch；
+   * 返回 `run.completed` 事件中的完整 `ChatResponse`，与同步 `/chat` 一致。
+   */
+  async chatStream(
+    pipelineId: string,
+    payload: ChatRequest,
+    callbacks: StreamCallbacks,
+  ): Promise<ChatResponse | null> {
+    const response = await fetch(
+      `${apiBase()}/studio/pipelines/${pipelineId}/chat/stream`,
+      {
+        method: 'POST',
+        headers: streamHeaders(callbacks.lastEventId),
+        body: JSON.stringify(payload),
+        signal: callbacks.signal,
+      },
+    )
+    if (!response.ok) {
+      throw new Error(`STREAM_HTTP_${response.status}`)
+    }
+    return consumeEventStream(response, callbacks.onEvent)
+  },
+
+  /**
+   * 断线续传：从 `Last-Event-ID` 之后回放事件并继续跟随。
+   *
+   * 调用方需要通过 `AbortSignal` 控制跟随时长；收到 `run.completed` /
+   * `run.failed` 后应立即 abort，避免长连接悬挂。
+   */
+  async streamPipelineEvents(
+    pipelineId: string,
+    callbacks: StreamCallbacks,
+  ): Promise<ChatResponse | null> {
+    const response = await fetch(
+      `${apiBase()}/studio/pipelines/${pipelineId}/events`,
+      {
+        method: 'GET',
+        headers: streamHeaders(callbacks.lastEventId),
+        signal: callbacks.signal,
+      },
+    )
+    if (!response.ok) {
+      throw new Error(`EVENTS_HTTP_${response.status}`)
+    }
+    return consumeEventStream(response, callbacks.onEvent)
   },
 
   async resume(pipelineId: string, payload: ResumeRequest): Promise<ChatResponse> {

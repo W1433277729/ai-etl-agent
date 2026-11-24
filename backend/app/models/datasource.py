@@ -72,6 +72,12 @@ class DataSource(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("projects.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
     ds_type: Mapped[DataSourceTypeEnum] = mapped_column(
         SAEnum(

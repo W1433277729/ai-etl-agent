@@ -33,7 +33,7 @@ from app import models as _models  # noqa: F401  # 注册全部模型，保证�
 from app.core.database import get_session_factory
 from app.core.security import DEMO_PERSONA_PASSWORD, get_demo_personas
 from app.models.enums import RoleEnum
-from app.models.tenant_user import ProjectMember, Tenant, User
+from app.models.tenant_user import Project, ProjectMember, Tenant, User
 
 __all__ = ["DEMO_TENANT_ID", "DEMO_TENANT_CODE", "main", "seed_control_plane"]
 
@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 DEMO_TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 DEMO_TENANT_CODE = "demo_tenant"
 DEMO_TENANT_NAME = "演示租户"
+DEMO_PROJECT_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
+DEMO_PROJECT_CODE = "demo_project"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +89,33 @@ async def _ensure_tenant(db: AsyncSession) -> tuple[Tenant, bool]:
     return tenant, True
 
 
+async def _ensure_project(db: AsyncSession, tenant_id: uuid.UUID) -> Project:
+    project = await db.get(Project, DEMO_PROJECT_ID)
+    if project is not None:
+        return project
+    by_code = (
+        await db.execute(
+            select(Project).where(
+                Project.tenant_id == tenant_id,
+                Project.code == DEMO_PROJECT_CODE,
+            )
+        )
+    ).scalar_one_or_none()
+    if by_code is not None:
+        return by_code
+    project = Project(
+        id=DEMO_PROJECT_ID,
+        tenant_id=tenant_id,
+        name="演示项目",
+        code=DEMO_PROJECT_CODE,
+        description="演示租户默认项目",
+        is_active=True,
+    )
+    db.add(project)
+    await db.flush()
+    return project
+
+
 async def _ensure_users(db: AsyncSession, tenant_id: uuid.UUID) -> tuple[int, int]:
     created = 0
     existing = 0
@@ -121,6 +150,7 @@ async def _ensure_users(db: AsyncSession, tenant_id: uuid.UUID) -> tuple[int, in
 async def _ensure_memberships(
     db: AsyncSession,
     tenant_id: uuid.UUID,
+    project_id: uuid.UUID,
 ) -> tuple[int, int]:
     created = 0
     existing = 0
@@ -130,7 +160,7 @@ async def _ensure_memberships(
         member = (
             await db.execute(
                 select(ProjectMember).where(
-                    ProjectMember.tenant_id == tenant_id,
+                    ProjectMember.project_id == project_id,
                     ProjectMember.user_id == context.user_id,
                     ProjectMember.role == role,
                 )
@@ -142,6 +172,7 @@ async def _ensure_memberships(
         db.add(
             ProjectMember(
                 tenant_id=tenant_id,
+                project_id=project_id,
                 user_id=context.user_id,
                 role=RoleEnum(role),
             )
@@ -154,8 +185,11 @@ async def _ensure_memberships(
 async def seed_control_plane(db: AsyncSession) -> SeedReport:
     """幂等写入演示租户 / 账号 / 成员关系（不提交，由调用方控制事务）。"""
     tenant, tenant_created = await _ensure_tenant(db)
+    project = await _ensure_project(db, tenant.id)
     users_created, users_existing = await _ensure_users(db, tenant.id)
-    memberships_created, memberships_existing = await _ensure_memberships(db, tenant.id)
+    memberships_created, memberships_existing = await _ensure_memberships(
+        db, tenant.id, project.id
+    )
     return SeedReport(
         tenant_created=tenant_created,
         users_created=users_created,

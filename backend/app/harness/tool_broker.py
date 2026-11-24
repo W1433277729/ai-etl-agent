@@ -275,6 +275,10 @@ class ToolBroker:
             operator_context.tenant_id
         ):
             raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
+        if operator_context.project_id is not None and _attr(
+            preparation, "project_id", None
+        ) not in (None, operator_context.project_id):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
 
         current_status = PreparationStatusEnum(_enum_value(_attr(preparation, "status")))
         if current_status is not PreparationStatusEnum.FULLY_APPROVED:
@@ -399,6 +403,7 @@ class ToolBroker:
         run = ExecutionRun(
             id=run_id,
             tenant_id=_as_uuid(_attr(preparation, "tenant_id")),
+            project_id=_attr(preparation, "project_id", None),
             pipeline_version_id=_as_uuid(_attr(version, "id")),
             preparation_id=_as_uuid(_attr(preparation, "id")),
             capability_jti=issued.jti,

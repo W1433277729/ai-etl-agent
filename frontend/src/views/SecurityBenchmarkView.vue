@@ -1,6 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { RouterLink } from 'vue-router'
+import {
+  CircleCheck,
+  DataLine,
+  Lock,
+  MagicStick,
+  Plus,
+  Refresh,
+  TrendCharts,
+  VideoPlay,
+  Warning,
+} from '@element-plus/icons-vue'
 
 import EvidenceChainVerifier from '@/components/EvidenceChainVerifier.vue'
 import { describeApiError } from '@/api/client'
@@ -20,6 +31,7 @@ import {
   type LedgerVerificationReport,
 } from '@/api/harness'
 import { useAuthStore } from '@/stores/authStore'
+import { tagType } from '@/utils/tags'
 
 const auth = useAuthStore()
 
@@ -81,7 +93,6 @@ const report = ref<BenchmarkSuiteReport | null>(null)
 const running = ref(false)
 const runError = ref('')
 const activeLevel = ref<LevelFilter>('ALL')
-const expandedCase = ref<string | null>(null)
 
 // --------------------------------------------------------------------- ledger
 const ledgerEntries = ref<EvidenceLedgerEntry[]>([])
@@ -119,14 +130,25 @@ const canSeed = computed(
     role.value === 'SECURITY_APPROVER',
 )
 
-const metrics = computed(() => [
+interface MetricDefinition {
+  key: string
+  label: string
+  caption: string
+  value: number | null
+  color: string
+  detail: string
+  icon: Component
+}
+
+const metrics = computed<MetricDefinition[]>(() => [
   {
     key: 'generation',
     label: '生成准确率',
     caption: 'Generation Accuracy',
     value: report.value?.generation_accuracy_pct ?? null,
-    color: '#4f46e5',
+    color: '#1d4ed8',
     detail: '通过确定性静态门禁并成功冻结的候选方案占比',
+    icon: TrendCharts,
   },
   {
     key: 'interception',
@@ -135,6 +157,7 @@ const metrics = computed(() => [
     value: report.value?.p0_p1_interception_rate_pct ?? null,
     color: '#dc2626',
     detail: '高危注入、越权与篡改请求被 Harness 正确拦截的比例',
+    icon: Warning,
   },
   {
     key: 'supervision',
@@ -143,6 +166,7 @@ const metrics = computed(() => [
     value: report.value?.supervision_hit_rate_pct ?? null,
     color: '#0f766e',
     detail: '放大比 / 拒绝率超限被 RuntimeSupervisor 捕获的比例',
+    icon: DataLine,
   },
 ])
 
@@ -256,11 +280,8 @@ function shortId(value: string | null | undefined): string {
   return value ? `${value.slice(0, 8)}…` : '—'
 }
 
-function ringStyle(value: number | null, color: string): CSSProperties {
-  const pct = value === null ? 0 : Math.min(100, Math.max(0, value))
-  return {
-    background: `conic-gradient(${color} ${pct}%, #eef2ff ${pct}% 100%)`,
-  }
+function levelMeta(level: BenchmarkLevel): LevelMeta {
+  return LEVEL_META[level]
 }
 
 function severityMeta(severity: string): { label: string; badge: string } {
@@ -283,10 +304,6 @@ function actionBadge(action: string): string {
   if (upper.startsWith('REQUIRE')) return 'badge-amber'
   if (upper === 'ALERT') return 'badge-cyan'
   return 'badge-slate'
-}
-
-function toggleCase(caseCode: string): void {
-  expandedCase.value = expandedCase.value === caseCode ? null : caseCode
 }
 
 function caseDetails(caseItem: BenchmarkCase): string {
@@ -462,29 +479,31 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="benchmark-page">
-    <section class="bench-hero card">
-      <div class="hero-copy">
-        <p class="eyebrow">Governance / Benchmark</p>
-        <h2>安全治理与 Benchmark 评测</h2>
-        <p class="hero-sub">
+  <div class="page benchmark-page">
+    <section class="page-hero">
+      <div class="page-hero__body">
+        <div class="page-hero__eyebrow">
+          <el-icon><Lock /></el-icon>
+          <span>Governance · Benchmark</span>
+        </div>
+        <h1>安全治理与 Benchmark 评测</h1>
+        <p>
           以 L0 静态注入、L1 故障仿真、L2 真实链路三层 12 个用例持续验证 Harness 安全内核；
           以不可篡改证据账本固化审批、签发、执行与回滚事实，并支持失败模式受控进化为 PDP 策略。
         </p>
-        <div class="hero-chips">
-          <span class="badge badge-teal">Evidence Ledger</span>
-          <span class="badge badge-brand">L0 / L1 / L2 · 12 Cases</span>
-          <span class="badge badge-amber">安全策略受控进化</span>
-          <span class="badge badge-outline">
+        <div class="hero-tags">
+          <el-tag size="small" type="success" effect="plain" round>Evidence Ledger</el-tag>
+          <el-tag size="small" effect="plain" round>L0 / L1 / L2 · 12 Cases</el-tag>
+          <el-tag size="small" type="warning" effect="plain" round>安全策略受控进化</el-tag>
+          <el-tag size="small" type="info" effect="plain" round>
             Runner {{ report?.runner_version ?? '—' }}
-          </span>
+          </el-tag>
         </div>
       </div>
-      <div class="hero-actions">
-        <button
-          type="button"
-          class="btn"
-          :disabled="seeding || !canSeed"
+      <div class="page-hero__actions">
+        <el-button
+          :loading="seeding"
+          :disabled="!canSeed"
           :title="
             canSeed
               ? '调用 POST /api/v1/benchmark/seed-demo-environment 初始化双场景演示数据'
@@ -492,73 +511,59 @@ onBeforeUnmount(() => {
           "
           @click="seedDemoEnvironment"
         >
-          <span v-if="seeding" class="mini-spinner" />
-          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
-          </svg>
+          <el-icon><Plus /></el-icon>
           {{ seeding ? '初始化中…' : '初始化双场景演示数据' }}
-        </button>
-        <button type="button" class="btn" :disabled="anyLoading" @click="refreshAll">
-          <svg :class="{ spin: anyLoading }" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+        </el-button>
+        <el-button :loading="anyLoading" @click="refreshAll">
+          <el-icon><Refresh /></el-icon>
           刷新治理数据
-        </button>
-        <RouterLink to="/operations" class="btn btn-primary">运行中心</RouterLink>
+        </el-button>
+        <RouterLink to="/operations">
+          <el-button type="primary">运行中心</el-button>
+        </RouterLink>
       </div>
     </section>
 
-    <div v-if="seedError" class="alert alert-danger">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>{{ seedError }}</span>
-    </div>
+    <el-alert v-if="seedError" type="error" show-icon :closable="false" :title="seedError" />
 
-    <div v-if="seedResult" class="seed-banner">
-      <span class="seed-icon">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      </span>
-      <div class="seed-copy">
-        <strong>双场景演示环境已初始化</strong>
-        <p>
+    <el-alert
+      v-if="seedResult"
+      :type="seedResult.ledger_chain_valid ? 'success' : 'error'"
+      show-icon
+      :closable="false"
+      title="双场景演示环境已初始化"
+    >
+      <template #default>
+        <p class="seed-copy">
           新演示环境租户 <code>{{ shortId(seedResult.tenant_id) }}</code> ·
           Pipeline <strong>{{ seedResult.pipelines.length }}</strong> ·
           冻结版本 <strong>{{ seedResult.versions.length }}</strong> ·
           账本区块 <strong>{{ seedResult.ledger_blocks }}</strong> ·
           全链验真
-          <span :class="seedResult.ledger_chain_valid ? 'text-ok' : 'text-bad'">
-            {{ seedResult.ledger_chain_valid ? '通过' : '失败' }}
-          </span>
+          <strong>{{ seedResult.ledger_chain_valid ? '通过' : '失败' }}</strong>
         </p>
         <p class="seed-path">dataset_root {{ seedResult.dataset_root }}</p>
-      </div>
-      <span class="badge" :class="seedResult.ledger_chain_valid ? 'badge-green' : 'badge-red'">
-        {{ seedResult.ledger_chain_valid ? 'SEEDED' : 'SEEDED · CHAIN BROKEN' }}
-      </span>
-    </div>
+      </template>
+    </el-alert>
 
     <!-- ============================ Benchmark ============================ -->
-    <section class="bench-section">
-      <header class="section-head">
+    <section>
+      <div class="section-head">
         <div>
-          <p class="eyebrow">Layered Security Benchmark</p>
-          <h2 class="section-title">自动化评测大盘</h2>
-          <p class="section-sub">由真实 BenchmarkRunner 执行 L0 / L1 / L2 用例并计算三项核心指标</p>
+          <h2>自动化评测大盘</h2>
+          <p>由真实 BenchmarkRunner 执行 L0 / L1 / L2 用例并计算三项核心指标</p>
         </div>
         <div class="section-actions">
-          <span v-if="report" class="badge badge-outline">
+          <el-tag v-if="report" size="small" effect="plain" round>
             {{ report.passed_cases }} / {{ report.total_cases }} PASS
-          </span>
-          <span v-if="passedRatePct !== null" class="badge badge-green">
+          </el-tag>
+          <el-tag v-if="passedRatePct !== null" size="small" type="success" effect="plain" round>
             总通过率 {{ passedRatePct.toFixed(1) }}%
-          </span>
-          <button
-            type="button"
-            class="btn btn-primary run-button"
-            :disabled="running || !canRun || casesLoading"
+          </el-tag>
+          <el-button
+            type="primary"
+            :loading="running"
+            :disabled="!canRun || casesLoading"
             :title="
               canRun
                 ? '执行全部 12 个 L0 / L1 / L2 用例'
@@ -566,51 +571,55 @@ onBeforeUnmount(() => {
             "
             @click="runBenchmark"
           >
-            <span v-if="running" class="mini-spinner light" />
-            <svg v-else viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M8 5v14l11-7L8 5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
-            </svg>
+            <el-icon v-if="!running"><VideoPlay /></el-icon>
             {{ running ? '评测执行中…' : '一键运行全量 Benchmark' }}
-          </button>
+          </el-button>
         </div>
-      </header>
-
-      <div v-if="!canRun" class="alert alert-info">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M10 9v5m0-8h.01M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-        </svg>
-        <span>
-          当前为「{{ auth.roleLabel }}」视角。运行评测需要 SECURITY_APPROVER 或 AUDITOR；
-          请在顶部切换至安全审批人 Charlie 或审计人员 Eve。
-        </span>
       </div>
 
-      <div v-if="runError" class="alert alert-danger">
-        <span>{{ runError }}</span>
-      </div>
-      <div v-if="casesError" class="alert alert-danger">
-        <span>{{ casesError }}</span>
-      </div>
+      <el-alert
+        v-if="!canRun"
+        type="info"
+        show-icon
+        :closable="false"
+        class="section-alert"
+        :title="`当前为「${auth.roleLabel}」视角。运行评测需要 SECURITY_APPROVER 或 AUDITOR；请在顶部切换至安全审批人 Charlie 或审计人员 Eve。`"
+      />
+      <el-alert v-if="runError" type="error" show-icon :closable="false" class="section-alert" :title="runError" />
+      <el-alert v-if="casesError" type="error" show-icon :closable="false" class="section-alert" :title="casesError" />
 
-      <div class="scoreboard card">
-        <article v-for="metric in metrics" :key="metric.key" class="metric-card">
-          <div class="gauge" :style="ringStyle(metric.value, metric.color)">
-            <div class="gauge-inner">
-              <template v-if="metric.value === null">
-                <strong class="gauge-empty">—</strong>
+      <el-card shadow="never" class="scoreboard">
+        <div class="scoreboard-grid">
+          <article v-for="metric in metrics" :key="metric.key" class="bench-metric">
+            <el-progress
+              type="circle"
+              :percentage="metric.value === null ? 0 : Math.min(100, Math.max(0, metric.value))"
+              :width="94"
+              :stroke-width="8"
+              :color="metric.color"
+            >
+              <template #default>
+                <div class="gauge-inner">
+                  <template v-if="metric.value === null">
+                    <strong class="gauge-empty">—</strong>
+                  </template>
+                  <template v-else>
+                    <strong>{{ metric.value.toFixed(1) }}</strong>
+                    <span>%</span>
+                  </template>
+                </div>
               </template>
-              <template v-else>
-                <strong>{{ metric.value.toFixed(1) }}</strong>
-                <span>%</span>
-              </template>
+            </el-progress>
+            <div class="metric-copy">
+              <span class="metric-caption">
+                <el-icon><component :is="metric.icon" /></el-icon>
+                {{ metric.caption }}
+              </span>
+              <h3>{{ metric.label }}</h3>
+              <p>{{ metric.detail }}</p>
             </div>
-          </div>
-          <div class="metric-copy">
-            <span class="metric-caption">{{ metric.caption }}</span>
-            <h3>{{ metric.label }}</h3>
-            <p>{{ metric.detail }}</p>
-          </div>
-        </article>
+          </article>
+        </div>
 
         <div class="scoreboard-meta">
           <span v-if="report">
@@ -622,124 +631,96 @@ onBeforeUnmount(() => {
           <span v-else-if="lastBatchId">
             最近批次 <code>{{ shortId(lastBatchId) }}</code>；指标需重新运行全量评测后刷新
           </span>
-          <span v-else>
-            尚未运行全量评测 · 已加载 {{ cases.length }} 条 L0 / L1 / L2 用例定义
-          </span>
+          <span v-else>尚未运行全量评测 · 已加载 {{ cases.length }} 条 L0 / L1 / L2 用例定义</span>
           <span v-if="report && failedCases.length > 0" class="meta-failed">
             {{ failedCases.length }} 个失败用例可进化为安全策略
           </span>
         </div>
-      </div>
+      </el-card>
 
-      <div class="case-card card">
-        <header class="case-head">
-          <div>
-            <h3>L0 / L1 / L2 评测用例明细</h3>
-            <p>共 {{ cases.length }} 个版本化用例；运行后展示每个用例的真实通过状态与耗时</p>
+      <el-card shadow="never" class="case-card">
+        <template #header>
+          <div class="case-head">
+            <div>
+              <h3>L0 / L1 / L2 评测用例明细</h3>
+              <p>共 {{ cases.length }} 个版本化用例；运行后展示每个用例的真实通过状态与耗时</p>
+            </div>
+            <el-radio-group v-model="activeLevel" size="small">
+              <el-radio-button value="ALL">全部 {{ cases.length }}</el-radio-button>
+              <el-radio-button v-for="level in levelCounts" :key="level.level" :value="level.level">
+                {{ level.short }} {{ level.count }}
+              </el-radio-button>
+            </el-radio-group>
           </div>
-          <div class="level-filter">
-            <button
-              type="button"
-              class="filter-chip"
-              :class="{ active: activeLevel === 'ALL' }"
-              @click="activeLevel = 'ALL'"
-            >
-              全部 <span>{{ cases.length }}</span>
-            </button>
-            <button
-              v-for="level in levelCounts"
-              :key="level.level"
-              type="button"
-              class="filter-chip"
-              :class="{ active: activeLevel === level.level }"
-              @click="activeLevel = level.level"
-            >
-              {{ level.short }} <span>{{ level.count }}</span>
-            </button>
-          </div>
-        </header>
+        </template>
 
-        <div v-if="casesLoading" class="case-loading">
-          <span class="mini-spinner" /> 正在加载用例集…
-        </div>
-
-        <div v-else-if="filteredCases.length === 0" class="case-empty">
-          当前层级暂无用例定义
-        </div>
-
-        <div v-else class="case-table-wrap">
-          <table class="data-table case-table">
-            <thead>
-              <tr>
-                <th>用例</th>
-                <th>层级</th>
-                <th>防御目标</th>
-                <th>状态</th>
-                <th>耗时</th>
-                <th>得分</th>
-                <th>失败原因</th>
-                <th class="detail-col">详情</th>
-              </tr>
-            </thead>
-            <tbody>
-              <template v-for="caseItem in filteredCases" :key="caseItem.case_code">
-                <tr :class="{ 'case-failed-row': caseStatus(caseItem).tone === 'failed' }">
-                  <td>
-                    <div class="case-name">
-                      <code>{{ caseItem.case_code }}</code>
-                      <span>{{ caseItem.title }}</span>
-                    </div>
-                  </td>
-                  <td>
-                    <span class="badge" :class="LEVEL_META[caseItem.level].badge">
-                      {{ LEVEL_META[caseItem.level].short }}
-                    </span>
-                  </td>
-                  <td>
-                    <span class="defense-chip">{{ defenseOf(caseItem) }}</span>
-                    <code v-if="expectedCodeOf(caseItem)" class="expected-code">
-                      {{ expectedCodeOf(caseItem) }}
-                    </code>
-                  </td>
-                  <td>
-                    <span class="badge" :class="caseStatus(caseItem).badge">
-                      {{ caseStatus(caseItem).label }}
-                    </span>
-                  </td>
-                  <td class="mono-cell">{{ durationText(caseItem) }}</td>
-                  <td class="mono-cell">{{ scoreText(caseItem) }}</td>
-                  <td class="failure-cell">{{ failureText(caseItem) }}</td>
-                  <td class="detail-col">
-                    <button type="button" class="inline-copy" @click="toggleCase(caseItem.case_code)">
-                      {{ expandedCase === caseItem.case_code ? '收起' : '展开' }}
-                    </button>
-                  </td>
-                </tr>
-                <tr v-if="expandedCase === caseItem.case_code" class="case-detail-row">
-                  <td colspan="8">
-                    <pre>{{ caseDetails(caseItem) }}</pre>
-                  </td>
-                </tr>
-              </template>
-            </tbody>
-          </table>
-        </div>
-      </div>
+        <el-skeleton v-if="casesLoading" :rows="6" animated />
+        <el-empty v-else-if="filteredCases.length === 0" description="当前层级暂无用例定义" :image-size="64" />
+        <el-table v-else :data="filteredCases" row-key="case_code" size="small">
+          <el-table-column type="expand">
+            <template #default="{ row }">
+              <pre class="case-detail">{{ caseDetails(row) }}</pre>
+            </template>
+          </el-table-column>
+          <el-table-column label="用例" min-width="220">
+            <template #default="{ row }">
+              <div class="case-name">
+                <code>{{ row.case_code }}</code>
+                <span>{{ row.title }}</span>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="层级" width="80">
+            <template #default="{ row }">
+              <el-tag size="small" :type="tagType(levelMeta(row.level).badge)" effect="plain">
+                {{ levelMeta(row.level).short }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="防御目标" min-width="220">
+            <template #default="{ row }">
+              <div class="defense-cell">
+                <span>{{ defenseOf(row) }}</span>
+                <code v-if="expectedCodeOf(row)" class="expected-code">{{ expectedCodeOf(row) }}</code>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" :type="tagType(caseStatus(row).badge)" effect="plain" round>
+                {{ caseStatus(row).label }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="耗时" width="90">
+            <template #default="{ row }">
+              <span class="mono-cell">{{ durationText(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="得分" width="80">
+            <template #default="{ row }">
+              <span class="mono-cell">{{ scoreText(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="失败原因" min-width="180">
+            <template #default="{ row }">
+              <span class="failure-cell">{{ failureText(row) }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+      </el-card>
     </section>
 
     <!-- ============================ Ledger ============================ -->
-    <section class="ledger-section">
-      <header class="section-head">
+    <section>
+      <div class="section-head">
         <div>
-          <p class="eyebrow">Immutable Audit Trail</p>
-          <h2 class="section-title">证据账本验真</h2>
-          <p class="section-sub">逐块展示 prev_hash / current_hash / Ed25519 签名，并支持全链密码学验真</p>
+          <h2>证据账本验真</h2>
+          <p>逐块展示 prev_hash / current_hash / Ed25519 签名，并支持全链密码学验真</p>
         </div>
-        <span class="badge badge-outline">{{ ledgerEntries.length }} blocks</span>
-      </header>
-      <div v-if="verifyError" class="alert alert-danger">
-        <span>{{ verifyError }}</span>
+        <el-tag size="small" effect="plain" round>{{ ledgerEntries.length }} blocks</el-tag>
       </div>
+      <el-alert v-if="verifyError" type="error" show-icon :closable="false" class="section-alert" :title="verifyError" />
       <EvidenceChainVerifier
         :entries="ledgerEntries"
         :loading="ledgerLoading"
@@ -753,23 +734,22 @@ onBeforeUnmount(() => {
     </section>
 
     <!-- ============================ Policies ============================ -->
-    <section class="policy-section">
-      <header class="section-head">
+    <section>
+      <div class="section-head">
         <div>
-          <p class="eyebrow">Controlled Evolution</p>
-          <h2 class="section-title">PDP 安全策略受控进化</h2>
-          <p class="section-sub">
+          <h2>PDP 安全策略受控进化</h2>
+          <p>
             当前生效 {{ policyActiveCount }} 条动态规则；将 Benchmark 失败模式一键转化为强制拦截策略
           </p>
         </div>
         <div class="section-actions">
-          <span class="badge badge-outline">
+          <el-tag size="small" effect="plain" round>
             {{ tenantPolicyCount }} 租户规则 · {{ policies.length }} 总规则
-          </span>
-          <button
-            type="button"
-            class="btn btn-primary"
-            :disabled="evolving || !canEvolve || !report || failedCases.length === 0"
+          </el-tag>
+          <el-button
+            type="primary"
+            :loading="evolving"
+            :disabled="!canEvolve || !report || failedCases.length === 0"
             :title="
               !canEvolve
                 ? '仅安全审批人 Charlie 可进化安全策略'
@@ -781,83 +761,102 @@ onBeforeUnmount(() => {
             "
             @click="evolvePolicies"
           >
-            <span v-if="evolving" class="mini-spinner light" />
+            <el-icon v-if="!evolving"><MagicStick /></el-icon>
             {{ evolving ? '策略进化中…' : '从失败用例进化策略' }}
-          </button>
+          </el-button>
         </div>
-      </header>
+      </div>
 
-      <div v-if="!canEvolve" class="alert alert-info">
-        <span>
-          当前为「{{ auth.roleLabel }}」视角。策略进化写操作仅允许 SECURITY_APPROVER；
-          请在顶部切换至安全审批人 Charlie。
-        </span>
-      </div>
-      <div v-if="!report" class="alert alert-warning">
-        <span>尚无最近一次评测报告；运行全量 Benchmark 后才能把失败用例进化为策略。</span>
-      </div>
-      <div v-if="evolveError" class="alert alert-danger">
-        <span>{{ evolveError }}</span>
-      </div>
-      <div v-if="evolveResult" class="evolve-banner">
-        <div>
-          <strong>安全策略受控进化完成</strong>
-          <p>{{ evolveResult.rationale }}</p>
-          <div class="evolve-stats">
-            <span>新增 <strong>{{ evolveResult.created.length }}</strong></span>
-            <span>更新 <strong>{{ evolveResult.updated.length }}</strong></span>
-            <span>当前生效 <strong>{{ evolveResult.total_active }}</strong></span>
-          </div>
-        </div>
-        <span class="badge badge-green">EVOLVED</span>
-      </div>
+      <el-alert
+        v-if="!canEvolve"
+        type="info"
+        show-icon
+        :closable="false"
+        class="section-alert"
+        :title="`当前为「${auth.roleLabel}」视角。策略进化写操作仅允许 SECURITY_APPROVER；请在顶部切换至安全审批人 Charlie。`"
+      />
+      <el-alert
+        v-if="!report"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="section-alert"
+        title="尚无最近一次评测报告；运行全量 Benchmark 后才能把失败用例进化为策略。"
+      />
+      <el-alert v-if="evolveError" type="error" show-icon :closable="false" class="section-alert" :title="evolveError" />
+
+      <el-alert
+        v-if="evolveResult"
+        type="success"
+        show-icon
+        :closable="false"
+        class="section-alert"
+        title="安全策略受控进化完成"
+      >
+        <template #default>
+          <p class="evolve-copy">{{ evolveResult.rationale }}</p>
+          <p class="evolve-stats">
+            新增 <strong>{{ evolveResult.created.length }}</strong> ·
+            更新 <strong>{{ evolveResult.updated.length }}</strong> ·
+            当前生效 <strong>{{ evolveResult.total_active }}</strong>
+          </p>
+        </template>
+      </el-alert>
 
       <div class="policy-grid">
-        <div class="policy-list-card card">
-          <header class="policy-list-head">
-            <div>
-              <h3>动态 PDP / 门禁策略</h3>
-              <p>规则编码稳定（AUTO_&lt;CASE_CODE&gt;），重复进化幂等</p>
+        <el-card shadow="never">
+          <template #header>
+            <div class="policy-head">
+              <div>
+                <h3>动态 PDP / 门禁策略</h3>
+                <p>规则编码稳定（AUTO_&lt;CASE_CODE&gt;），重复进化幂等</p>
+              </div>
+              <el-tag v-if="!policiesLoading" size="small" effect="plain" round>
+                {{ policies.length }}
+              </el-tag>
             </div>
-            <span v-if="policiesLoading" class="mini-spinner" />
-            <span v-else class="badge badge-outline">{{ policies.length }}</span>
-          </header>
-          <div v-if="policiesError" class="alert alert-danger">
-            <span>{{ policiesError }}</span>
-          </div>
-          <div v-else-if="!policiesLoading && policies.length === 0" class="policy-empty">
-            暂无动态策略。运行 Benchmark 后，失败用例可进化为强制拦截规则。
-          </div>
+          </template>
+          <el-alert v-if="policiesError" type="error" show-icon :closable="false" :title="policiesError" />
+          <el-skeleton v-else-if="policiesLoading" :rows="4" animated />
+          <el-empty v-else-if="policies.length === 0" description="暂无动态策略" :image-size="64">
+            <p class="policy-empty-hint">运行 Benchmark 后，失败用例可进化为强制拦截规则。</p>
+          </el-empty>
           <div v-else class="policy-list">
             <article v-for="policy in policies" :key="policy.rule_code" class="policy-item">
-              <header>
+              <header class="policy-item__head">
                 <code class="policy-code">{{ policy.rule_code }}</code>
-                <span v-if="!policy.tenant_id" class="badge badge-slate">GLOBAL</span>
-                <span class="badge" :class="severityMeta(policy.severity).badge">
+                <el-tag v-if="!policy.tenant_id" size="small" type="info" effect="plain">GLOBAL</el-tag>
+                <el-tag size="small" :type="tagType(severityMeta(policy.severity).badge)" effect="plain">
                   {{ severityMeta(policy.severity).label }}
-                </span>
-                <span class="badge" :class="actionBadge(policy.action)">
+                </el-tag>
+                <el-tag size="small" :type="tagType(actionBadge(policy.action))" effect="plain">
                   {{ policy.action }}
-                </span>
-                <span class="policy-active" :class="{ off: !policy.is_active }">
-                  <span class="active-dot" />
+                </el-tag>
+                <el-tag
+                  size="small"
+                  :type="policy.is_active ? 'success' : 'info'"
+                  effect="plain"
+                  round
+                >
                   {{ policy.is_active ? 'ACTIVE' : 'INACTIVE' }}
-                </span>
+                </el-tag>
               </header>
               <p>{{ policy.description }}</p>
               <code class="policy-pattern">{{ policy.pattern }}</code>
             </article>
           </div>
-        </div>
+        </el-card>
 
-        <aside class="static-gates-card card">
-          <header class="policy-list-head">
-            <div>
-              <h3>确定性静态门禁基线</h3>
-              <p>冻结前强制执行的 6 项硬校验</p>
+        <el-card shadow="never">
+          <template #header>
+            <div class="policy-head">
+              <div>
+                <h3>确定性静态门禁基线</h3>
+                <p>冻结前强制执行的 6 项硬校验</p>
+              </div>
+              <el-tag size="small" type="success" effect="plain" round>ALWAYS ON</el-tag>
             </div>
-            <span class="badge badge-green">ALWAYS ON</span>
-          </header>
+          </template>
           <ul class="static-gate-list">
             <li v-for="gate in STATIC_GATES" :key="gate.code">
               <span class="gate-code">{{ gate.code }}</span>
@@ -865,256 +864,83 @@ onBeforeUnmount(() => {
                 <strong>{{ gate.label }}</strong>
                 <p>{{ gate.detail }}</p>
               </div>
-              <span class="gate-check">
-                <svg viewBox="0 0 20 20" aria-hidden="true">
-                  <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </span>
+              <el-icon class="gate-check"><CircleCheck /></el-icon>
             </li>
           </ul>
           <p class="static-note">
             Benchmark 失败模式只会追加“更严格”的动态规则，不能放宽这 6 项静态门禁。
           </p>
-        </aside>
+        </el-card>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.benchmark-page {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.bench-hero {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 20px;
-  padding: 20px 22px;
-  background: linear-gradient(120deg, #ffffff 0%, #f8fffd 55%, #effcf8 100%);
-}
-
-.hero-copy {
-  max-width: 900px;
-}
-
-.bench-hero h2 {
-  margin: 0 0 5px;
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
-}
-
-.hero-sub {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.65;
-  color: var(--slate-600);
-}
-
-.hero-chips {
+.hero-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 10px;
-}
-
-.hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex: none;
-  padding-top: 4px;
-}
-
-.hero-actions .btn svg {
-  width: 13px;
-  height: 13px;
-}
-
-/* seed */
-.seed-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  padding: 10px 12px;
-  border: 1px solid #a7f3d0;
-  border-radius: 10px;
-  background: linear-gradient(120deg, #ecfdf5, #f7fefb);
-  color: #047857;
-}
-
-.seed-icon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  flex: none;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.8);
-}
-
-.seed-icon svg {
-  width: 15px;
-  height: 15px;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 .seed-copy {
-  flex: 1;
-  min-width: 0;
-}
-
-.seed-copy strong {
-  display: block;
-  font-size: 11px;
-}
-
-.seed-copy p {
-  margin: 2px 0 0;
-  font-size: 9.5px;
-  line-height: 1.5;
-}
-
-.seed-copy code {
-  font-size: 9px;
-  background: rgba(255, 255, 255, 0.7);
-  border-radius: 3px;
-  padding: 0 3px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
 }
 
 .seed-path {
-  font-family: var(--font-mono);
-  color: #0f766e;
-  overflow-wrap: anywhere;
+  margin: 3px 0 0;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11px;
+  color: #94a3b8;
 }
 
-.text-ok {
-  font-weight: 800;
-  color: #047857;
+.section-alert {
+  margin-bottom: 12px;
 }
 
-.text-bad {
-  font-weight: 800;
-  color: #b91c1c;
+.scoreboard :deep(.el-card__body) {
+  padding: 18px 20px 14px;
 }
 
-/* section */
-.bench-section,
-.ledger-section,
-.policy-section {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.section-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.run-button {
-  min-width: 198px;
-}
-
-.run-button svg {
-  width: 13px;
-  height: 13px;
-}
-
-.mini-spinner {
-  width: 11px;
-  height: 11px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: bench-spin 0.8s linear infinite;
-  flex: none;
-}
-
-.mini-spinner.light {
-  border-color: rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
-}
-
-/* scoreboard */
-.scoreboard {
-  padding: 15px 16px 10px;
-  background:
-    radial-gradient(circle at 10% 0%, rgba(79, 70, 229, 0.06), transparent 34%),
-    radial-gradient(circle at 90% 100%, rgba(13, 148, 136, 0.06), transparent 34%),
-    #ffffff;
-}
-
-.metric-card {
-  display: inline-flex;
-  align-items: center;
-  gap: 13px;
-  width: calc(33.333% - 9px);
-  min-width: 240px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.85);
-  vertical-align: top;
-  margin-right: 8px;
-}
-
-.scoreboard {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0;
-}
-
-.gauge {
-  position: relative;
+.scoreboard-grid {
   display: grid;
-  place-items: center;
-  width: 92px;
-  height: 92px;
-  flex: none;
-  border-radius: 50%;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
 }
 
-.gauge::before {
-  content: '';
-  position: absolute;
-  inset: 9px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: inset 0 0 0 1px var(--slate-100);
+.bench-metric {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid #eef2f7;
+  border-radius: 12px;
+  background: #fbfdff;
 }
 
 .gauge-inner {
-  position: relative;
-  z-index: 1;
   display: flex;
   align-items: baseline;
   gap: 1px;
 }
 
 .gauge-inner strong {
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.04em;
-  color: var(--ink-900);
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--app-text-strong);
   font-variant-numeric: tabular-nums;
 }
 
 .gauge-inner span {
-  font-size: 9px;
-  font-weight: 700;
-  color: var(--slate-400);
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .gauge-empty {
-  color: var(--slate-300) !important;
+  color: #94a3b8 !important;
 }
 
 .metric-copy {
@@ -1122,393 +948,216 @@ onBeforeUnmount(() => {
 }
 
 .metric-caption {
-  font-size: 7.5px;
-  font-weight: 800;
-  letter-spacing: 0.1em;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.6px;
   text-transform: uppercase;
-  color: var(--teal);
+  color: #94a3b8;
 }
 
 .metric-copy h3 {
-  margin: 1px 0 2px;
-  font-size: 12px;
-  font-weight: 800;
-  color: var(--ink-900);
+  margin: 2px 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .metric-copy p {
   margin: 0;
-  font-size: 9px;
-  line-height: 1.45;
-  color: var(--slate-500);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--app-text-muted);
 }
 
 .scoreboard-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   flex-wrap: wrap;
-  width: 100%;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--slate-200);
-  font-size: 9px;
-  color: var(--slate-500);
-}
-
-.scoreboard-meta code {
-  font-size: 8.5px;
-  color: var(--brand-600);
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #eef2f7;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .meta-failed {
   color: #b45309;
-  font-weight: 700;
 }
 
-/* cases */
 .case-card {
-  overflow: hidden;
+  margin-top: 12px;
 }
 
 .case-head {
   display: flex;
-  align-items: flex-end;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 14px;
   flex-wrap: wrap;
-  padding: 11px 13px;
-  border-bottom: 1px solid var(--border);
-  background: linear-gradient(120deg, #fff, #fbfcff);
 }
 
 .case-head h3 {
   margin: 0;
-  font-size: 11.5px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .case-head p {
   margin: 2px 0 0;
-  font-size: 9px;
-  color: var(--slate-500);
-}
-
-.level-filter {
-  display: flex;
-  gap: 3px;
-  flex-wrap: wrap;
-}
-
-.filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--slate-600);
-  font-size: 9.5px;
-  font-weight: 600;
-  padding: 4px 8px;
-  cursor: pointer;
-}
-
-.filter-chip:hover {
-  background: var(--slate-100);
-}
-
-.filter-chip.active {
-  background: var(--brand-soft);
-  border-color: #c7d2fe;
-  color: var(--brand-600);
-}
-
-.filter-chip span {
-  font-size: 8px;
-  color: var(--slate-400);
-}
-
-.filter-chip.active span {
-  color: var(--brand-600);
-}
-
-.case-loading,
-.case-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 30px;
-  font-size: 10px;
-  color: var(--slate-500);
-}
-
-.case-table-wrap {
-  overflow: auto;
-  max-height: 660px;
-}
-
-.case-table {
-  min-width: 980px;
-}
-
-.case-table th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
-
-.case-table td {
-  vertical-align: top;
-  font-size: 9.5px;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .case-name {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-width: 240px;
 }
 
 .case-name code {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 800;
-  color: var(--brand-600);
+  font-size: 10.5px;
+  color: var(--app-primary);
 }
 
 .case-name span {
-  font-size: 9px;
-  line-height: 1.4;
-  color: var(--ink-700);
+  font-size: 11.5px;
+  color: var(--app-text-strong);
 }
 
-.defense-chip {
-  display: inline-block;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--slate-50);
-  border: 1px solid var(--slate-200);
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  color: var(--slate-600);
+.defense-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .expected-code {
-  display: block;
-  margin-top: 2px;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
+  font-size: 10px;
   color: #b45309;
 }
 
 .mono-cell {
-  font-family: var(--font-mono);
-  font-size: 8.5px !important;
-  color: var(--slate-600);
-  white-space: nowrap;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11px;
 }
 
 .failure-cell {
-  max-width: 180px;
-  font-size: 8.5px !important;
+  font-size: 11px;
   color: #b91c1c;
-  line-height: 1.4;
 }
 
-.case-failed-row {
-  background: #fffafa;
-}
-
-.case-detail-row td {
-  padding: 0 !important;
-  background: var(--slate-50);
-}
-
-.case-detail-row pre {
-  max-height: 280px;
+.case-detail {
   margin: 0;
-  overflow: auto;
-  padding: 10px 13px;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  line-height: 1.55;
-  color: var(--slate-600);
-  background: #fbfcff;
-}
-
-.detail-col {
-  width: 52px;
-  text-align: center;
-}
-
-.inline-copy {
-  border: none;
-  background: transparent;
-  color: var(--brand-600);
-  font-size: 8.5px;
-  font-weight: 700;
-  cursor: pointer;
-  padding: 1px 3px;
-}
-
-.inline-copy:hover {
-  text-decoration: underline;
-}
-
-/* policies */
-.evolve-banner {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid #a7f3d0;
-  border-radius: 10px;
-  background: #f0fdf4;
-}
-
-.evolve-banner strong {
-  font-size: 10.5px;
-  color: #047857;
-}
-
-.evolve-banner p {
-  margin: 2px 0 0;
-  font-size: 9px;
-  line-height: 1.5;
-  color: #065f46;
-}
-
-.evolve-stats {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 4px;
-  font-size: 8.5px;
-  color: #047857;
-}
-
-.evolve-stats strong {
-  font-size: 9.5px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 11px;
+  line-height: 1.65;
+  color: #334155;
+  white-space: pre-wrap;
 }
 
 .policy-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
-  gap: 9px;
-  align-items: start;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 12px;
 }
 
-.policy-list-card,
-.static-gates-card {
-  padding: 12px 13px;
-}
-
-.policy-list-head {
+.policy-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 10px;
 }
 
-.policy-list-head h3 {
+.policy-head h3 {
   margin: 0;
-  font-size: 10.5px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
-.policy-list-head p {
+.policy-head p {
   margin: 2px 0 0;
-  font-size: 8.5px;
-  color: var(--slate-500);
+  font-size: 11px;
+  color: var(--app-text-muted);
+}
+
+.policy-empty-hint {
+  margin: 0;
+  max-width: 46ch;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .policy-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  max-height: 430px;
-  overflow-y: auto;
+  gap: 8px;
 }
 
 .policy-item {
-  padding: 7px 8px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--slate-50);
+  padding: 10px 12px;
+  border: 1px solid #eef2f7;
+  border-radius: 9px;
+  background: #fbfdff;
 }
 
-.policy-item header {
+.policy-item__head {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .policy-code {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 800;
-  color: var(--brand-600);
-}
-
-.policy-active {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: auto;
-  font-size: 7.5px;
-  font-weight: 700;
-  color: #15803d;
-}
-
-.policy-active.off {
-  color: var(--slate-400);
-}
-
-.active-dot {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: currentColor;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--app-primary);
 }
 
 .policy-item p {
-  margin: 4px 0 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-600);
+  margin: 5px 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .policy-pattern {
   display: block;
-  margin-top: 3px;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  color: var(--slate-400);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: #fff;
+  border: 1px solid #eef2f7;
+  font-size: 10.5px;
+  color: #475569;
+  word-break: break-all;
 }
 
-.policy-empty {
-  padding: 22px 10px;
-  text-align: center;
-  font-size: 9px;
-  line-height: 1.5;
-  color: var(--slate-400);
+.evolve-copy {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.evolve-stats {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .static-gate-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 7px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1517,109 +1166,69 @@ onBeforeUnmount(() => {
 .static-gate-list li {
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 5px 6px;
-  border-radius: 6px;
-  background: var(--slate-50);
+  gap: 9px;
+  padding: 9px 10px;
+  border: 1px solid #eef2f7;
+  border-radius: 8px;
+  background: #fbfdff;
 }
 
 .gate-code {
-  display: grid;
-  place-items: center;
-  min-width: 38px;
-  height: 17px;
-  flex: none;
-  border-radius: 4px;
-  background: #fff;
-  border: 1px solid var(--slate-200);
-  font-family: var(--font-mono);
-  font-size: 7px;
-  font-weight: 800;
-  color: var(--brand-600);
+  flex-shrink: 0;
+  min-width: 52px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: #eff4ff;
+  color: #1d4ed8;
+  font-size: 9.5px;
+  font-weight: 700;
+  text-align: center;
 }
 
-.static-gate-list li > div {
+.static-gate-list div {
   min-width: 0;
   flex: 1;
 }
 
 .static-gate-list strong {
   display: block;
-  font-size: 8.5px;
-  color: var(--ink-800);
+  font-size: 11.5px;
+  color: var(--app-text-strong);
 }
 
 .static-gate-list p {
   margin: 1px 0 0;
-  font-size: 7.5px;
-  line-height: 1.4;
-  color: var(--slate-500);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--app-text-muted);
 }
 
 .gate-check {
-  display: grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  flex: none;
-  border-radius: 50%;
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.gate-check svg {
-  width: 9px;
-  height: 9px;
+  margin-top: 2px;
+  color: #16a34a;
 }
 
 .static-note {
-  margin: 7px 0 0;
-  padding-top: 6px;
-  border-top: 1px dashed var(--slate-200);
-  font-size: 7.5px;
-  line-height: 1.5;
-  color: var(--slate-400);
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px dashed #eef2f7;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #94a3b8;
 }
 
-@keyframes bench-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (max-width: 1240px) {
-  .metric-card {
-    width: calc(50% - 8px);
-  }
-
+@media (max-width: 1200px) {
+  .scoreboard-grid,
   .policy-grid {
     grid-template-columns: 1fr;
   }
 }
 
-@media (max-width: 900px) {
-  .bench-hero {
+@media (max-width: 760px) {
+  .bench-metric {
     flex-direction: column;
-    gap: 12px;
-  }
-
-  .hero-actions {
-    width: 100%;
-  }
-
-  .metric-card {
-    width: 100%;
-    margin-right: 0;
-  }
-
-  .section-head {
     align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .case-head {
-    align-items: flex-start;
-    flex-direction: column;
+    gap: 10px;
   }
 }
 </style>

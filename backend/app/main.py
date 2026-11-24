@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -17,6 +19,11 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+
+# Windows 默认 ProactorEventLoop 与 psycopg 异步模式不兼容（LangGraph
+# AsyncPostgresSaver 需要 SelectorEventLoop）。必须在事件循环创建前设置策略。
+if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from app import models as _models  # noqa: F401  # 注册全部 18 张表，保证外键可解析
 from app.api.v1.router import api_router

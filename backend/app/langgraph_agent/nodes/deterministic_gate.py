@@ -61,6 +61,7 @@ from app.schemas.etl_plan import (
     HoconPluginBlock,
     QualityContract,
     iter_hocon_plugin_blocks,
+    negate_sql_predicate,
     parse_hocon_template,
 )
 
@@ -818,6 +819,23 @@ def _transform_queries(
     return queries
 
 
+def _source_queries(
+    blocks: Sequence[HoconPluginBlock],
+    nodes: Mapping[int, ConfigTree | None],
+) -> dict[str, str]:
+    """提取 source 插件查询（用于识别下推到源端的去重窗口）。"""
+    queries: dict[str, str] = {}
+    for block in blocks:
+        if block.section != "source":
+            continue
+        node = nodes.get(id(block))
+        alias = _node_str(node, "plugin_output")
+        query = _node_str(node, "query")
+        if alias and query:
+            queries[alias] = query
+    return queries
+
+
 def _collect_sql_fragments(plan: EtlPlan, quality: QualityContract) -> list[_SqlFragment]:
     """把自由 SQL 片段包装为可解析的探针查询，仅供 ``sqlglot`` 静态分析，绝不执行。"""
     fragments: list[_SqlFragment] = []
@@ -1096,7 +1114,10 @@ def _check_quality_binding(
 
     if error_sql is not None:
         for rule in quality.rules:
-            if f"'{rule.error_code}'" not in error_sql or rule.sql_predicate not in error_sql:
+            negated = negate_sql_predicate(rule.sql_predicate)
+            if f"'{rule.error_code}'" not in error_sql or not (
+                rule.sql_predicate in error_sql or negated in error_sql
+            ):
                 issues.append(
                     GateIssue(
                         code=GateIssueCode.ERR_QUALITY_RULE_MISSING_IN_HOCON,
@@ -1297,6 +1318,7 @@ def _check_dedup_strategy(
     plan: EtlPlan,
     target_profile: _ProfileView | None,
     transform_queries: Mapping[str, str],
+    source_queries: Mapping[str, str] | None = None,
     *,
     dedup_intent: bool = False,
 ) -> tuple[list[GateIssue], list[GateIssue]]:
@@ -1344,7 +1366,12 @@ def _check_dedup_strategy(
                 )
 
     joined_sql = transform_queries.get(JOINED_VIEW)
-    dedup_windows = _row_number_windows(joined_sql) if joined_sql else []
+    source_windows = [
+        window
+        for query in (source_queries or {}).values()
+        for window in _row_number_windows(query)
+    ]
+    dedup_windows = [*(_row_number_windows(joined_sql) if joined_sql else []), *source_windows]
     if plan.dedup_strategy is None:
         if dedup_windows:
             errors.append(
@@ -1393,6 +1420,20 @@ def _check_dedup_strategy(
                     repairable=True,
                 )
             )
+
+    # 去重窗口下推到源端查询时，joined/valid/error 视图不再需要 __etl_dedup_row_number 过滤。
+    pushed_down = any(
+        _dedup_window_matches(
+            window,
+            expected_keys={key.lower() for key in plan.dedup_strategy.partition_keys},
+            expected_partition_columns=_expected_partition_columns(plan),
+            order_column=plan.dedup_strategy.order_by_column.lower(),
+            descending=(plan.dedup_strategy.order_direction == "DESC"),
+        )
+        for window in source_windows
+    )
+    if pushed_down:
+        return errors, warnings
 
     for view in (VALID_VIEW, ERROR_VIEW):
         sql = transform_queries.get(view)
@@ -1593,6 +1634,7 @@ class DeterministicStaticGate:
             )
 
         transform_queries = _transform_queries(blocks, nodes)
+        source_queries = _source_queries(blocks, nodes)
         errors.extend(_check_view_wiring(blocks, nodes, etl_plan))
         errors.extend(_check_sql_safety(etl_plan, quality_contract, transform_queries))
         errors.extend(_check_quality_binding(transform_queries, etl_plan, quality_contract))
@@ -1609,6 +1651,7 @@ class DeterministicStaticGate:
             etl_plan,
             target_view,
             transform_queries,
+            source_queries,
             dedup_intent=detect_dedup_intent(intent_text),
         )
         errors.extend(dedup_errors)

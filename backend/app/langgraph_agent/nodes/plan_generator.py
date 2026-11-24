@@ -51,6 +51,12 @@ _SYSTEM_PROMPT: Final[str] = (
     "所有表名与列名必须来自给定的元数据快照；禁止臆造字段；"
     "禁止输出任何数据库口令、Token、secret_uri 或连接串中的凭据；"
     "HOCON 由控制面编译器生成，你不需要也不允许输出 HOCON。"
+    "命名约定必须严格遵守："
+    "target_table 必须是目标端元数据快照中的完整表名；"
+    "shadow_table 必须严格等于 '<target_table>__shadow'（两个下划线）；"
+    "error_table 必须严格等于 '<target_table>_err'（一个下划线）；"
+    "dedup_strategy.partition_keys 与 order_by_column 必须引用已映射的目标列；"
+    "quality_contract.rules 的 column 必须引用已映射的目标列。"
 )
 
 

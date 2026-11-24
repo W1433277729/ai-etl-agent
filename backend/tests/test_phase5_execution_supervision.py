@@ -2176,3 +2176,126 @@ async def test_nl_derived_quality_rule_is_executed_by_data_plane(workdir: Path) 
         await source.close()
         await target.close()
         await client.aclose()
+
+
+# ===========================================================================
+# SeaTunnel REST 提交契约（3.1.0 V2 / 2.3.x V1）
+# ===========================================================================
+async def test_seatunnel_submit_job_v2_uses_official_hocon_contract() -> None:
+    """V2（3.1.0）：format/jobId/jobName 走 query，body 为原始 HOCON 文本。"""
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200, json={"jobId": "job-v2-contract"})
+
+    hocon = (
+        'env { job.mode = "BATCH" }\n'
+        'source { Jdbc { password = "${SECRET_SOURCE_PASSWORD}" } }\n'
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = SeaTunnelZetaClient(
+            zeta_rest_url="http://zeta:5801",
+            http_client=http_client,
+        )
+        job_id = await client.submit_job(
+            hocon,
+            job_name="contract-job",
+            secrets={"SECRET_SOURCE_PASSWORD": "s3cr3t-pw"},
+        )
+        assert job_id == "job-v2-contract"
+        await client.aclose()
+
+    request = captured["request"]
+    assert request.method == "POST"
+    assert request.url.path == "/submit-job"
+    assert dict(request.url.params) == {
+        "format": "hocon",
+        "jobName": "contract-job",
+    }
+    assert request.headers["content-type"].startswith("text/plain")
+    body = request.content.decode("utf-8")
+    assert "${SECRET_SOURCE_PASSWORD}" not in body
+    assert 'password = "s3cr3t-pw"' in body
+
+
+async def test_seatunnel_submit_job_v1_uses_multipart_form() -> None:
+    """V1（2.3.x）：V2 路径 404 后回退 Hazelcast multipart（config 文件 part）。"""
+    captured: dict[str, Any] = {"requests": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["requests"].append(request)
+        if request.url.path in {"/submit-job", "/seatunnel/api/v1/job/submit"}:
+            return httpx.Response(404, json={"message": "not found"})
+        if request.url.path == "/hazelcast/rest/maps/submit-job":
+            captured["v1"] = request
+            return httpx.Response(200, json={"jobId": "job-v1-multipart"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = SeaTunnelZetaClient(
+            zeta_rest_url="http://zeta:5801",
+            http_client=http_client,
+        )
+        job_id = await client.submit_job(
+            'env { job.mode = "BATCH" }\n',
+            job_name="v1-job",
+        )
+        assert job_id == "job-v1-multipart"
+        await client.aclose()
+
+    request = captured["v1"]
+    assert request.headers["content-type"].startswith("multipart/form-data")
+    body = request.content.decode("utf-8", errors="replace")
+    assert 'name="config"' in body
+    assert 'filename="job.conf"' in body
+    assert 'name="jobName"' in body
+    assert 'name="jobId"' in body
+    assert 'job.mode = "BATCH"' in body
+
+
+async def test_seatunnel_submit_job_accepts_numeric_engine_job_id() -> None:
+    """SeaTunnel 3.x 返回 long 型 jobId（JSON 数字），必须正确转成字符串。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jobId": 862976196311253000})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = SeaTunnelZetaClient(
+            zeta_rest_url="http://zeta:5801",
+            http_client=http_client,
+        )
+        job_id = await client.submit_job(
+            'env { job.mode = "BATCH" }\n',
+            job_name="numeric-job",
+        )
+        assert job_id == "862976196311253000"
+        await client.aclose()
+
+
+def test_celery_task_runner_disposes_engine_between_event_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Celery 每个任务新建事件循环；必须释放 AsyncEngine，避免旧连接跨循环复用。"""
+    from app.worker import tasks as worker_tasks
+
+    disposed: list[str] = []
+
+    async def fake_dispose() -> None:
+        disposed.append("disposed")
+
+    monkeypatch.setattr(worker_tasks, "dispose_engine", fake_dispose)
+
+    async def _ok() -> int:
+        return 42
+
+    assert worker_tasks._run_celery_async(_ok()) == 42
+    assert disposed == ["disposed"]
+
+    async def _boom() -> None:
+        raise RuntimeError("task failed")
+
+    with pytest.raises(RuntimeError):
+        worker_tasks._run_celery_async(_boom())
+    # 失败路径同样必须释放，否则下一个任务仍会踩旧连接。
+    assert disposed == ["disposed", "disposed"]

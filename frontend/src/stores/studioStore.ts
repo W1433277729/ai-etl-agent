@@ -15,6 +15,7 @@ import {
   type PipelineVersionDetail,
   type PipelineVersionSummary,
   type ResumeAction,
+  type StudioEvent,
   type StudioPipeline,
   type VersionDiffResponse,
 } from '@/api/studio'
@@ -165,6 +166,12 @@ export const useStudioStore = defineStore('studio', () => {
   const isResuming = ref(false)
   const errorMessage = ref('')
 
+  // ------------------------------------------------------------- realtime SSE
+  /** LangGraph 节点实时状态（来自 SSE，节点结束后被同步 ChatResponse 覆盖）。 */
+  const streamStages = ref<Record<string, StageStatus>>({})
+  const lastStreamEventId = ref('')
+  const streamActiveNode = ref('')
+
   // ------------------------------------------------------------ clarification
   const clarificationAnswers = ref<Record<string, string | boolean>>({})
   const clarificationError = ref('')
@@ -267,7 +274,14 @@ export const useStudioStore = defineStore('studio', () => {
 
     const response = chatResponse.value
     if (!response) {
-      if (isGenerating.value) {
+      // 流式阶段优先：每个 node.started / node.completed 都会即时点亮对应 stage。
+      for (const state of states) {
+        const live = streamStages.value[state.key]
+        if (live) {
+          state.status = live
+        }
+      }
+      if (!Object.keys(streamStages.value).length && isGenerating.value) {
         states[0].status = 'active'
       }
       return states
@@ -381,6 +395,97 @@ export const useStudioStore = defineStore('studio', () => {
     diffResult.value = null
     diffError.value = ''
     preparation.value = null
+    resetStreamState()
+  }
+
+  function resetStreamState(): void {
+    streamStages.value = {}
+    lastStreamEventId.value = ''
+    streamActiveNode.value = ''
+  }
+
+  function mergeStage(stage: string, status: StageStatus): void {
+    if (!stage) {
+      return
+    }
+    streamStages.value = { ...streamStages.value, [stage]: status }
+  }
+
+  /** 把 SSE 事件投影到 stage 状态；`run.completed` 携带与同步 /chat 一致的响应。 */
+  function applyStreamEvent(event: StudioEvent): void {
+    if (event.event_id) {
+      lastStreamEventId.value = event.event_id
+    }
+    const stage = String(event.payload?.stage || '')
+    switch (event.type) {
+      case 'node.started':
+        streamActiveNode.value = event.node
+        mergeStage(stage, 'active')
+        break
+      case 'node.completed':
+        streamActiveNode.value = ''
+        mergeStage(stage, 'done')
+        break
+      case 'gate.completed': {
+        const passed = Boolean(event.payload?.passed)
+        const canRepair = Boolean(event.payload?.can_auto_repair)
+        mergeStage('gate', passed ? 'done' : canRepair ? 'active' : 'failed')
+        break
+      }
+      case 'clarification':
+        mergeStage('intent', 'active')
+        break
+      case 'artifact.ready':
+        for (const key of ['intent', 'profile', 'generate', 'gate']) {
+          mergeStage(key, 'done')
+        }
+        if (event.payload?.gate_report && !(event.payload.gate_report as GateReport).passed) {
+          mergeStage('gate', 'failed')
+        }
+        break
+      case 'run.completed':
+        if (event.payload) {
+          applyChatResponse(event.payload as unknown as ChatResponse)
+        }
+        break
+      case 'run.failed':
+        streamActiveNode.value = ''
+        for (const key of ['intent', 'profile', 'generate', 'gate']) {
+          if (streamStages.value[key] === 'active') {
+            mergeStage(key, 'failed')
+          }
+        }
+        break
+      default:
+        break
+    }
+  }
+
+  async function reconnectStream(pipelineId: string): Promise<ChatResponse | null> {
+    if (!lastStreamEventId.value) {
+      return null
+    }
+    const controller = new AbortController()
+    let completed = false
+    const timer = window.setTimeout(() => controller.abort(), 30_000)
+    try {
+      const response = await studioApi.streamPipelineEvents(pipelineId, {
+        lastEventId: lastStreamEventId.value,
+        signal: controller.signal,
+        onEvent: (event) => {
+          applyStreamEvent(event)
+          if (event.type === 'run.completed' || event.type === 'run.failed') {
+            completed = true
+            controller.abort()
+          }
+        },
+      })
+      return response
+    } catch {
+      return completed ? chatResponse.value : null
+    } finally {
+      window.clearTimeout(timer)
+    }
   }
 
   function defaultPipelineName(): string {
@@ -453,18 +558,63 @@ export const useStudioStore = defineStore('studio', () => {
     }
     isGenerating.value = true
     errorMessage.value = ''
+    resetStreamState()
     // 新一轮生成会使旧候选制品失效；保留不可变版本历史，但清除旧冻结/准备锚点。
     freezeResult.value = null
     preparation.value = null
     diffResult.value = null
     try {
       const currentPipeline = await ensurePipeline()
+      // 优先使用 SSE：节点状态实时点亮，最终 run.completed 与同步 /chat 完全一致。
+      const streamed = await streamGenerate(currentPipeline.id, text)
+      if (streamed) {
+        return
+      }
+      // 保留同步 /chat 作为兼容回退（旧浏览器 / 代理不支持流式时）。
       const response = await studioApi.chat(currentPipeline.id, { message: text })
       applyChatResponse(response)
     } catch (error) {
       errorMessage.value = describeApiError(error)
     } finally {
       isGenerating.value = false
+    }
+  }
+
+  async function streamGenerate(pipelineId: string, text: string): Promise<boolean> {
+    let received = false
+    try {
+      const response = await studioApi.chatStream(
+        pipelineId,
+        { message: text },
+        {
+          onEvent: (event) => {
+            received = true
+            applyStreamEvent(event)
+          },
+        },
+      )
+      if (response) {
+        applyChatResponse(response)
+        return true
+      }
+      // 收到过事件但流提前结束：尝试从 Last-Event-ID 续传。
+      if (received) {
+        const resumed = await reconnectStream(pipelineId)
+        if (resumed) {
+          applyChatResponse(resumed)
+          return true
+        }
+      }
+      return false
+    } catch {
+      if (received) {
+        const resumed = await reconnectStream(pipelineId)
+        if (resumed) {
+          applyChatResponse(resumed)
+          return true
+        }
+      }
+      return false
     }
   }
 
@@ -646,6 +796,15 @@ export const useStudioStore = defineStore('studio', () => {
     }
   }
 
+  async function openPipeline(target: StudioPipeline): Promise<void> {
+    pipeline.value = target
+    pipelineName.value = target.name
+    sourceDatasourceId.value = target.source_datasource_id
+    targetDatasourceId.value = target.target_datasource_id
+    resetRunArtifacts()
+    await loadVersions()
+  }
+
   function clearError(): void {
     errorMessage.value = ''
     clarificationError.value = ''
@@ -674,6 +833,10 @@ export const useStudioStore = defineStore('studio', () => {
     isGenerating,
     isResuming,
     errorMessage,
+    // realtime stream
+    streamStages,
+    streamActiveNode,
+    lastStreamEventId,
     // clarification
     clarificationRequest,
     clarificationAnswers,
@@ -720,6 +883,7 @@ export const useStudioStore = defineStore('studio', () => {
     loadVersionDetail,
     loadDiff,
     submitPrepare,
+    openPipeline,
     clearError,
   }
 })

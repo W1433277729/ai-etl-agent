@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { CopyDocument, Lock, Refresh } from '@element-plus/icons-vue'
 
 import type {
   EvidenceLedgerEntry,
   LedgerVerificationReport,
 } from '@/api/harness'
+import { tagType } from '@/utils/tags'
 
 /**
  * Evidence Ledger 链式哈希可视化与全链密码学验真。
@@ -49,11 +51,6 @@ const sortedEntries = computed(() =>
 )
 
 const headEntry = computed(() => sortedEntries.value[sortedEntries.value.length - 1] ?? null)
-
-const verificationTone = computed(() => {
-  if (!props.verification) return 'idle'
-  return props.verification.is_valid ? 'valid' : 'invalid'
-})
 
 const brokenSeq = computed(
   () => props.verification?.broken_at_seq_no ?? null,
@@ -157,72 +154,61 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="ledger-panel card">
-    <header class="ledger-head">
-      <div class="ledger-copy">
-        <p class="eyebrow">Tamper-evident Evidence Ledger</p>
-        <h2>证据账本链</h2>
-        <p class="ledger-sub">
-          每条区块以 <code>current_hash = SHA256(prev_hash | seq_no | tenant | timestamp | actor |
-          event | artifact | payload)</code> 串联，并由 Ed25519 私钥独立签名。
-          <code>pipeline_versions</code> 与 <code>evidence_ledger</code> 均由数据库触发器阻断
-          UPDATE / DELETE。
-        </p>
-        <div class="ledger-chips">
-          <span class="badge badge-outline">{{ verifiedBlockCount }} 区块</span>
-          <span class="badge badge-teal">Ed25519 逐块验签</span>
-          <span class="badge badge-green">只追加账本</span>
-          <span v-if="headHash" class="badge badge-slate head-chip">
-            HEAD {{ shortHash(headHash) }}
-          </span>
+  <el-card shadow="never" class="ledger-panel">
+    <template #header>
+      <div class="ledger-head">
+        <div class="ledger-copy">
+          <p class="ledger-kicker">Tamper-evident Evidence Ledger</p>
+          <h2>证据账本链</h2>
+          <p class="ledger-sub">
+            每条区块以 <code>current_hash = SHA256(prev_hash | seq_no | tenant | timestamp | actor |
+            event | artifact | payload)</code> 串联，并由 Ed25519 私钥独立签名。
+            <code>pipeline_versions</code> 与 <code>evidence_ledger</code> 均由数据库触发器阻断
+            UPDATE / DELETE。
+          </p>
+          <div class="ledger-chips">
+            <el-tag size="small" effect="plain" round>{{ verifiedBlockCount }} 区块</el-tag>
+            <el-tag size="small" type="success" effect="plain" round>Ed25519 逐块验签</el-tag>
+            <el-tag size="small" type="success" effect="plain" round>只追加账本</el-tag>
+            <el-tag v-if="headHash" size="small" type="info" effect="plain" round>
+              HEAD {{ shortHash(headHash) }}
+            </el-tag>
+          </div>
+        </div>
+
+        <div class="ledger-actions">
+          <el-button size="small" :loading="loading" :disabled="verifying" @click="emit('refresh')">
+            <el-icon><Refresh /></el-icon>
+            刷新链条
+          </el-button>
+          <el-button
+            type="primary"
+            size="small"
+            :loading="verifying"
+            :disabled="!canVerify || loading || entries.length === 0"
+            :title="
+              canVerify
+                ? '逐块重算 SHA256 并验证全部 Ed25519 签名'
+                : '仅审计人员 / 安全审批人可触发全链验真'
+            "
+            @click="emit('verify')"
+          >
+            <el-icon v-if="!verifying"><Lock /></el-icon>
+            {{ verifying ? '逐块验签中…' : '一键全链密码学验真' }}
+          </el-button>
         </div>
       </div>
+    </template>
 
-      <div class="ledger-actions">
-        <button
-          type="button"
-          class="btn btn-sm"
-          :disabled="loading || verifying"
-          @click="emit('refresh')"
-        >
-          <svg :class="{ spin: loading }" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          刷新链条
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm btn-primary verify-button"
-          :disabled="!canVerify || verifying || loading || entries.length === 0"
-          :title="
-            canVerify
-              ? '逐块重算 SHA256 并验证全部 Ed25519 签名'
-              : '仅审计人员 / 安全审批人可触发全链验真'
-          "
-          @click="emit('verify')"
-        >
-          <span v-if="verifying" class="mini-spinner light" />
-          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4zM9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          {{ verifying ? '逐块验签中…' : '一键全链密码学验真' }}
-        </button>
-      </div>
-    </header>
-
-    <div v-if="verification" class="verify-banner" :class="`verify-${verificationTone}`">
-      <span class="verify-icon">
-        <svg v-if="verification.is_valid" viewBox="0 0 20 20" aria-hidden="true">
-          <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <svg v-else viewBox="0 0 20 20" aria-hidden="true">
-          <path d="m6 6 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-        </svg>
-      </span>
-      <div>
-        <strong>
-          {{ verification.is_valid ? '全链密码学验真通过' : '全链验真失败' }}
-        </strong>
+    <el-alert
+      v-if="verification"
+      :type="verification.is_valid ? 'success' : 'error'"
+      show-icon
+      :closable="false"
+      class="verify-banner"
+      :title="verification.is_valid ? '全链密码学验真通过' : '全链验真失败'"
+    >
+      <template #default>
         <p v-if="verification.is_valid">
           {{ verification.total_blocks }} 个区块的 prev_hash 链接、SHA256 重算与 Ed25519
           签名全部一致；HEAD <code>{{ shortHash(verification.head_hash) }}</code>。
@@ -232,44 +218,45 @@ onBeforeUnmount(() => {
           <code>#{{ verification.broken_at_seq_no ?? '—' }}</code>
           · {{ verification.error_detail || '哈希链或签名不一致' }}
         </p>
-      </div>
-      <span class="badge" :class="verification.is_valid ? 'badge-green' : 'badge-red'">
-        {{ verification.is_valid ? 'CHAIN VALID' : 'CHAIN BROKEN' }}
-      </span>
-    </div>
+      </template>
+    </el-alert>
 
-    <div v-else class="verify-idle">
-      <span class="idle-dot" />
-      尚未执行全链验真。点击“一键全链密码学验真”逐块重算 SHA256 并验证 Ed25519 签名。
-      <span v-if="!canVerify" class="idle-note">
-        （当前角色无验真权限，请切换至审计人员 Eve 或安全审批人 Charlie）
-      </span>
-    </div>
+    <el-alert
+      v-else
+      type="info"
+      show-icon
+      :closable="false"
+      class="verify-banner"
+      title="尚未执行全链验真"
+      description="点击“一键全链密码学验真”逐块重算 SHA256 并验证 Ed25519 签名。"
+    >
+      <template #default>
+        <p>
+          尚未执行全链验真。点击“一键全链密码学验真”逐块重算 SHA256 并验证 Ed25519 签名。
+          <span v-if="!canVerify" class="idle-note">
+            （当前角色无验真权限，请切换至审计人员 Eve 或安全审批人 Charlie）
+          </span>
+        </p>
+      </template>
+    </el-alert>
 
-    <div v-if="error" class="alert alert-danger ledger-error">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>{{ error }}</span>
-    </div>
+    <el-alert
+      v-if="error"
+      type="error"
+      show-icon
+      :closable="false"
+      class="ledger-error"
+      :title="error"
+    />
 
-    <div v-if="loading" class="ledger-loading">
-      <span class="mini-spinner" />
-      正在加载租户证据账本…
-    </div>
+    <el-skeleton v-if="loading" :rows="6" animated class="ledger-loading" />
 
-    <div v-else-if="sortedEntries.length === 0" class="ledger-empty">
-      <span class="empty-glyph">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M5 4h14v16H5zM8 8h8M8 12h5M8 16h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-        </svg>
-      </span>
-      <strong>暂无证据账本区块</strong>
-      <p>
+    <el-empty v-else-if="sortedEntries.length === 0" description="暂无证据账本区块" :image-size="72">
+      <p class="ledger-empty-hint">
         执行“一键初始化双场景演示数据”或完成一次 Prepare / Approve / Commit 后，
         账本会按序追加区块。
       </p>
-    </div>
+    </el-empty>
 
     <div v-else class="ledger-chain">
       <article
@@ -288,17 +275,17 @@ onBeforeUnmount(() => {
 
         <div class="block-body">
           <header class="block-head">
-            <span class="badge" :class="eventBadge(entry.event_type)">
+            <el-tag size="small" :type="tagType(eventBadge(entry.event_type))" effect="plain" round>
               {{ entry.event_type }}
-            </span>
+            </el-tag>
             <span class="block-time">{{ formatTime(entry) }}</span>
-            <span class="block-actor">
-              actor <code>{{ shortId(entry.actor_id) }}</code>
-            </span>
-            <span v-if="index === sortedEntries.length - 1" class="badge badge-green">
+            <span class="block-actor">actor <code>{{ shortId(entry.actor_id) }}</code></span>
+            <el-tag v-if="index === sortedEntries.length - 1" size="small" type="success" effect="plain" round>
               HEAD
-            </span>
-            <span v-if="isBrokenBlock(entry)" class="badge badge-red">BROKEN</span>
+            </el-tag>
+            <el-tag v-if="isBrokenBlock(entry)" size="small" type="danger" effect="plain" round>
+              BROKEN
+            </el-tag>
           </header>
 
           <div class="hash-grid">
@@ -315,314 +302,158 @@ onBeforeUnmount(() => {
           <div class="artifact-line">
             <span class="artifact-label">artifact_hash</span>
             <code>{{ entry.artifact_hash }}</code>
-            <button
-              type="button"
-              class="inline-copy"
-              @click="copyText(entry.artifact_hash, `artifact-${entry.seq_no}`)"
-            >
+            <el-button link type="primary" size="small" @click="copyText(entry.artifact_hash, `artifact-${entry.seq_no}`)">
+              <el-icon><CopyDocument /></el-icon>
               {{ copiedKey === `artifact-${entry.seq_no}` ? '已复制' : '复制' }}
-            </button>
+            </el-button>
           </div>
 
           <div class="signature-line">
-            <span class="signature-label">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M6 9V7a4 4 0 0 1 8 0v2m-9 0h10v7H5V9Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-              </svg>
-              Ed25519 signature
-            </span>
+            <span class="signature-label"><el-icon><Lock /></el-icon> Ed25519 signature</span>
             <code>{{ signatureText(entry) }}</code>
-            <button
-              type="button"
-              class="inline-copy"
-              @click="toggleSignature(entry.seq_no)"
-            >
+            <el-button link size="small" @click="toggleSignature(entry.seq_no)">
               {{ expandedSignatures[entry.seq_no] ? '收起' : '展开' }}
-            </button>
-            <button
-              type="button"
-              class="inline-copy"
-              @click="copyText(entry.ed25519_signature, `sig-${entry.seq_no}`)"
-            >
+            </el-button>
+            <el-button link type="primary" size="small" @click="copyText(entry.ed25519_signature, `sig-${entry.seq_no}`)">
+              <el-icon><CopyDocument /></el-icon>
               {{ copiedKey === `sig-${entry.seq_no}` ? '已复制' : '复制' }}
-            </button>
+            </el-button>
           </div>
 
-          <details class="payload-box">
-            <summary>payload_canonical_json（{{ Object.keys(entry.payload).length }} 字段）</summary>
-            <pre>{{ payloadText(entry) }}</pre>
-          </details>
+          <el-collapse class="payload-box">
+            <el-collapse-item :name="entry.seq_no">
+              <template #title>
+                <span class="payload-title">
+                  payload_canonical_json（{{ Object.keys(entry.payload).length }} 字段）
+                </span>
+              </template>
+              <pre>{{ payloadText(entry) }}</pre>
+            </el-collapse-item>
+          </el-collapse>
         </div>
       </article>
     </div>
-  </section>
+  </el-card>
 </template>
 
 <style scoped>
-.ledger-panel {
-  padding: 16px 18px;
+.ledger-panel :deep(.el-card__header) {
+  padding: 18px 20px;
 }
 
 .ledger-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  gap: 18px;
   flex-wrap: wrap;
 }
 
 .ledger-copy {
-  max-width: 840px;
+  min-width: 0;
+  flex: 1;
 }
 
-.ledger-copy h2 {
-  margin: 0 0 4px;
+.ledger-kicker {
+  margin: 0 0 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+.ledger-head h2 {
+  margin: 0;
   font-size: 16px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .ledger-sub {
-  margin: 0;
-  font-size: 10px;
-  line-height: 1.6;
-  color: var(--slate-500);
-}
-
-.ledger-sub code {
-  font-size: 9px;
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-radius: 3px;
-  padding: 0 3px;
+  margin: 4px 0 0;
+  max-width: 880px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
 .ledger-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.head-chip {
-  font-family: var(--font-mono);
-  font-size: 8px;
+  gap: 6px;
+  margin-top: 10px;
 }
 
 .ledger-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex: none;
-  padding-top: 3px;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
-.ledger-actions .btn svg {
-  width: 13px;
-  height: 13px;
-}
-
-.verify-button {
-  min-width: 158px;
-}
-
-.mini-spinner {
-  width: 11px;
-  height: 11px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: ledger-spin 0.8s linear infinite;
-  flex: none;
-}
-
-.mini-spinner.light {
-  border-color: rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
-}
-
-/* verification banner */
 .verify-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  margin-top: 11px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  animation: ledger-fade-in 0.18s ease;
-}
-
-.verify-banner > div {
-  flex: 1;
-  min-width: 0;
-}
-
-.verify-banner strong {
-  display: block;
-  font-size: 11px;
+  margin-bottom: 12px;
 }
 
 .verify-banner p {
-  margin: 2px 0 0;
-  font-size: 9.5px;
-  line-height: 1.5;
-}
-
-.verify-banner code {
-  font-size: 9px;
-  font-weight: 700;
-  background: rgba(255, 255, 255, 0.7);
-  border-radius: 3px;
-  padding: 0 3px;
-}
-
-.verify-valid {
-  background: #ecfdf5;
-  border-color: #a7f3d0;
-  color: #047857;
-}
-
-.verify-invalid {
-  background: #fef2f2;
-  border-color: #fecaca;
-  color: #b91c1c;
-}
-
-.verify-icon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  flex: none;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.75);
-  color: currentColor;
-}
-
-.verify-icon svg {
-  width: 15px;
-  height: 15px;
-}
-
-.verify-idle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-  padding: 8px 10px;
-  border: 1px dashed var(--slate-200);
-  border-radius: 8px;
-  background: var(--slate-50);
-  font-size: 9px;
-  color: var(--slate-500);
-}
-
-.idle-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--slate-300);
-  flex: none;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
 }
 
 .idle-note {
-  color: var(--slate-400);
+  color: #94a3b8;
 }
 
 .ledger-error {
-  margin-top: 9px;
-  align-items: center;
-}
-
-.ledger-error svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
+  margin-bottom: 12px;
 }
 
 .ledger-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 34px;
-  font-size: 10px;
-  color: var(--slate-500);
+  padding: 12px 4px;
 }
 
-.ledger-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 36px 20px;
-  text-align: center;
-}
-
-.ledger-empty strong {
-  font-size: 11.5px;
-  color: var(--ink-800);
-}
-
-.ledger-empty p {
-  max-width: 50ch;
+.ledger-empty-hint {
   margin: 0;
-  font-size: 9.5px;
-  line-height: 1.55;
-  color: var(--slate-500);
+  max-width: 50ch;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--app-text-muted);
 }
 
-.ledger-empty .empty-glyph {
-  display: grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  border-radius: 11px;
-  background: var(--brand-soft);
-  color: var(--brand-600);
-}
-
-.ledger-empty .empty-glyph svg {
-  width: 21px;
-  height: 21px;
-}
-
-/* chain */
 .ledger-chain {
   display: flex;
   flex-direction: column;
-  margin-top: 12px;
+  gap: 10px;
 }
 
 .ledger-block {
   display: flex;
-  gap: 9px;
+  gap: 12px;
   min-width: 0;
 }
 
 .chain-rail {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: 45px;
-  flex: none;
+  flex-shrink: 0;
+  padding-top: 8px;
 }
 
 .seq-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 38px;
-  height: 23px;
-  border-radius: 6px;
-  background: var(--brand-soft);
-  color: var(--brand-600);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 800;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 26px;
+  border-radius: 7px;
+  background: #f1f5f9;
+  color: #475569;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
 }
 
 .is-head .seq-badge {
@@ -636,223 +467,151 @@ onBeforeUnmount(() => {
 }
 
 .chain-line {
-  width: 1px;
   flex: 1;
-  min-height: 18px;
-  margin: 3px 0;
-  background: linear-gradient(180deg, #c7d2fe, var(--slate-200));
+  width: 2px;
+  margin-top: 6px;
+  background: #e2e8f0;
 }
 
 .block-body {
   flex: 1;
   min-width: 0;
-  margin-bottom: 8px;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
+  padding: 12px 14px;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
   background: #fff;
 }
 
 .is-head .block-body {
   border-color: #bbf7d0;
-  background: linear-gradient(120deg, #ffffff, #f7fefb);
+  background: #fbfefc;
 }
 
 .is-broken .block-body {
-  border-color: #fca5a5;
-  background: #fff7f7;
+  border-color: #fecaca;
+  background: #fffafa;
 }
 
 .block-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.block-head .badge {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-}
-
 .block-time {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--slate-500);
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .block-actor {
-  margin-left: auto;
-  font-size: 8px;
-  color: var(--slate-400);
-}
-
-.block-actor code {
-  font-size: 8px;
-  color: var(--slate-600);
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 .hash-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin-top: 7px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 9px;
 }
 
 .hash-cell {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 5px 7px;
-  border: 1px solid var(--slate-200);
-  border-radius: 6px;
-  background: var(--slate-50);
-}
-
-.hash-cell.current {
-  border-color: #dbe2ff;
-  background: #f8faff;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #f8fafc;
 }
 
 .hash-cell span {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  color: var(--slate-400);
+  font-size: 10px;
+  font-weight: 600;
+  color: #94a3b8;
 }
 
 .hash-cell code {
-  overflow-wrap: anywhere;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  line-height: 1.45;
-  color: var(--ink-700);
+  font-size: 10.5px;
+  color: #475569;
+  word-break: break-all;
+}
+
+.hash-cell.current {
+  background: #f5f8ff;
 }
 
 .hash-cell.current code {
-  color: var(--brand-600);
+  color: #1d4ed8;
 }
 
 .artifact-line,
 .signature-line {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   flex-wrap: wrap;
-  margin-top: 5px;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px dashed #eef2f7;
 }
 
 .artifact-label,
 .signature-label {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 700;
-  color: var(--slate-400);
-}
-
-.signature-label svg {
-  width: 10px;
-  height: 10px;
-  color: #0f766e;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #94a3b8;
 }
 
 .artifact-line code,
 .signature-line code {
   min-width: 0;
-  overflow-wrap: anywhere;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  line-height: 1.45;
-  color: var(--slate-600);
-}
-
-.signature-line code {
-  color: #0f766e;
-}
-
-.inline-copy {
-  flex: none;
-  border: none;
-  background: transparent;
-  color: var(--brand-600);
-  font-size: 8px;
-  font-weight: 700;
-  cursor: pointer;
-  padding: 1px 3px;
-}
-
-.inline-copy:hover {
-  text-decoration: underline;
+  font-size: 10.5px;
+  color: #475569;
+  word-break: break-all;
 }
 
 .payload-box {
-  margin-top: 6px;
-  border-top: 1px dashed var(--slate-200);
-  padding-top: 4px;
+  margin-top: 8px;
+  border-top: none;
+  border-bottom: none;
 }
 
-.payload-box summary {
-  cursor: pointer;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  color: var(--slate-400);
+.payload-box :deep(.el-collapse-item__header) {
+  height: 32px;
+  font-size: 10.5px;
+  color: #94a3b8;
+  border-bottom: none;
+}
+
+.payload-box :deep(.el-collapse-item__wrap) {
+  border-bottom: none;
+}
+
+.payload-title {
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 .payload-box pre {
-  max-height: 220px;
+  max-height: 260px;
+  margin: 0;
+  padding: 10px 12px;
   overflow: auto;
-  margin: 5px 0 0;
-  padding: 7px 8px;
-  border-radius: 6px;
-  background: var(--slate-50);
-  font-family: var(--font-mono);
-  font-size: 8px;
-  line-height: 1.5;
-  color: var(--slate-600);
+  border-radius: 7px;
+  background: #f8fafc;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #334155;
 }
 
-@keyframes ledger-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes ledger-fade-in {
-  from {
-    opacity: 0;
-    transform: translateY(-2px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@media (max-width: 760px) {
-  .ledger-actions {
-    width: 100%;
-  }
-
-  .verify-button {
-    flex: 1;
-  }
-
+@media (max-width: 900px) {
   .hash-grid {
     grid-template-columns: 1fr;
-  }
-
-  .chain-rail {
-    width: 36px;
-  }
-
-  .seq-badge {
-    width: 32px;
   }
 }
 </style>

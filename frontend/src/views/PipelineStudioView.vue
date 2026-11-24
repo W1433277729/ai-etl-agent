@@ -5,10 +5,21 @@ import {
   defineAsyncComponent,
   onBeforeUnmount,
   onMounted,
+  reactive,
   ref,
   watch,
 } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  CircleCheck,
+  CircleClose,
+  Clock,
+  CopyDocument,
+  Lock,
+  MagicStick,
+  Warning,
+} from '@element-plus/icons-vue'
 
 import DagTopologyCanvas from '@/components/DagTopologyCanvas.vue'
 import { useAuthStore } from '@/stores/authStore'
@@ -17,7 +28,9 @@ import {
   type GateCheckStatus,
   type StageStatus,
 } from '@/stores/studioStore'
-import type { ClarificationQuestion, PiiTransform } from '@/api/studio'
+import { studioApi, type ClarificationQuestion, type PipelineListItem, type PiiTransform } from '@/api/studio'
+import { tagType } from '@/utils/tags'
+import { scheduleApi, type PipelineSchedule } from '@/api/schedules'
 
 // Monaco 体积较大，仅在用户切换到 HOCON / Diff Tab 时按需加载。
 const HoconDiffViewer = defineAsyncComponent(
@@ -84,6 +97,18 @@ const copiedKey = ref('')
 const openGateKey = ref('')
 let copyTimer: number | undefined
 
+const pipelines = ref<PipelineListItem[]>([])
+const selectedPipelineId = ref('')
+
+const schedules = ref<PipelineSchedule[]>([])
+const scheduleLoading = ref(false)
+const scheduleBusy = ref(false)
+const scheduleForm = reactive({
+  cron_expression: '0 2 * * *',
+  timezone: 'Asia/Shanghai',
+  enabled: true,
+})
+
 const isLlmGeneration = computed(() => generationProvider.value !== 'DETERMINISTIC')
 const generationProviderLabel = computed(() =>
   isLlmGeneration.value ? generationProvider.value : '确定性规则引擎',
@@ -142,13 +167,6 @@ const sourceDatasource = computed(
 const targetDatasource = computed(
   () => datasources.value.find((item) => item.id === targetDatasourceId.value) ?? null,
 )
-
-const selectedTabLabel = computed(() => {
-  if (activeTab.value === 'plan') return 'EtlPlan JSON'
-  if (activeTab.value === 'hocon') return 'SeaTunnel HOCON'
-  if (activeTab.value === 'mapping') return '字段映射与 PII'
-  return '版本 Diff'
-})
 
 const mappingRows = computed(() =>
   (candidatePlan.value?.field_mappings ?? []).map((mapping, index) => ({
@@ -215,9 +233,8 @@ function applyScenarioKey(key: string): void {
   }
 }
 
-function onAnswerInput(slot: string, event: Event): void {
-  const target = event.target as HTMLInputElement | HTMLSelectElement
-  studio.setAnswer(slot, target.value)
+function setAnswerValue(slot: string, value: string): void {
+  studio.setAnswer(slot, value)
 }
 
 function answerText(question: ClarificationQuestion): string {
@@ -248,6 +265,7 @@ async function runFreeze(): Promise<void> {
   const result = await studio.freezeVersion()
   if (result) {
     copiedKey.value = ''
+    void loadPipelines()
   }
 }
 
@@ -292,10 +310,6 @@ async function copyText(text: string, key: string): Promise<void> {
   }
 }
 
-function stageClass(status: StageStatus): string {
-  return `stage-${status}`
-}
-
 function stageLabel(status: StageStatus): string {
   if (status === 'done') return '完成'
   if (status === 'active') return '进行中'
@@ -303,11 +317,11 @@ function stageLabel(status: StageStatus): string {
   return '等待'
 }
 
-function gateClass(status: GateCheckStatus): string {
-  if (status === 'PASSED') return 'gate-passed'
-  if (status === 'FAILED') return 'gate-failed'
-  if (status === 'WARNING') return 'gate-warning'
-  return 'gate-pending'
+function stageTag(status: StageStatus): 'success' | 'primary' | 'danger' | 'info' {
+  if (status === 'done') return 'success'
+  if (status === 'active') return 'primary'
+  if (status === 'failed') return 'danger'
+  return 'info'
 }
 
 function gateLabel(status: GateCheckStatus): string {
@@ -317,11 +331,123 @@ function gateLabel(status: GateCheckStatus): string {
   return 'PENDING'
 }
 
-function severityClass(severity: string): string {
-  if (severity === 'P0_BLOCKED') return 'severity-p0'
-  if (severity === 'WARNING') return 'severity-warn'
-  return 'severity-error'
+function gateTag(status: GateCheckStatus): 'success' | 'danger' | 'warning' | 'info' {
+  if (status === 'PASSED') return 'success'
+  if (status === 'FAILED') return 'danger'
+  if (status === 'WARNING') return 'warning'
+  return 'info'
 }
+
+function gateIcon(status: GateCheckStatus) {
+  if (status === 'PASSED') return CircleCheck
+  if (status === 'FAILED') return CircleClose
+  if (status === 'WARNING') return Warning
+  return Clock
+}
+
+function severityTag(severity: string): 'danger' | 'warning' | 'info' {
+  if (severity === 'P0_BLOCKED') return 'danger'
+  if (severity === 'WARNING') return 'warning'
+  return 'danger'
+}
+
+async function loadPipelines(): Promise<void> {
+  try {
+    pipelines.value = (await studioApi.listPipelines()).items
+    if (pipeline.value) {
+      selectedPipelineId.value = pipeline.value.id
+    }
+  } catch {
+    pipelines.value = []
+  }
+}
+
+async function onPipelineSelect(pipelineId: string): Promise<void> {
+  const target = pipelines.value.find((item) => item.id === pipelineId)
+  if (!target) return
+  await studio.openPipeline(target)
+  ElMessage.success(`已打开「${target.name}」`)
+}
+
+async function loadSchedules(): Promise<void> {
+  const pipelineId = pipeline.value?.id
+  if (!pipelineId) {
+    schedules.value = []
+    return
+  }
+  scheduleLoading.value = true
+  try {
+    schedules.value = (await scheduleApi.list(pipelineId)).items
+  } catch {
+    schedules.value = []
+  } finally {
+    scheduleLoading.value = false
+  }
+}
+
+async function saveSchedule(): Promise<void> {
+  const pipelineId = pipeline.value?.id
+  if (!pipelineId) {
+    ElMessage.warning('请先生成候选方案并冻结版本')
+    return
+  }
+  if (!scheduleForm.cron_expression.trim()) {
+    ElMessage.warning('请输入 Cron 表达式')
+    return
+  }
+  scheduleBusy.value = true
+  try {
+    const existing = schedules.value[0]
+    if (existing) {
+      await scheduleApi.update(existing.id, {
+        cron_expression: scheduleForm.cron_expression.trim(),
+        timezone: scheduleForm.timezone,
+        enabled: scheduleForm.enabled,
+      })
+    } else {
+      await scheduleApi.create(pipelineId, {
+        cron_expression: scheduleForm.cron_expression.trim(),
+        timezone: scheduleForm.timezone,
+        enabled: scheduleForm.enabled,
+        pipeline_version_id: latestFrozenVersion.value?.id ?? null,
+      })
+    }
+    ElMessage.success('调度策略已保存')
+    await loadSchedules()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '调度策略保存失败')
+  } finally {
+    scheduleBusy.value = false
+  }
+}
+
+async function deleteSchedule(schedule: PipelineSchedule): Promise<void> {
+  try {
+    await ElMessageBox.confirm('确认删除该调度策略？', '删除调度', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await scheduleApi.remove(schedule.id)
+    ElMessage.success('调度策略已删除')
+    await loadSchedules()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '删除失败')
+  }
+}
+
+watch(pipeline, (value) => {
+  selectedPipelineId.value = value?.id ?? ''
+  void loadSchedules()
+})
+
+watch(pipelines, () => {
+  if (pipeline.value) selectedPipelineId.value = pipeline.value.id
+})
 
 watch(activeTab, async (tab) => {
   if (tab === 'diff') {
@@ -351,6 +477,8 @@ watch([selectedV1, selectedV2], ([v1, v2]) => {
 
 onMounted(() => {
   void studio.loadDatasources()
+  void loadPipelines()
+  void loadSchedules()
   if (scenario.value) {
     applyScenario(scenario.value)
   }
@@ -364,24 +492,29 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="studio-page">
-    <section class="studio-hero card">
-      <div class="hero-copy">
-        <p class="eyebrow">Design / Pipeline Studio</p>
-        <h2>Pipeline Studio 设计与生成工作台</h2>
-        <p class="hero-sub">
+  <div class="page studio-page">
+    <section class="page-hero">
+      <div class="page-hero__body">
+        <div class="page-hero__eyebrow">
+          <el-icon><MagicStick /></el-icon>
+          <span>Design · Pipeline Studio</span>
+        </div>
+        <h1>Pipeline Studio 设计与生成工作台</h1>
+        <p>
           从自然语言需求到不可变 <code class="code-inline">PipelineVersion</code>：
           LangGraph 澄清、DAG 拓扑、SeaTunnel HOCON 与 6 项确定性静态门禁在同一工作区联动。
         </p>
-        <div class="hero-chips">
-          <span class="badge badge-brand">LangGraph 状态机</span>
-          <span class="badge badge-cyan">Vue Flow DAG</span>
-          <span class="badge badge-teal">Monaco HOCON</span>
-          <span class="badge badge-amber">Deterministic Gate</span>
-          <span
+        <div class="hero-tags">
+          <el-tag size="small" effect="plain" round>LangGraph 状态机</el-tag>
+          <el-tag size="small" type="info" effect="plain" round>Vue Flow DAG</el-tag>
+          <el-tag size="small" type="success" effect="plain" round>Monaco HOCON</el-tag>
+          <el-tag size="small" type="warning" effect="plain" round>Deterministic Gate</el-tag>
+          <el-tag
             v-if="chatResponse"
-            class="badge"
-            :class="isLlmGeneration ? 'badge-teal' : 'badge-outline'"
+            size="small"
+            :type="isLlmGeneration ? 'success' : 'info'"
+            effect="plain"
+            round
             :title="
               isLlmGeneration
                 ? `候选制品由 ${generationProvider} 生成；门禁仍为确定性校验`
@@ -389,154 +522,177 @@ onBeforeUnmount(() => {
             "
           >
             生成引擎：{{ generationProviderLabel }}
-          </span>
-          <span v-if="generationFallbackNote" class="badge badge-amber">模型降级</span>
-          <span v-if="pipeline" class="badge badge-outline">
+          </el-tag>
+          <el-tag v-if="generationFallbackNote" size="small" type="warning" effect="plain" round>
+            模型降级
+          </el-tag>
+          <el-tag v-if="pipeline" size="small" type="info" effect="plain" round>
             Pipeline {{ pipeline.id.slice(0, 8) }}
-          </span>
+          </el-tag>
         </div>
       </div>
-      <div class="hero-actions">
-        <RouterLink to="/datasources" class="btn">数据源资产</RouterLink>
-        <RouterLink :to="prepareLink" class="btn btn-primary">审批控制台</RouterLink>
+      <div class="page-hero__actions">
+        <RouterLink to="/datasources">
+          <el-button>数据源资产</el-button>
+        </RouterLink>
+        <RouterLink :to="prepareLink">
+          <el-button type="primary">审批控制台</el-button>
+        </RouterLink>
       </div>
     </section>
 
-    <div v-if="!canOperate" class="alert alert-info">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 9v5m0-8h.01M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-      </svg>
-      <span>
-        当前为「{{ auth.roleLabel }}」视角。创建 Pipeline、运行/恢复 LangGraph、冻结版本与提交
-        Prepare 均需要 MAKER；请在顶部切换至数据工程师 Alice。
-      </span>
-    </div>
+    <el-alert
+      v-if="!canOperate"
+      type="info"
+      show-icon
+      :closable="false"
+      title="当前视角只读"
+      :description="`当前为「${auth.roleLabel}」视角。创建 Pipeline、运行/恢复 LangGraph、冻结版本与提交 Prepare 均需要 MAKER；请在顶部切换至数据工程师 Alice。`"
+    />
 
     <div v-if="scenario && activeScenarioPreset" class="scenario-strip">
-      <span class="scenario-tag">SCENARIO</span>
+      <el-tag size="small" type="info" effect="plain">SCENARIO</el-tag>
       <div>
         <strong>{{ activeScenarioPreset.title }}</strong>
         <p>{{ activeScenarioPreset.detail }}</p>
       </div>
-      <button type="button" class="scenario-use" @click="applyScenarioKey(scenario)">
-        重新填入预设
-      </button>
+      <el-button link type="primary" @click="applyScenarioKey(scenario)">重新填入预设</el-button>
     </div>
 
-    <div v-if="errorMessage" class="alert alert-danger">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>{{ errorMessage }}</span>
-    </div>
+    <el-alert v-if="errorMessage" type="error" show-icon :closable="false" :title="errorMessage" />
 
-    <div v-if="generationFallbackNote" class="alert alert-warning">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 3v8m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-        <circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.4" />
-      </svg>
-      <span>
-        {{ generationFallbackNote }}；本次候选制品已回退为确定性规则引擎生成，
-        门禁、冻结与四眼审批流程不受影响。
-      </span>
-    </div>
+    <el-alert
+      v-if="generationFallbackNote"
+      type="warning"
+      show-icon
+      :closable="false"
+      :title="generationFallbackNote"
+      description="本次候选制品已回退为确定性规则引擎生成，门禁、冻结与四眼审批流程不受影响。"
+    />
 
     <div class="studio-workspace">
       <!-- ============================ 左栏：需求与澄清 ============================ -->
-      <aside class="studio-col left-col">
-        <section class="panel-card card">
-          <header class="panel-head">
-            <div>
-              <p class="panel-kicker">01 · Input</p>
-              <h3>需求输入与澄清</h3>
+      <aside class="studio-col studio-col--left">
+        <el-card shadow="never">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <p class="panel-kicker">01 · Input</p>
+                <h3>需求输入与澄清</h3>
+              </div>
+              <el-tag size="small" effect="plain" round>Maker</el-tag>
             </div>
-            <span class="badge badge-brand">Maker</span>
-          </header>
+          </template>
 
-          <div v-if="datasourcesError" class="alert alert-danger compact">
-            <span>{{ datasourcesError }}</span>
+          <div v-if="pipelines.length" class="pipeline-picker">
+            <el-select
+              v-model="selectedPipelineId"
+              filterable
+              size="small"
+              placeholder="打开历史 Pipeline"
+              style="flex: 1"
+              @change="onPipelineSelect"
+            >
+              <el-option
+                v-for="item in pipelines"
+                :key="item.id"
+                :label="`${item.name} · ${item.status} · ${item.version_total} 个版本`"
+                :value="item.id"
+              />
+            </el-select>
+            <el-button size="small" text @click="loadPipelines">刷新</el-button>
           </div>
-          <div v-if="datasources.length === 0 && !datasourcesLoading" class="inline-empty">
-            <strong>尚未接入数据源</strong>
-            <p>请先在数据源资产页接入源端与目标端，并完成只读元数据探查。</p>
-            <RouterLink to="/datasources" class="btn btn-sm">前往数据源</RouterLink>
-          </div>
-          <div
-            v-else-if="compatibleDatasources.length === 0 && !datasourcesLoading"
-            class="inline-empty"
+
+          <el-alert
+            v-if="datasourcesError"
+            type="error"
+            show-icon
+            :closable="false"
+            :title="datasourcesError"
+          />
+
+          <el-empty
+            v-if="datasources.length === 0 && !datasourcesLoading"
+            description="尚未接入数据源"
+            :image-size="64"
           >
-            <strong>暂无 JDBC 数据源</strong>
-            <p>
-              Studio 当前 HOCON 编译器支持 MySQL / PostgreSQL / Doris / ClickHouse /
-              Oracle；文件与 REST 连接器需专用执行器。
+            <p class="inline-empty-text">
+              请先在数据源资产页接入源端与目标端，并完成只读元数据探查。
             </p>
-            <RouterLink to="/datasources" class="btn btn-sm">前往数据源</RouterLink>
-          </div>
+            <RouterLink to="/datasources">
+              <el-button size="small">前往数据源</el-button>
+            </RouterLink>
+          </el-empty>
+          <el-empty
+            v-else-if="compatibleDatasources.length === 0 && !datasourcesLoading"
+            description="暂无 JDBC 数据源"
+            :image-size="64"
+          >
+            <p class="inline-empty-text">
+              Studio 当前 HOCON 编译器支持 MySQL / PostgreSQL / Doris / ClickHouse / Oracle；
+              文件与 REST 连接器需专用执行器。
+            </p>
+            <RouterLink to="/datasources">
+              <el-button size="small">前往数据源</el-button>
+            </RouterLink>
+          </el-empty>
 
-          <div class="field">
-            <label for="studio-name">方案名称</label>
-            <input
-              id="studio-name"
-              v-model="pipelineName"
-              class="input"
-              type="text"
-              maxlength="128"
-              placeholder="留空自动生成"
-            />
-          </div>
+          <el-form label-position="top" class="studio-form">
+            <el-form-item label="方案名称">
+              <el-input
+                v-model="pipelineName"
+                maxlength="128"
+                placeholder="留空自动生成"
+              />
+            </el-form-item>
 
-          <div class="source-grid">
-            <div class="field">
-              <label for="studio-source">源端数据源</label>
-              <select id="studio-source" v-model="sourceDatasourceId" class="select">
-                <option value="">请选择源端</option>
-                <option v-for="item in compatibleDatasources" :key="item.id" :value="item.id">
-                  {{ item.name }} · {{ DS_TYPE_LABEL[item.ds_type] ?? item.ds_type }}
-                </option>
-              </select>
-              <p v-if="sourceDatasource" class="field-hint">
-                {{ DS_TYPE_LABEL[sourceDatasource.ds_type] }} ·
-                {{ sourceDatasource.environment }} ·
-                {{ sourceDatasource.database_name }}
-              </p>
+            <div class="source-grid">
+              <el-form-item label="源端数据源">
+                <el-select v-model="sourceDatasourceId" placeholder="请选择源端" style="width: 100%">
+                  <el-option
+                    v-for="item in compatibleDatasources"
+                    :key="item.id"
+                    :value="item.id"
+                    :label="`${item.name} · ${DS_TYPE_LABEL[item.ds_type] ?? item.ds_type}`"
+                  />
+                </el-select>
+                <p v-if="sourceDatasource" class="field-hint">
+                  {{ DS_TYPE_LABEL[sourceDatasource.ds_type] }} ·
+                  {{ sourceDatasource.environment }} · {{ sourceDatasource.database_name }}
+                </p>
+              </el-form-item>
+
+              <el-form-item label="目标端数据源">
+                <el-select v-model="targetDatasourceId" placeholder="请选择目标端" style="width: 100%">
+                  <el-option
+                    v-for="item in compatibleDatasources"
+                    :key="item.id"
+                    :value="item.id"
+                    :label="`${item.name} · ${DS_TYPE_LABEL[item.ds_type] ?? item.ds_type}`"
+                    :disabled="item.id === sourceDatasourceId"
+                  />
+                </el-select>
+                <p v-if="targetDatasource" class="field-hint">
+                  {{ DS_TYPE_LABEL[targetDatasource.ds_type] }} ·
+                  {{ targetDatasource.environment }} · {{ targetDatasource.database_name }}
+                </p>
+              </el-form-item>
             </div>
 
-            <div class="field">
-              <label for="studio-target">目标端数据源</label>
-              <select id="studio-target" v-model="targetDatasourceId" class="select">
-                <option value="">请选择目标端</option>
-                <option
-                  v-for="item in compatibleDatasources"
-                  :key="item.id"
-                  :value="item.id"
-                  :disabled="item.id === sourceDatasourceId"
-                >
-                  {{ item.name }} · {{ DS_TYPE_LABEL[item.ds_type] ?? item.ds_type }}
-                </option>
-              </select>
-              <p v-if="targetDatasource" class="field-hint">
-                {{ DS_TYPE_LABEL[targetDatasource.ds_type] }} ·
-                {{ targetDatasource.environment }} ·
-                {{ targetDatasource.database_name }}
-              </p>
-            </div>
-          </div>
-
-          <div class="field">
-            <label for="studio-requirement">自然语言需求</label>
-            <textarea
-              id="studio-requirement"
-              v-model="requirement"
-              class="textarea"
-              rows="5"
-              maxlength="4000"
-              placeholder="例如：将 users 与 orders 两表按 user_id 关联，按 order_id 去重保留 updated_at 最新一条，写入 dw_orders_wide；负数金额分流错误表。"
-            />
-            <div class="requirement-foot">
-              <span>LangGraph 会从需求中抽取源表、去重键、Join 与写入模式</span>
-              <span>{{ requirement.length }} / 4000</span>
-            </div>
-          </div>
+            <el-form-item label="自然语言需求">
+              <el-input
+                v-model="requirement"
+                type="textarea"
+                :rows="5"
+                maxlength="4000"
+                placeholder="例如：将 users 与 orders 两表按 user_id 关联，按 order_id 去重保留 updated_at 最新一条，写入 dw_orders_wide；负数金额分流错误表。"
+              />
+              <div class="requirement-foot">
+                <span>LangGraph 会从需求中抽取源表、去重键、Join 与写入模式</span>
+                <span>{{ requirement.length }} / 4000</span>
+              </div>
+            </el-form-item>
+          </el-form>
 
           <div class="preset-grid">
             <button
@@ -553,445 +709,425 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <button
-            type="button"
-            class="btn btn-primary generate-button"
-            :disabled="isGenerating || !canOperate"
+          <el-button
+            type="primary"
+            class="generate-button"
+            :loading="isGenerating"
+            :disabled="!canOperate"
             :title="canOperate ? '创建 Pipeline 并运行 LangGraph' : '需要 MAKER 角色'"
             @click="generatePlan"
           >
-            <span v-if="isGenerating" class="mini-spinner light" />
-            <svg v-else viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M5 12h14m-5-5 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
+            <el-icon v-if="!isGenerating"><MagicStick /></el-icon>
             {{ isGenerating ? 'LangGraph 运行中…' : '生成候选方案' }}
-          </button>
+          </el-button>
 
           <div class="stage-block">
             <p class="stage-title">LangGraph 节点流转</p>
             <ol class="stage-list">
-              <li
-                v-for="(stage, index) in stageStates"
-                :key="stage.key"
-                class="stage-item"
-                :class="stageClass(stage.status)"
-              >
-                <span class="stage-index">{{ index + 1 }}</span>
+              <li v-for="(stage, index) in stageStates" :key="stage.key" class="stage-item">
+                <span class="stage-index" :class="`is-${stage.status}`">{{ index + 1 }}</span>
                 <div class="stage-copy">
                   <strong>{{ stage.label }}</strong>
                   <span>{{ stage.detail }}</span>
                 </div>
-                <span class="stage-state">{{ stageLabel(stage.status) }}</span>
+                <el-tag size="small" :type="stageTag(stage.status)" effect="plain" round>
+                  {{ stageLabel(stage.status) }}
+                </el-tag>
               </li>
             </ol>
           </div>
-        </section>
+        </el-card>
 
         <!-- 澄清表单 -->
-        <section
-          v-if="isInterrupted && clarificationRequest"
-          class="clarify-card card"
-        >
-          <header class="clarify-head">
-            <span class="clarify-icon">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
-            <div>
-              <p class="panel-kicker">INTERRUPTED_CLARIFICATION</p>
-              <h3>需要补充结构化参数</h3>
-              <p class="clarify-sub">
-                LangGraph 已暂停在 Checkpoint。确认后调用
-                <code class="code-inline">/resume</code> 从断点恢复。
-              </p>
+        <el-card v-if="isInterrupted && clarificationRequest" shadow="never" class="clarify-card">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <p class="panel-kicker">INTERRUPTED_CLARIFICATION</p>
+                <h3>需要补充结构化参数</h3>
+              </div>
+              <el-tag size="small" type="warning" effect="plain" round>
+                {{ clarificationRequest.reason }}
+              </el-tag>
             </div>
-            <span class="badge badge-amber">{{ clarificationRequest.reason }}</span>
-          </header>
+          </template>
 
-          <div
-            v-for="question in clarificationRequest.questions"
-            :key="question.question_id"
-            class="clarify-question"
-          >
-            <label :for="`clarify-${question.slot}`">
-              {{ question.prompt }}
-              <span v-if="question.required" class="required">*</span>
-            </label>
+          <p class="clarify-sub">
+            LangGraph 已暂停在 Checkpoint。确认后调用
+            <code class="code-inline">/resume</code> 从断点恢复。
+          </p>
 
-            <select
-              v-if="question.kind === 'SINGLE_SELECT' && question.options.length > 0"
-              :id="`clarify-${question.slot}`"
-              class="select"
-              :value="answerText(question)"
-              @change="onAnswerInput(question.slot, $event)"
+          <el-form label-position="top" class="clarify-form">
+            <el-form-item
+              v-for="question in clarificationRequest.questions"
+              :key="question.question_id"
+              :label="question.prompt"
+              :required="question.required"
             >
-              <option value="">请选择…</option>
-              <option v-for="option in question.options" :key="option" :value="option">
-                {{ option }}
-              </option>
-            </select>
-
-            <button
-              v-else-if="question.kind === 'CONFIRM'"
-              type="button"
-              class="confirm-toggle"
-              :class="{ on: answerBool(question) }"
-              @click="toggleConfirm(question)"
-            >
-              <span class="confirm-track"><span class="confirm-knob" /></span>
-              {{ answerBool(question) ? '需要启用去重' : '不需要去重' }}
-            </button>
-
-            <input
-              v-else
-              :id="`clarify-${question.slot}`"
-              class="input"
-              type="text"
-              :value="answerText(question)"
-              :placeholder="
-                question.slot === 'source_tables' || question.slot === 'dedup_partition_keys'
-                  ? '多个值用逗号分隔'
-                  : '请输入…'
-              "
-              @input="onAnswerInput(question.slot, $event)"
-            />
-
-            <div v-if="question.options.length > 0 && question.kind === 'TEXT'" class="suggestion-row">
-              <button
-                v-for="option in question.options.slice(0, 8)"
-                :key="option"
-                type="button"
-                class="suggestion-chip"
-                @click="useSuggestion(question, option)"
+              <el-select
+                v-if="question.kind === 'SINGLE_SELECT' && question.options.length > 0"
+                :model-value="answerText(question)"
+                placeholder="请选择…"
+                style="width: 100%"
+                @update:model-value="setAnswerValue(question.slot, String($event))"
               >
-                {{ option }}
-              </button>
-            </div>
-          </div>
+                <el-option
+                  v-for="option in question.options"
+                  :key="option"
+                  :label="option"
+                  :value="option"
+                />
+              </el-select>
+
+              <el-switch
+                v-else-if="question.kind === 'CONFIRM'"
+                :model-value="answerBool(question)"
+                inline-prompt
+                active-text="需要去重"
+                inactive-text="不需要"
+                @change="toggleConfirm(question)"
+              />
+
+              <el-input
+                v-else
+                :model-value="answerText(question)"
+                :placeholder="
+                  question.slot === 'source_tables' || question.slot === 'dedup_partition_keys'
+                    ? '多个值用逗号分隔'
+                    : '请输入…'
+                "
+                @update:model-value="setAnswerValue(question.slot, String($event))"
+              />
+
+              <div v-if="question.options.length > 0 && question.kind === 'TEXT'" class="suggestion-row">
+                <el-button
+                  v-for="option in question.options.slice(0, 8)"
+                  :key="option"
+                  size="small"
+                  @click="useSuggestion(question, option)"
+                >
+                  {{ option }}
+                </el-button>
+              </div>
+            </el-form-item>
+          </el-form>
 
           <div
             v-for="issue in clarificationRequest.gate_errors"
             :key="issue.code"
             class="clarify-gate-issue"
           >
-            <span class="badge" :class="severityClass(issue.severity)">{{ issue.code }}</span>
+            <el-tag size="small" :type="severityTag(issue.severity)" effect="plain">
+              {{ issue.code }}
+            </el-tag>
             <span>{{ issue.message }}</span>
           </div>
 
           <p v-if="clarificationError" class="field-error">{{ clarificationError }}</p>
 
           <div class="clarify-actions">
-            <button
-              type="button"
-              class="btn btn-primary"
-              :disabled="isResuming || !canOperate"
+            <el-button
+              type="primary"
+              :loading="isResuming"
+              :disabled="!canOperate"
               @click="studio.resumeClarification()"
             >
-              <span v-if="isResuming" class="mini-spinner light" />
               {{ isResuming ? '恢复状态机…' : '确认并恢复执行' }}
-            </button>
-            <button
-              type="button"
-              class="btn"
-              :disabled="isResuming || !canOperate"
-              @click="studio.resumeClarification('ABORT')"
-            >
+            </el-button>
+            <el-button :disabled="isResuming || !canOperate" @click="studio.resumeClarification('ABORT')">
               中止本次生成
-            </button>
+            </el-button>
           </div>
-        </section>
+        </el-card>
       </aside>
 
       <!-- ============================ 中栏：方案审查 ============================ -->
-      <main class="studio-col center-col">
-        <section class="card dag-card">
-          <header class="panel-head compact-head">
-            <div>
-              <p class="panel-kicker">02 · Topology</p>
-              <h3>方案配置与拓扑审查</h3>
+      <main class="studio-col studio-col--center">
+        <el-card shadow="never" class="dag-card">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <p class="panel-kicker">02 · Topology</p>
+                <h3>方案配置与拓扑审查</h3>
+              </div>
+              <el-tag v-if="dag" size="small" type="success" effect="plain" round>DAG 已生成</el-tag>
+              <el-tag v-else size="small" type="info" effect="plain" round>等待候选方案</el-tag>
             </div>
-            <span v-if="dag" class="badge badge-green">DAG 已生成</span>
-            <span v-else class="badge badge-slate">等待候选方案</span>
-          </header>
-          <DagTopologyCanvas :dag="dag" :loading="isGenerating" />
-        </section>
+          </template>
+          <div class="dag-body">
+            <DagTopologyCanvas :dag="dag" :loading="isGenerating" />
+          </div>
+        </el-card>
 
-        <section class="card review-card">
-          <header class="review-head">
-            <div class="review-tabs" role="tablist" aria-label="方案制品视图">
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="activeTab === 'plan'"
-                :class="{ active: activeTab === 'plan' }"
-                @click="activeTab = 'plan'"
-              >
+        <el-card shadow="never" class="review-card">
+          <el-tabs v-model="activeTab" class="review-tabs">
+            <el-tab-pane name="plan">
+              <template #label>
                 EtlPlan
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="activeTab === 'hocon'"
-                :class="{ active: activeTab === 'hocon' }"
-                @click="activeTab = 'hocon'"
-              >
+              </template>
+              <template v-if="candidatePlan">
+                <div class="plan-summary">
+                  <el-tag size="small" effect="plain" round>
+                    源表 <strong>{{ candidatePlan.source_tables.length }}</strong>
+                  </el-tag>
+                  <el-tag size="small" effect="plain" round>
+                    映射 <strong>{{ candidatePlan.field_mappings.length }}</strong>
+                  </el-tag>
+                  <el-tag size="small" effect="plain" round>
+                    Join <strong>{{ candidatePlan.join_conditions.length }}</strong>
+                  </el-tag>
+                  <el-tag size="small" effect="plain" round>
+                    去重 <strong>{{ dedupSummary }}</strong>
+                  </el-tag>
+                  <el-tag size="small" effect="plain" round>
+                    写入 <strong>{{ candidatePlan.write_mode }}</strong>
+                  </el-tag>
+                  <el-button size="small" @click="copyText(planJson, 'plan')">
+                    <el-icon><CopyDocument /></el-icon>
+                    {{ copiedKey === 'plan' ? '已复制' : '复制 JSON' }}
+                  </el-button>
+                </div>
+                <pre class="json-view">{{ planJson }}</pre>
+                <div class="table-summary">
+                  <span>目标表 <code>{{ candidatePlan.target_table }}</code></span>
+                  <span>影子表 <code>{{ candidatePlan.shadow_table }}</code></span>
+                  <span>错误表 <code>{{ candidatePlan.error_table }}</code></span>
+                </div>
+              </template>
+              <el-empty v-else description="尚未生成 EtlPlan" :image-size="72">
+                <p class="inline-empty-text">
+                  填写需求并点击“生成候选方案”，或先完成左侧澄清表单。
+                </p>
+              </el-empty>
+            </el-tab-pane>
+
+            <el-tab-pane name="hocon">
+              <template #label>
                 SeaTunnel HOCON
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="activeTab === 'mapping'"
-                :class="{ active: activeTab === 'mapping' }"
-                @click="activeTab = 'mapping'"
-              >
-                字段映射与脱敏
-                <span v-if="mappingRows.length">{{ mappingRows.length }}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="activeTab === 'diff'"
-                :class="{ active: activeTab === 'diff' }"
-                @click="activeTab = 'diff'"
-              >
-                版本 Diff
-                <span v-if="versions.length">{{ versions.length }}</span>
-              </button>
-            </div>
-            <span class="review-label">{{ selectedTabLabel }}</span>
-          </header>
-
-          <!-- EtlPlan -->
-          <div v-if="activeTab === 'plan'" class="tab-body">
-            <template v-if="candidatePlan">
-              <div class="plan-summary">
-                <span class="plan-chip">
-                  源表 <strong>{{ candidatePlan.source_tables.length }}</strong>
-                </span>
-                <span class="plan-chip">
-                  映射 <strong>{{ candidatePlan.field_mappings.length }}</strong>
-                </span>
-                <span class="plan-chip">
-                  Join <strong>{{ candidatePlan.join_conditions.length }}</strong>
-                </span>
-                <span class="plan-chip">
-                  去重 <strong>{{ dedupSummary }}</strong>
-                </span>
-                <span class="plan-chip">
-                  写入 <strong>{{ candidatePlan.write_mode }}</strong>
-                </span>
-                <button
-                  type="button"
-                  class="copy-link"
-                  @click="copyText(planJson, 'plan')"
-                >
-                  {{ copiedKey === 'plan' ? '已复制' : '复制 JSON' }}
-                </button>
-              </div>
-              <pre class="json-view">{{ planJson }}</pre>
-              <div class="table-summary">
-                <span>目标表 <code>{{ candidatePlan.target_table }}</code></span>
-                <span>影子表 <code>{{ candidatePlan.shadow_table }}</code></span>
-                <span>错误表 <code>{{ candidatePlan.error_table }}</code></span>
-              </div>
-            </template>
-            <div v-else class="tab-empty">
-              <span class="tab-empty-glyph">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M5 4h14v16H5zM8 8h8M8 12h5M8 16h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-                </svg>
-              </span>
-              <strong>尚未生成 EtlPlan</strong>
-              <p>填写需求并点击“生成候选方案”，或先完成左侧澄清表单。</p>
-            </div>
-          </div>
-
-          <!-- HOCON -->
-          <div v-else-if="activeTab === 'hocon'" class="tab-body">
-            <div v-if="candidatePlan" class="hocon-summary">
-              <span class="badge badge-teal">只读预览</span>
-              <span class="badge badge-green">凭据零明文</span>
-              <span class="hocon-note">
-                仅保留 <code>${SECRET_SOURCE_PASSWORD}</code> /
-                <code>${SECRET_TARGET_PASSWORD}</code> 占位符
-              </span>
-            </div>
-            <HoconDiffViewer
-              mode="single"
-              :original="hoconText"
-              :modified="hoconText"
-              height="380px"
-              :empty-text="'生成候选方案后，这里会展示 SeaTunnel HOCON 高亮文本'"
-            />
-          </div>
-
-          <!-- Mapping -->
-          <div v-else-if="activeTab === 'mapping'" class="tab-body">
-            <template v-if="candidatePlan">
-              <div class="mapping-summary">
-                <div class="mapping-stat">
-                  <span>主键</span>
-                  <strong>{{ candidatePlan.primary_keys.join(', ') || '未声明' }}</strong>
-                </div>
-                <div class="mapping-stat">
-                  <span>去重策略</span>
-                  <strong>{{ dedupSummary }}</strong>
-                </div>
-                <div class="mapping-stat">
-                  <span>PII 豁免</span>
-                  <strong>{{ candidatePlan.pii_waivers.length }} 项</strong>
-                </div>
-                <div class="mapping-stat">
-                  <span>质量规则</span>
-                  <strong>
-                    {{ qualityRuleCount === null ? '—' : `${qualityRuleCount} 条` }}
-                  </strong>
-                </div>
-              </div>
-              <div class="data-table-wrap mapping-table-wrap">
-                <table class="data-table mapping-table">
-                  <thead>
-                    <tr>
-                      <th>源字段</th>
-                      <th>目标字段</th>
-                      <th>类型转换</th>
-                      <th>脱敏策略</th>
-                      <th>脱敏后示例</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in mappingRows" :key="row.key">
-                      <td><code class="column-code">{{ row.source }}</code></td>
-                      <td><code class="column-code target">{{ row.target }}</code></td>
-                      <td><span class="cast-chip">{{ row.cast }}</span></td>
-                      <td>
-                        <span class="badge" :class="row.piiMeta.badge">
-                          {{ row.piiMeta.label }}
-                        </span>
-                      </td>
-                      <td>
-                        <mark v-if="row.pii !== 'NONE'" class="masked">
-                          {{ row.piiMeta.example }}
-                        </mark>
-                        <span v-else class="muted">原文直通</span>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <p class="mapping-foot">
-                脱敏 SQL 由 <code>pii_transform</code> 确定性编译；凭据列不会进入任何样本或 HOCON 明文。
-              </p>
-            </template>
-            <div v-else class="tab-empty">
-              <strong>尚无字段映射</strong>
-              <p>候选 EtlPlan 生成后，这里展示源字段 → 目标字段、类型转换与 PII 脱敏前后对照。</p>
-            </div>
-          </div>
-
-          <!-- Version Diff -->
-          <div v-else class="tab-body diff-body">
-            <div class="diff-toolbar">
-              <div class="diff-select">
-                <label for="diff-v1">基线版本</label>
-                <select id="diff-v1" v-model="selectedV1" class="select">
-                  <option value="">请选择</option>
-                  <option v-for="option in versionOptions" :key="option.id" :value="option.id">
-                    {{ option.label }}
-                  </option>
-                </select>
-              </div>
-              <span class="diff-arrow">→</span>
-              <div class="diff-select">
-                <label for="diff-v2">目标版本</label>
-                <select id="diff-v2" v-model="selectedV2" class="select">
-                  <option value="">请选择</option>
-                  <option v-for="option in versionOptions" :key="option.id" :value="option.id">
-                    {{ option.label }}
-                  </option>
-                </select>
-              </div>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :disabled="diffLoading || !selectedV1 || !selectedV2 || selectedV1 === selectedV2"
-                @click="studio.loadDiff(selectedV1, selectedV2)"
-              >
-                {{ diffLoading ? '对比中…' : '重新对比' }}
-              </button>
-            </div>
-
-            <div v-if="versionsLoading" class="diff-loading">
-              <span class="mini-spinner" /> 正在加载版本列表…
-            </div>
-            <div v-else-if="versionsError" class="alert alert-danger compact">
-              <span>{{ versionsError }}</span>
-            </div>
-            <div v-else-if="versions.length < 2" class="tab-empty small-empty">
-              <strong>至少需要两个不可变版本</strong>
-              <p>
-                当前已冻结 {{ versions.length }} 个版本。修改需求并重新冻结后，即可进行 HOCON
-                与字段映射的双栏 Diff。
-              </p>
-            </div>
-            <template v-else>
-              <div v-if="diffError" class="alert alert-danger compact">
-                <span>{{ diffError }}</span>
-              </div>
-              <div v-if="diffResult" class="diff-metrics">
-                <span class="diff-metric added">新增字段 +{{ diffResult.schema_mapping.added.length }}</span>
-                <span class="diff-metric removed">删除字段 −{{ diffResult.schema_mapping.removed.length }}</span>
-                <span class="diff-metric changed">变更字段 {{ diffResult.schema_mapping.changed.length }}</span>
-                <span class="diff-metric quality">
-                  质量规则变更
-                  {{
-                    diffResult.quality_rules.added.length +
-                    diffResult.quality_rules.removed.length +
-                    diffResult.quality_rules.changed.length
-                  }}
-                </span>
-                <span v-if="diffResult.hocon_identical" class="badge badge-green">
-                  HOCON 完全一致
+              </template>
+              <div v-if="candidatePlan" class="hocon-summary">
+                <el-tag size="small" type="success" effect="plain" round>只读预览</el-tag>
+                <el-tag size="small" type="success" effect="plain" round>凭据零明文</el-tag>
+                <span class="hocon-note">
+                  仅保留 <code>${SECRET_SOURCE_PASSWORD}</code> /
+                  <code>${SECRET_TARGET_PASSWORD}</code> 占位符
                 </span>
               </div>
               <HoconDiffViewer
-                v-if="diffResult"
-                mode="diff"
-                :original="diffOriginalHocon"
-                :modified="diffModifiedHocon"
-                height="360px"
-                :loading="diffLoading"
-                empty-text="版本详情尚未加载"
+                mode="single"
+                :original="hoconText"
+                :modified="hoconText"
+                height="380px"
+                :empty-text="'生成候选方案后，这里会展示 SeaTunnel HOCON 高亮文本'"
               />
-              <div v-else-if="showDiffPlaceholder" class="tab-empty small-empty">
-                <strong>选择两个版本开始对比</strong>
-                <p>Diff 会同时展示 HOCON 双栏差异、字段映射变更与质量规则变更。</p>
+            </el-tab-pane>
+
+            <el-tab-pane name="mapping">
+              <template #label>
+                字段映射与脱敏
+                <el-badge v-if="mappingRows.length" :value="mappingRows.length" type="primary" />
+              </template>
+              <template v-if="candidatePlan">
+                <div class="mapping-summary">
+                  <div class="mapping-stat">
+                    <span>主键</span>
+                    <strong>{{ candidatePlan.primary_keys.join(', ') || '未声明' }}</strong>
+                  </div>
+                  <div class="mapping-stat">
+                    <span>去重策略</span>
+                    <strong>{{ dedupSummary }}</strong>
+                  </div>
+                  <div class="mapping-stat">
+                    <span>PII 豁免</span>
+                    <strong>{{ candidatePlan.pii_waivers.length }} 项</strong>
+                  </div>
+                  <div class="mapping-stat">
+                    <span>质量规则</span>
+                    <strong>{{ qualityRuleCount === null ? '—' : `${qualityRuleCount} 条` }}</strong>
+                  </div>
+                </div>
+                <el-table :data="mappingRows" size="small" border>
+                  <el-table-column label="源字段" min-width="190">
+                    <template #default="{ row }"><code>{{ row.source }}</code></template>
+                  </el-table-column>
+                  <el-table-column label="目标字段" min-width="150">
+                    <template #default="{ row }">
+                      <code class="target-code">{{ row.target }}</code>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="类型转换" min-width="130">
+                    <template #default="{ row }">
+                      <el-tag size="small" type="info" effect="plain">{{ row.cast }}</el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="脱敏策略" width="120">
+                    <template #default="{ row }">
+                      <el-tag size="small" :type="tagType(row.piiMeta.badge)" effect="plain">
+                        {{ row.piiMeta.label }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="脱敏后示例" min-width="160">
+                    <template #default="{ row }">
+                      <mark v-if="row.pii !== 'NONE'" class="masked">{{ row.piiMeta.example }}</mark>
+                      <span v-else class="muted-text">原文直通</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <p class="mapping-foot">
+                  脱敏 SQL 由 <code>pii_transform</code> 确定性编译；凭据列不会进入任何样本或 HOCON 明文。
+                </p>
+              </template>
+              <el-empty v-else description="尚无字段映射" :image-size="72">
+                <p class="inline-empty-text">
+                  候选 EtlPlan 生成后，这里展示源字段 → 目标字段、类型转换与 PII 脱敏前后对照。
+                </p>
+              </el-empty>
+            </el-tab-pane>
+
+            <el-tab-pane name="diff">
+              <template #label>
+                版本 Diff
+                <el-badge v-if="versions.length" :value="versions.length" type="info" />
+              </template>
+              <div class="diff-toolbar">
+                <div class="diff-select">
+                  <label>基线版本</label>
+                  <el-select v-model="selectedV1" placeholder="请选择" style="width: 100%">
+                    <el-option
+                      v-for="option in versionOptions"
+                      :key="option.id"
+                      :value="option.id"
+                      :label="option.label"
+                    />
+                  </el-select>
+                </div>
+                <span class="diff-arrow">→</span>
+                <div class="diff-select">
+                  <label>目标版本</label>
+                  <el-select v-model="selectedV2" placeholder="请选择" style="width: 100%">
+                    <el-option
+                      v-for="option in versionOptions"
+                      :key="option.id"
+                      :value="option.id"
+                      :label="option.label"
+                    />
+                  </el-select>
+                </div>
+                <el-button
+                  size="small"
+                  :loading="diffLoading"
+                  :disabled="!selectedV1 || !selectedV2 || selectedV1 === selectedV2"
+                  @click="studio.loadDiff(selectedV1, selectedV2)"
+                >
+                  重新对比
+                </el-button>
               </div>
-            </template>
-          </div>
-        </section>
+
+              <el-skeleton v-if="versionsLoading" :rows="3" animated class="diff-loading" />
+              <el-alert
+                v-else-if="versionsError"
+                type="error"
+                show-icon
+                :closable="false"
+                :title="versionsError"
+              />
+              <el-empty
+                v-else-if="versions.length < 2"
+                description="至少需要两个不可变版本"
+                :image-size="72"
+              >
+                <p class="inline-empty-text">
+                  当前已冻结 {{ versions.length }} 个版本。修改需求并重新冻结后，即可进行 HOCON
+                  与字段映射的双栏 Diff。
+                </p>
+              </el-empty>
+              <template v-else>
+                <el-alert
+                  v-if="diffError"
+                  type="error"
+                  show-icon
+                  :closable="false"
+                  :title="diffError"
+                />
+                <div v-if="diffResult" class="diff-metrics">
+                  <el-tag size="small" type="success" effect="plain">
+                    新增字段 +{{ diffResult.schema_mapping.added.length }}
+                  </el-tag>
+                  <el-tag size="small" type="danger" effect="plain">
+                    删除字段 −{{ diffResult.schema_mapping.removed.length }}
+                  </el-tag>
+                  <el-tag size="small" type="warning" effect="plain">
+                    变更字段 {{ diffResult.schema_mapping.changed.length }}
+                  </el-tag>
+                  <el-tag size="small" type="info" effect="plain">
+                    质量规则变更
+                    {{
+                      diffResult.quality_rules.added.length +
+                      diffResult.quality_rules.removed.length +
+                      diffResult.quality_rules.changed.length
+                    }}
+                  </el-tag>
+                  <el-tag v-if="diffResult.hocon_identical" size="small" type="success" effect="plain">
+                    HOCON 完全一致
+                  </el-tag>
+                </div>
+                <HoconDiffViewer
+                  v-if="diffResult"
+                  mode="diff"
+                  :original="diffOriginalHocon"
+                  :modified="diffModifiedHocon"
+                  height="360px"
+                  :loading="diffLoading"
+                  empty-text="版本详情尚未加载"
+                />
+                <el-empty
+                  v-else-if="showDiffPlaceholder"
+                  description="选择两个版本开始对比"
+                  :image-size="72"
+                >
+                  <p class="inline-empty-text">
+                    Diff 会同时展示 HOCON 双栏差异、字段映射变更与质量规则变更。
+                  </p>
+                </el-empty>
+              </template>
+            </el-tab-pane>
+          </el-tabs>
+        </el-card>
       </main>
 
       <!-- ============================ 右栏：门禁与冻结 ============================ -->
-      <aside class="studio-col right-col">
-        <section class="card gate-card">
-          <header class="panel-head">
-            <div>
-              <p class="panel-kicker">03 · Gate & Freeze</p>
-              <h3>门禁校验与审批提交</h3>
+      <aside class="studio-col studio-col--right">
+        <el-card shadow="never" class="gate-card">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <p class="panel-kicker">03 · Gate & Freeze</p>
+                <h3>门禁校验与审批提交</h3>
+              </div>
+              <el-tag
+                size="small"
+                :type="
+                  gateBannerStatus === 'PASSED'
+                    ? 'success'
+                    : gateBannerStatus === 'FAILED'
+                      ? 'danger'
+                      : 'info'
+                "
+                effect="dark"
+                round
+              >
+                {{ gateBannerStatus }}
+              </el-tag>
             </div>
-            <span class="gate-banner" :class="`gate-banner-${gateBannerStatus.toLowerCase()}`">
-              {{ gateBannerStatus }}
-            </span>
-          </header>
+          </template>
 
           <div class="gate-grid">
             <article
               v-for="check in gateChecks"
               :key="check.key"
               class="gate-item"
-              :class="gateClass(check.status)"
+              :class="`is-${check.status.toLowerCase()}`"
             >
               <button
                 type="button"
@@ -1000,26 +1136,22 @@ onBeforeUnmount(() => {
                 @click="toggleGateDetail(check.key)"
               >
                 <span class="gate-icon">
-                  <svg v-if="check.status === 'PASSED'" viewBox="0 0 20 20" aria-hidden="true">
-                    <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                  <svg v-else-if="check.status === 'FAILED'" viewBox="0 0 20 20" aria-hidden="true">
-                    <path d="m6 6 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                  </svg>
-                  <svg v-else viewBox="0 0 20 20" aria-hidden="true">
-                    <path d="M10 6v4m0 3h.01M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-                  </svg>
+                  <el-icon><component :is="gateIcon(check.status)" /></el-icon>
                 </span>
                 <span class="gate-copy">
                   <strong>{{ check.label }}</strong>
                   <span>{{ check.description }}</span>
                 </span>
-                <span class="gate-state">{{ gateLabel(check.status) }}</span>
-                <span v-if="check.issues.length" class="gate-count">{{ check.issues.length }}</span>
+                <el-tag size="small" :type="gateTag(check.status)" effect="plain" round>
+                  {{ gateLabel(check.status) }}
+                </el-tag>
+                <el-badge v-if="check.issues.length" :value="check.issues.length" type="warning" />
               </button>
               <div v-if="openGateKey === check.key && check.issues.length" class="gate-issues">
                 <p v-for="issue in check.issues" :key="`${issue.code}-${issue.location}`">
-                  <span class="badge" :class="severityClass(issue.severity)">{{ issue.code }}</span>
+                  <el-tag size="small" :type="severityTag(issue.severity)" effect="plain">
+                    {{ issue.code }}
+                  </el-tag>
                   <span>{{ issue.message }}</span>
                   <code v-if="issue.location">{{ issue.location }}</code>
                 </p>
@@ -1030,7 +1162,7 @@ onBeforeUnmount(() => {
           <div v-if="unmatchedGateIssues.length" class="unmatched-issues">
             <p class="unmatched-title">其他门禁提示 · {{ unmatchedGateIssues.length }}</p>
             <p v-for="issue in unmatchedGateIssues" :key="issue.code">
-              <span class="badge badge-slate">{{ issue.code }}</span>
+              <el-tag size="small" type="info" effect="plain">{{ issue.code }}</el-tag>
               {{ issue.message }}
             </p>
           </div>
@@ -1042,20 +1174,21 @@ onBeforeUnmount(() => {
                 · AST <code>{{ gateReport.ast_digest.slice(0, 10) }}…</code>
               </template>
             </span>
-            <button
+            <el-button
               v-if="gateReport && !gateReport.passed && gateReport.can_auto_repair"
-              type="button"
-              class="btn btn-sm"
-              :disabled="isResuming || !canOperate"
+              size="small"
+              :loading="isResuming"
+              :disabled="!canOperate"
               @click="runAutoRepair"
             >
               {{ isResuming ? '修复中…' : '请求自动修复' }}
-            </button>
+            </el-button>
           </div>
 
-          <button
-            type="button"
-            class="btn btn-primary freeze-button"
+          <el-button
+            type="primary"
+            class="freeze-button"
+            :loading="isFreezing"
             :disabled="!canFreeze || !canOperate"
             :title="
               canFreeze
@@ -1064,16 +1197,12 @@ onBeforeUnmount(() => {
             "
             @click="runFreeze"
           >
-            <span v-if="isFreezing" class="mini-spinner light" />
-            <svg v-else viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M12 3v18M3 12h18M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-            </svg>
             {{ isFreezing ? '正在冻结…' : '冻结生成不可变版本 (SHA256)' }}
-          </button>
+          </el-button>
 
           <div v-if="freezeResult" class="freeze-result">
-            <div class="freeze-result-head">
-              <span class="badge badge-green">VERSION FROZEN</span>
+            <div class="freeze-result__head">
+              <el-tag size="small" type="success" effect="plain" round>VERSION FROZEN</el-tag>
               <span class="freeze-version">v{{ freezeResult.version_no }}</span>
             </div>
             <p class="fingerprint-label">version_sha256</p>
@@ -1082,13 +1211,9 @@ onBeforeUnmount(() => {
               <span>ledger seq <strong>#{{ freezeResult.ledger_seq_no }}</strong></span>
               <span>ledger hash <code>{{ freezeResult.ledger_hash.slice(0, 12) }}…</code></span>
             </div>
-            <button
-              type="button"
-              class="copy-link"
-              @click="copyText(freezeResult.version_sha256, 'sha')"
-            >
+            <el-button size="small" link type="primary" @click="copyText(freezeResult.version_sha256, 'sha')">
               {{ copiedKey === 'sha' ? '已复制 SHA256' : '复制完整指纹' }}
-            </button>
+            </el-button>
           </div>
 
           <div v-else-if="frozenVersionSha" class="freeze-preview">
@@ -1097,297 +1222,208 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else class="freeze-placeholder">
-            <span class="lock-glyph">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M6 9V7a4 4 0 0 1 8 0v2m-9 0h10v7H5V9Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-              </svg>
-            </span>
+            <span class="lock-glyph"><el-icon><Lock /></el-icon></span>
             <p>门禁全部 PASSED 后，冻结为不可变 PipelineVersion 并写入证据账本。</p>
           </div>
 
-          <button
-            type="button"
-            class="btn prepare-button"
+          <el-button
+            class="prepare-button"
+            :loading="isPreparing"
             :disabled="!canPrepare || !canOperate"
-            :title="
-              canPrepare
-                ? '提交 Prepare 审批申请，进入四眼审批'
-                : '请先冻结不可变版本'
-            "
+            :title="canPrepare ? '提交 Prepare 审批申请，进入四眼审批' : '请先冻结不可变版本'"
             @click="runPrepare"
           >
-            <span v-if="isPreparing" class="mini-spinner" />
             {{ isPreparing ? '提交中…' : '提交 Prepare 审批申请' }}
-          </button>
+          </el-button>
 
           <div v-if="preparation" class="prepare-result">
-            <span class="badge badge-amber">FROZEN_PENDING_APPROVAL</span>
+            <el-tag size="small" type="warning" effect="plain" round>FROZEN_PENDING_APPROVAL</el-tag>
             <p>
               准备单 <code>{{ preparation.id.slice(0, 8) }}…</code> 已生成，风险等级
               <strong>{{ preparation.pdp_risk_level }}</strong>。
             </p>
-            <RouterLink :to="prepareLink" class="prepare-link">
-              前往审批控制台 →
-            </RouterLink>
+            <RouterLink :to="prepareLink" class="prepare-link">前往审批控制台 →</RouterLink>
           </div>
 
           <p v-else-if="freezeResult" class="prepare-hint">
             版本已冻结，可提交 Prepare 生成准备单并进入四眼审批。
           </p>
-        </section>
+        </el-card>
 
-        <section class="card safety-card">
-          <header>
-            <span class="safety-icon">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M10 2.5 17 6v4.5c0 4-2.8 6.7-7 8-4.2-1.3-7-4-7-8V6l7-3.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-                <path d="m7 10 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
+        <el-card shadow="never" class="schedule-card">
+          <template #header>
+            <div class="panel-head">
+              <div>
+                <p class="panel-kicker">04 · Schedule</p>
+                <h3>调度策略</h3>
+              </div>
+              <el-tag size="small" :type="schedules.length ? 'success' : 'info'" effect="plain" round>
+                {{ schedules.length ? (schedules[0].enabled ? '已启用' : '已停用') : '未配置' }}
+              </el-tag>
+            </div>
+          </template>
+
+          <el-form label-position="top" class="schedule-form">
+            <el-form-item label="Cron 表达式">
+              <el-input v-model="scheduleForm.cron_expression" placeholder="0 2 * * *" />
+            </el-form-item>
+            <el-form-item label="时区">
+              <el-select v-model="scheduleForm.timezone" style="width: 100%">
+                <el-option label="Asia/Shanghai" value="Asia/Shanghai" />
+                <el-option label="UTC" value="UTC" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="启用">
+              <el-switch v-model="scheduleForm.enabled" />
+            </el-form-item>
+          </el-form>
+
+          <div class="schedule-actions">
+            <el-button type="primary" :loading="scheduleBusy" :disabled="!pipeline" @click="saveSchedule">
+              保存调度策略
+            </el-button>
+            <el-button
+              v-if="schedules.length"
+              text
+              type="danger"
+              @click="deleteSchedule(schedules[0])"
+            >
+              删除
+            </el-button>
+          </div>
+
+          <div v-if="schedules.length" class="schedule-current">
+            <span>当前策略</span>
+            <code>{{ schedules[0].cron_expression }}</code>
+            <span>{{ schedules[0].timezone }}</span>
+            <el-button
+              size="small"
+              text
+              :loading="scheduleLoading"
+              @click="loadSchedules"
+            >
+              刷新
+            </el-button>
+          </div>
+          <p class="schedule-hint">
+            一期仅持久化调度策略与冻结版本绑定；自动执行需服务账号审批链路启用后生效。
+          </p>
+        </el-card>
+
+        <el-card shadow="never" class="safety-card">
+          <div class="safety-head">
+            <span class="safety-icon"><el-icon><Lock /></el-icon></span>
             <div>
               <strong>冻结即不可变</strong>
               <p>版本指纹覆盖 EtlPlan / HOCON / 质量契约 / 监督预算 / Schema 映射。</p>
             </div>
-          </header>
-          <ul>
-            <li>Canonical JSON SHA256 冻结</li>
-            <li>证据账本链式哈希 + Ed25519</li>
-            <li>Prepare 阶段零外部副作用</li>
-            <li>四眼审批全部在提交后执行</li>
+          </div>
+          <ul class="safety-list">
+            <li><el-icon><CircleCheck /></el-icon> Canonical JSON SHA256 冻结</li>
+            <li><el-icon><CircleCheck /></el-icon> 证据账本链式哈希 + Ed25519</li>
+            <li><el-icon><CircleCheck /></el-icon> Prepare 阶段零外部副作用</li>
+            <li><el-icon><CircleCheck /></el-icon> 四眼审批全部在提交后执行</li>
           </ul>
-        </section>
+        </el-card>
       </aside>
     </div>
   </div>
 </template>
 
 <style scoped>
-.studio-page {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.studio-hero {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 22px;
-  padding: 20px 22px;
-  background: linear-gradient(120deg, #ffffff 0%, #fbfbff 55%, #f4f5ff 100%);
-}
-
-.hero-copy {
-  max-width: 900px;
-}
-
-.studio-hero h2 {
-  margin: 0 0 5px;
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
-}
-
-.hero-sub {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.65;
-  color: var(--slate-600);
-}
-
-.hero-chips {
+.hero-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 10px;
-}
-
-.hero-actions {
-  display: flex;
   gap: 8px;
-  flex: none;
-  padding-top: 4px;
+  margin-top: 12px;
 }
 
 .scenario-strip {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 13px;
-  border: 1px solid #c7d2fe;
-  border-radius: 11px;
-  background: linear-gradient(120deg, #eef2ff, #f5f3ff);
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border: 1px solid #dbe4ff;
+  border-radius: 12px;
+  background: #f8faff;
 }
 
-.scenario-strip > div {
-  flex: 1;
+.scenario-strip div {
   min-width: 0;
+  flex: 1;
 }
 
 .scenario-strip strong {
-  font-size: 11.5px;
-  color: var(--ink-900);
+  font-size: 13px;
+  color: var(--app-text-strong);
 }
 
 .scenario-strip p {
-  margin: 1px 0 0;
-  font-size: 10px;
-  color: var(--slate-600);
-}
-
-.scenario-tag {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  color: #fff;
-  background: var(--brand);
-  padding: 3px 7px;
-  border-radius: 5px;
-}
-
-.scenario-use {
-  border: 1px solid #c7d2fe;
-  border-radius: 7px;
-  background: #fff;
-  color: var(--brand-600);
-  font-size: 10px;
-  font-weight: 700;
-  padding: 4px 9px;
-  cursor: pointer;
-  white-space: nowrap;
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .studio-workspace {
   display: grid;
-  grid-template-columns: 330px minmax(0, 1fr) 358px;
-  gap: 12px;
+  grid-template-columns: minmax(300px, 340px) minmax(0, 1fr) minmax(300px, 360px);
+  gap: 14px;
   align-items: start;
 }
 
 .studio-col {
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
-
-.panel-card {
-  padding: 14px 15px;
+  gap: 14px;
 }
 
 .panel-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 11px;
+  gap: 10px;
 }
 
 .panel-kicker {
   margin: 0 0 2px;
-  font-size: 8.5px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.1px;
   text-transform: uppercase;
-  color: var(--brand);
+  color: #94a3b8;
 }
 
 .panel-head h3 {
   margin: 0;
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
-.compact-head {
-  margin-bottom: 9px;
+.pipeline-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.studio-form :deep(.el-form-item) {
+  margin-bottom: 14px;
 }
 
 .source-grid {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 9px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 10px;
 }
 
-.field {
-  margin-bottom: 9px;
-}
-
-.field:last-child {
-  margin-bottom: 0;
-}
-
-.generate-button {
-  width: 100%;
-  margin-top: 2px;
-}
-
-.mini-spinner {
-  width: 11px;
-  height: 11px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: studio-spin 0.8s linear infinite;
-  flex: none;
-}
-
-.mini-spinner.light {
-  border-color: rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
-}
-
-.preset-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin: 4px 0 10px;
-}
-
-.preset-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 8px 9px;
-  border: 1px solid var(--slate-200);
-  border-radius: 9px;
-  background: var(--slate-50);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease;
-}
-
-.preset-card:hover,
-.preset-card.active {
-  border-color: #c7d2fe;
-  background: #f8f9ff;
-}
-
-.preset-card strong {
-  font-size: 10px;
-  color: var(--ink-800);
-}
-
-.preset-card > span:last-child {
-  font-size: 8.5px;
-  line-height: 1.4;
-  color: var(--slate-500);
-}
-
-.preset-tag {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 800;
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-radius: 3px;
-  padding: 0 4px;
+.field-hint {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--app-text-muted);
 }
 
 .requirement-foot {
@@ -1395,30 +1431,102 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
   margin-top: 4px;
-  font-size: 8.5px;
-  color: var(--slate-400);
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.requirement-foot span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.requirement-foot span:last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 11px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease;
+}
+
+.preset-card:hover {
+  border-color: #bcd0fb;
+  background: #fbfdff;
+}
+
+.preset-card.active {
+  border-color: #1d4ed8;
+  background: #f5f8ff;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.08);
+}
+
+.preset-tag {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  color: #1d4ed8;
+}
+
+.preset-card strong {
+  font-size: 11.5px;
+  color: var(--app-text-strong);
+}
+
+.preset-card > span:last-child {
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--app-text-muted);
+}
+
+.generate-button,
+.freeze-button,
+.prepare-button {
+  width: 100%;
+}
+
+.generate-button {
+  margin-bottom: 16px;
 }
 
 .stage-block {
-  margin-top: 13px;
-  padding-top: 11px;
-  border-top: 1px dashed var(--slate-200);
+  padding-top: 12px;
+  border-top: 1px solid #eef2f7;
 }
 
 .stage-title {
-  margin: 0 0 7px;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--slate-500);
+  margin: 0 0 8px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--app-text-muted);
 }
 
 .stage-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 6px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1427,893 +1535,425 @@ onBeforeUnmount(() => {
 .stage-item {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 7px;
-  border-radius: 7px;
-  background: var(--slate-50);
-  border: 1px solid transparent;
-}
-
-.stage-item.stage-active {
-  border-color: #c7d2fe;
-  background: #f8f9ff;
-}
-
-.stage-item.stage-done {
-  background: #f0fdf4;
-}
-
-.stage-item.stage-failed {
-  background: #fef2f2;
+  gap: 9px;
+  padding: 7px 9px;
+  border: 1px solid #eef2f7;
+  border-radius: 8px;
+  background: #fbfdff;
 }
 
 .stage-index {
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
-  flex: none;
-  border-radius: 5px;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 800;
-  color: var(--slate-500);
-  background: #fff;
-  border: 1px solid var(--slate-200);
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: 10px;
+  font-weight: 700;
 }
 
-.stage-active .stage-index {
-  color: var(--brand-600);
-  border-color: #c7d2fe;
-}
-
-.stage-done .stage-index {
+.stage-index.is-done {
+  background: #dcfce7;
   color: #15803d;
-  border-color: #bbf7d0;
 }
 
-.stage-failed .stage-index {
+.stage-index.is-active {
+  background: #dbe4ff;
+  color: #1d4ed8;
+}
+
+.stage-index.is-failed {
+  background: #fee2e2;
   color: #b91c1c;
-  border-color: #fecaca;
 }
 
 .stage-copy {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  line-height: 1.25;
+  flex: 1;
+  line-height: 1.3;
 }
 
 .stage-copy strong {
-  font-size: 9.5px;
-  color: var(--ink-800);
+  font-size: 11.5px;
+  color: var(--app-text-strong);
 }
 
 .stage-copy span {
-  overflow: hidden;
-  font-size: 8px;
-  color: var(--slate-500);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.stage-state {
-  margin-left: auto;
-  font-size: 7.5px;
-  font-weight: 700;
-  color: var(--slate-400);
-  white-space: nowrap;
-}
-
-.stage-active .stage-state {
-  color: var(--brand-600);
-}
-
-.stage-done .stage-state {
-  color: #15803d;
-}
-
-.stage-failed .stage-state {
-  color: #b91c1c;
-}
-
-/* ------------------------------------------------------------------ clarify */
-.clarify-card {
-  padding: 14px 15px;
-  border-color: #fde68a;
-  background: linear-gradient(160deg, #fffdf6, #fffaf0);
-}
-
-.clarify-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.clarify-icon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  flex: none;
-  border-radius: 8px;
-  background: #fef3c7;
-  color: #b45309;
-}
-
-.clarify-icon svg {
-  width: 15px;
-  height: 15px;
-}
-
-.clarify-head > div {
-  min-width: 0;
-  flex: 1;
-}
-
-.clarify-head h3 {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 10px;
+  color: var(--app-text-muted);
 }
 
 .clarify-sub {
-  margin: 2px 0 0;
-  font-size: 9.5px;
-  line-height: 1.45;
-  color: var(--slate-500);
+  margin: 0 0 12px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--app-text-muted);
 }
 
-.clarify-question {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 9px;
-}
-
-.clarify-question > label {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--slate-600);
-}
-
-.required {
-  color: var(--red);
-}
-
-.confirm-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 8px;
-  border: 1px solid var(--slate-200);
-  border-radius: 8px;
-  background: #fff;
-  font-size: 10px;
-  color: var(--slate-600);
-  cursor: pointer;
-  text-align: left;
-}
-
-.confirm-track {
-  position: relative;
-  width: 26px;
-  height: 14px;
-  border-radius: 999px;
-  background: var(--slate-300);
-  transition: background 0.15s ease;
-}
-
-.confirm-knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.15s ease;
-}
-
-.confirm-toggle.on .confirm-track {
-  background: var(--brand);
-}
-
-.confirm-toggle.on .confirm-knob {
-  transform: translateX(12px);
+.clarify-form :deep(.el-form-item) {
+  margin-bottom: 14px;
 }
 
 .suggestion-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px;
-}
-
-.suggestion-chip {
-  border: 1px solid var(--slate-200);
-  border-radius: 999px;
-  background: #fff;
-  color: var(--slate-600);
-  font-size: 8.5px;
-  padding: 2px 6px;
-  cursor: pointer;
-}
-
-.suggestion-chip:hover {
-  border-color: #c7d2fe;
-  color: var(--brand-600);
-  background: var(--brand-soft);
+  gap: 6px;
+  margin-top: 6px;
 }
 
 .clarify-gate-issue {
   display: flex;
   align-items: flex-start;
-  gap: 5px;
-  margin-bottom: 5px;
-  font-size: 9px;
-  color: #b45309;
+  gap: 8px;
+  padding: 8px 0;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
+  border-top: 1px dashed #eef2f7;
+}
+
+.field-error {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #dc2626;
 }
 
 .clarify-actions {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-
-.clarify-actions .btn {
-  flex: 1;
-}
-
-/* ----------------------------------------------------------------- dag/tabs */
-.dag-card {
-  padding: 13px 14px;
-}
-
-.review-card {
-  overflow: hidden;
-}
-
-.review-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--border);
-  background: linear-gradient(120deg, #fff, #fbfcff);
   flex-wrap: wrap;
 }
 
-.review-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-wrap: wrap;
+.dag-card :deep(.el-card__body) {
+  padding: 0;
 }
 
-.review-tabs button {
+.review-card :deep(.el-card__body) {
+  padding: 6px 18px 18px;
+}
+
+.review-tabs :deep(.el-tabs__header) {
+  margin-bottom: 14px;
+}
+
+.review-tabs :deep(.el-tabs__item) {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--slate-500);
-  font-size: 10px;
-  font-weight: 700;
-  padding: 5px 8px;
-  cursor: pointer;
+  gap: 6px;
 }
 
-.review-tabs button:hover {
-  background: var(--slate-100);
-}
-
-.review-tabs button.active {
-  background: var(--brand-soft);
-  border-color: #c7d2fe;
-  color: var(--brand-600);
-}
-
-.review-tabs button span {
-  font-size: 8px;
-  background: #fff;
-  border-radius: 999px;
-  padding: 0 4px;
-  color: var(--slate-500);
-}
-
-.review-tabs button.active span {
-  color: var(--brand-600);
-}
-
-.review-label {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  color: var(--slate-400);
-}
-
-.tab-body {
-  padding: 12px 13px 14px;
-  min-height: 260px;
-}
-
-.plan-summary {
+.plan-summary,
+.hocon-summary,
+.diff-metrics {
   display: flex;
-  align-items: center;
-  gap: 5px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-
-.plan-chip {
-  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 7px;
-  border: 1px solid var(--slate-200);
-  border-radius: 6px;
-  background: var(--slate-50);
-  font-size: 9px;
-  color: var(--slate-500);
+  gap: 8px;
+  margin-bottom: 10px;
 }
 
-.plan-chip strong {
-  color: var(--ink-800);
-  font-weight: 700;
-}
-
-.copy-link {
-  margin-left: auto;
-  border: none;
-  background: transparent;
-  color: var(--brand-600);
-  font-size: 9px;
-  font-weight: 700;
-  cursor: pointer;
-  padding: 2px 4px;
-}
-
-.copy-link:hover {
-  text-decoration: underline;
+.hocon-note {
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .json-view {
-  max-height: 420px;
+  max-height: 400px;
   margin: 0;
+  padding: 14px 16px;
   overflow: auto;
-  padding: 11px 13px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: #fbfcff;
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  line-height: 1.6;
-  color: #334155;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
+  background: #fbfdff;
+  color: #1e293b;
+  font-size: 11.5px;
+  line-height: 1.65;
 }
 
 .table-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 8px;
-  font-size: 9px;
-  color: var(--slate-500);
-}
-
-.table-summary code {
-  font-size: 9px;
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-radius: 3px;
-  padding: 0 3px;
-}
-
-.hocon-summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 7px;
-}
-
-.hocon-note {
-  font-size: 8.5px;
-  color: var(--slate-500);
-}
-
-.hocon-note code {
-  font-size: 8.5px;
-  color: #b45309;
-  background: #fef3c7;
-  border-radius: 3px;
-  padding: 0 3px;
+  gap: 8px 18px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .mapping-summary {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  margin-bottom: 9px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .mapping-stat {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--slate-50);
+  padding: 10px 12px;
+  border: 1px solid #eef2f7;
+  border-radius: 9px;
+  background: #fbfdff;
 }
 
 .mapping-stat span {
-  font-size: 8px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--slate-400);
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .mapping-stat strong {
-  overflow: hidden;
-  font-size: 9.5px;
-  color: var(--ink-800);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--app-text-strong);
+  word-break: break-all;
 }
 
-.mapping-table-wrap {
-  max-height: 370px;
-}
-
-.mapping-table td {
-  white-space: nowrap;
-}
-
-.column-code {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  color: var(--ink-700);
-  background: var(--slate-50);
-  border: 1px solid var(--slate-200);
-  border-radius: 4px;
-  padding: 1px 4px;
-}
-
-.column-code.target {
-  color: var(--brand-600);
-  background: var(--brand-soft);
-  border-color: #dbe2ff;
-}
-
-.cast-chip {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  color: var(--slate-500);
+.target-code {
+  color: #1d4ed8;
 }
 
 .mapping-foot {
-  margin: 8px 0 0;
-  font-size: 8.5px;
-  line-height: 1.5;
-  color: var(--slate-500);
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.mapping-foot code {
-  font-size: 8.5px;
-  color: var(--brand-600);
-}
-
-/* -------------------------------------------------------------------- diff */
 .diff-toolbar {
   display: flex;
   align-items: flex-end;
-  gap: 7px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 9px;
+  margin-bottom: 12px;
 }
 
 .diff-select {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  flex: 1 1 170px;
+  gap: 4px;
+  width: 240px;
 }
 
 .diff-select label {
-  font-size: 8.5px;
-  font-weight: 700;
-  color: var(--slate-500);
-}
-
-.diff-select .select {
-  padding: 5px 7px;
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--app-text-muted);
 }
 
 .diff-arrow {
   padding-bottom: 7px;
-  color: var(--slate-400);
-  font-size: 12px;
-}
-
-.diff-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 8px;
-}
-
-.diff-metric {
-  font-size: 8.5px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
-}
-
-.diff-metric.added {
-  color: #15803d;
-  background: #dcfce7;
-}
-
-.diff-metric.removed {
-  color: #b91c1c;
-  background: #fee2e2;
-}
-
-.diff-metric.changed {
-  color: #b45309;
-  background: #fef3c7;
-}
-
-.diff-metric.quality {
-  color: #4338ca;
-  background: var(--brand-soft);
+  color: #94a3b8;
 }
 
 .diff-loading {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 22px;
-  justify-content: center;
-  font-size: 10px;
-  color: var(--slate-500);
+  padding: 8px 0;
 }
 
-/* ----------------------------------------------------------------- gate */
-.gate-card {
-  padding: 14px 15px;
-}
-
-.gate-banner {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-}
-
-.gate-banner-passed {
-  color: #15803d;
-  background: #dcfce7;
-}
-
-.gate-banner-failed {
-  color: #b91c1c;
-  background: #fee2e2;
-}
-
-.gate-banner-pending {
-  color: var(--slate-500);
-  background: var(--slate-100);
+.inline-empty-text {
+  margin: 0 0 12px;
+  max-width: 46ch;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .gate-grid {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 7px;
 }
 
 .gate-item {
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 1px solid #eef2f7;
+  border-radius: 9px;
   overflow: hidden;
+  background: #fff;
 }
 
-.gate-item.gate-passed {
-  background: #f0fdf4;
+.gate-item.is-failed {
+  border-color: #fecaca;
+  background: #fffafa;
 }
 
-.gate-item.gate-failed {
-  background: #fef2f2;
-}
-
-.gate-item.gate-warning {
-  background: #fffbeb;
-}
-
-.gate-item.gate-pending {
-  background: var(--slate-50);
+.gate-item.is-warning {
+  border-color: #fde68a;
+  background: #fffdf5;
 }
 
 .gate-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 9px 10px;
   border: none;
   background: transparent;
-  cursor: pointer;
   text-align: left;
+  cursor: pointer;
 }
 
 .gate-icon {
   display: grid;
   place-items: center;
-  width: 17px;
-  height: 17px;
-  flex: none;
-  border-radius: 50%;
-  background: #fff;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.is-passed .gate-icon {
+  background: #dcfce7;
   color: #15803d;
 }
 
-.gate-failed .gate-icon {
+.is-failed .gate-icon {
+  background: #fee2e2;
   color: #b91c1c;
 }
 
-.gate-warning .gate-icon {
+.is-warning .gate-icon {
+  background: #fef3c7;
   color: #b45309;
-}
-
-.gate-pending .gate-icon {
-  color: var(--slate-400);
-}
-
-.gate-icon svg {
-  width: 11px;
-  height: 11px;
 }
 
 .gate-copy {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  line-height: 1.25;
+  flex: 1;
+  line-height: 1.3;
 }
 
 .gate-copy strong {
-  font-size: 9.5px;
-  color: var(--ink-800);
+  font-size: 11.5px;
+  color: var(--app-text-strong);
 }
 
 .gate-copy span {
-  overflow: hidden;
-  font-size: 7.8px;
-  color: var(--slate-500);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.gate-state {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 700;
-  color: var(--slate-400);
-}
-
-.gate-passed .gate-state {
-  color: #15803d;
-}
-
-.gate-failed .gate-state {
-  color: #b91c1c;
-}
-
-.gate-warning .gate-state {
-  color: #b45309;
-}
-
-.gate-count {
-  display: inline-grid;
-  place-items: center;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 3px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.08);
-  font-size: 7.5px;
-  font-weight: 800;
-  color: var(--slate-600);
+  font-size: 10px;
+  color: var(--app-text-muted);
 }
 
 .gate-issues {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 0 8px 7px 31px;
+  padding: 4px 10px 9px 43px;
+  border-top: 1px dashed #eef2f7;
 }
 
 .gate-issues p {
   display: flex;
+  align-items: flex-start;
+  gap: 6px;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  margin: 0;
-  font-size: 8px;
-  line-height: 1.45;
-  color: var(--slate-600);
-}
-
-.gate-issues code {
-  font-size: 7.5px;
-  color: var(--slate-400);
-}
-
-.severity-p0,
-.severity-error {
-  background: #fee2e2 !important;
-  color: #b91c1c !important;
-}
-
-.severity-warn {
-  background: #fef3c7 !important;
-  color: #b45309 !important;
+  margin: 6px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--app-text-muted);
 }
 
 .unmatched-issues {
-  margin-top: 7px;
-  padding: 7px 8px;
-  border: 1px dashed var(--slate-200);
-  border-radius: 7px;
-  background: var(--slate-50);
+  margin-top: 10px;
+  padding: 9px 10px;
+  border: 1px dashed #e2e8f0;
+  border-radius: 8px;
 }
 
 .unmatched-title {
-  margin: 0 0 3px;
-  font-size: 8px;
-  font-weight: 800;
-  color: var(--slate-500);
+  margin: 0 0 6px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--app-text-muted);
 }
 
 .unmatched-issues p {
   display: flex;
-  align-items: flex-start;
-  gap: 4px;
-  margin: 2px 0 0;
-  font-size: 8px;
-  line-height: 1.4;
-  color: var(--slate-600);
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .gate-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--slate-200);
+  margin: 12px 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.gate-issue-total {
-  font-size: 8px;
-  color: var(--slate-400);
-}
-
-.gate-issue-total code {
-  font-size: 8px;
-  color: var(--slate-500);
-}
-
-.freeze-button,
-.prepare-button {
-  width: 100%;
-  margin-top: 9px;
-}
-
-.freeze-button svg {
-  width: 13px;
-  height: 13px;
+.freeze-button {
+  margin-bottom: 12px;
 }
 
 .freeze-result {
-  margin-top: 10px;
-  padding: 10px;
+  padding: 12px;
   border: 1px solid #bbf7d0;
-  border-radius: 9px;
-  background: linear-gradient(160deg, #f0fdf4, #f7fefb);
+  border-radius: 10px;
+  background: #f6fef9;
 }
 
-.freeze-result-head {
+.freeze-result__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .freeze-version {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 800;
-  color: #15803d;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--app-text-strong);
 }
 
 .fingerprint-label {
-  margin: 7px 0 3px;
-  font-size: 8px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--slate-400);
+  margin: 8px 0 3px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.6px;
+  color: var(--app-text-muted);
 }
 
 .fingerprint {
   display: block;
-  padding: 5px 7px;
-  border: 1px solid #bbf7d0;
+  padding: 6px 8px;
   border-radius: 6px;
   background: #fff;
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  line-height: 1.5;
-  color: #115e59;
+  border: 1px solid #e2e8f0;
+  color: #334155;
+  font-size: 10.5px;
   word-break: break-all;
 }
 
 .freeze-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 5px;
-  font-size: 8px;
-  color: var(--slate-500);
-}
-
-.freeze-meta code {
-  font-size: 8px;
-  color: var(--slate-600);
-}
-
-.freeze-result .copy-link {
-  margin: 5px 0 0;
-  padding: 0;
-  font-size: 8.5px;
+  gap: 6px 14px;
+  margin: 8px 0;
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .freeze-preview {
-  margin-top: 9px;
-  padding: 8px 9px;
-  border: 1px solid var(--slate-200);
-  border-radius: 8px;
-  background: var(--slate-50);
+  margin-bottom: 12px;
 }
 
 .freeze-placeholder {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  margin-top: 9px;
-  padding: 8px 9px;
-  border: 1px dashed var(--slate-200);
-  border-radius: 8px;
-  background: var(--slate-50);
-}
-
-.freeze-placeholder p {
-  margin: 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-500);
+  padding: 10px;
+  margin-bottom: 12px;
+  border: 1px dashed #e2e8f0;
+  border-radius: 9px;
+  background: #fbfdff;
 }
 
 .lock-glyph {
@@ -2321,239 +1961,165 @@ onBeforeUnmount(() => {
   place-items: center;
   width: 24px;
   height: 24px;
-  flex: none;
-  border-radius: 7px;
-  background: #fff;
-  color: var(--slate-400);
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #64748b;
 }
 
-.lock-glyph svg {
-  width: 13px;
-  height: 13px;
+.freeze-placeholder p {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .prepare-result {
-  margin-top: 9px;
-  padding: 9px;
+  margin-top: 12px;
+  padding: 11px 12px;
   border: 1px solid #fde68a;
-  border-radius: 8px;
-  background: #fffbeb;
+  border-radius: 9px;
+  background: #fffdf5;
 }
 
 .prepare-result p {
-  margin: 4px 0 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: #92400e;
-}
-
-.prepare-result code {
-  font-size: 8.5px;
+  margin: 6px 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .prepare-link {
-  display: inline-block;
-  margin-top: 4px;
-  font-size: 8.5px;
-  font-weight: 700;
-  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
 }
 
 .prepare-hint {
-  margin: 6px 0 0;
-  font-size: 8.5px;
-  color: var(--slate-400);
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.safety-card {
-  padding: 13px 14px;
-  background: linear-gradient(160deg, #f8faff, #f3f5ff);
-  border-color: #dbe2ff;
+.schedule-form :deep(.el-form-item) {
+  margin-bottom: 10px;
 }
 
-.safety-card header {
+.schedule-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.schedule-current {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 11px;
+  color: var(--app-text-muted);
+}
+
+.schedule-current code {
+  color: var(--app-text-strong);
+}
+
+.schedule-hint {
+  margin: 10px 0 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: #94a3b8;
+}
+
+.safety-head {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
+  gap: 9px;
 }
 
 .safety-icon {
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: none;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
   border-radius: 8px;
-  background: #fff;
+  background: #effbf6;
   color: #0f766e;
 }
 
-.safety-icon svg {
-  width: 14px;
-  height: 14px;
+.safety-head strong {
+  font-size: 12.5px;
+  color: var(--app-text-strong);
 }
 
-.safety-card strong {
-  font-size: 10px;
-  color: var(--ink-800);
-}
-
-.safety-card p {
+.safety-head p {
   margin: 2px 0 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-500);
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--app-text-muted);
 }
 
-.safety-card ul {
-  display: grid;
-  gap: 3px;
-  margin: 8px 0 0;
+.safety-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 0;
   padding: 0;
   list-style: none;
 }
 
-.safety-card li {
-  position: relative;
-  padding-left: 9px;
-  font-size: 8.5px;
-  color: var(--slate-600);
-}
-
-.safety-card li::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 5px;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: #6366f1;
-}
-
-/* ------------------------------------------------------------------ misc */
-.tab-empty {
+.safety-list li {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-height: 230px;
-  padding: 20px;
-  text-align: center;
-  color: var(--slate-500);
+  gap: 6px;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.tab-empty strong {
-  font-size: 11.5px;
-  color: var(--ink-800);
+.safety-list .el-icon {
+  color: #16a34a;
 }
 
-.tab-empty p {
-  max-width: 44ch;
-  margin: 0;
-  font-size: 9.5px;
-  line-height: 1.55;
-}
-
-.tab-empty-glyph {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--brand-soft);
-  color: var(--brand-600);
-}
-
-.tab-empty-glyph svg {
-  width: 20px;
-  height: 20px;
-}
-
-.small-empty {
-  min-height: 150px;
-}
-
-.inline-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  margin-bottom: 9px;
-  padding: 8px 9px;
-  border: 1px dashed var(--slate-200);
-  border-radius: 8px;
-  background: var(--slate-50);
-}
-
-.inline-empty strong {
-  font-size: 9.5px;
-  color: var(--ink-800);
-}
-
-.inline-empty p {
-  margin: 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-500);
-}
-
-.alert.compact {
-  padding: 7px 9px;
-  font-size: 9.5px;
-  margin-bottom: 8px;
-}
-
-.muted {
-  color: var(--slate-300);
-}
-
-@keyframes studio-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (max-width: 1420px) {
+@media (max-width: 1500px) {
   .studio-workspace {
-    grid-template-columns: 310px minmax(0, 1fr) 330px;
-  }
-}
-
-@media (max-width: 1360px) {
-  .studio-workspace {
-    grid-template-columns: 320px minmax(0, 1fr);
+    grid-template-columns: minmax(280px, 320px) minmax(0, 1fr);
   }
 
-  .right-col {
+  .studio-col--right {
     grid-column: span 2;
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 900px) {
-  .studio-workspace,
-  .right-col {
+@media (max-width: 1100px) {
+  .studio-workspace {
     grid-template-columns: 1fr;
   }
 
-  .right-col {
+  .studio-col--right {
     grid-column: span 1;
-  }
-
-  .studio-hero {
-    flex-direction: column;
-    gap: 12px;
+    grid-template-columns: 1fr;
   }
 
   .mapping-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
 
-  .preset-grid {
+@media (max-width: 720px) {
+  .source-grid,
+  .preset-grid,
+  .mapping-summary {
     grid-template-columns: 1fr;
+  }
+
+  .diff-select {
+    width: 100%;
   }
 }
 </style>

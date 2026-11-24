@@ -30,11 +30,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 from pyhocon import ConfigFactory
+from sqlglot import exp, parse_one
 
 from app.core.crypto_canonical import compute_sha256_hex
 from app.models.enums import DataSourceTypeEnum
@@ -61,6 +63,7 @@ __all__ = [
     "TARGET_CREDENTIAL_PLACEHOLDER",
     "compile_etl_plan_to_seatunnel_hocon",
     "iter_hocon_plugin_blocks",
+    "negate_sql_predicate",
     "parse_hocon_template",
 ]
 
@@ -644,13 +647,87 @@ def _sql_string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+_SEATUNNEL_CAST_FAMILIES: Final[dict[str, str]] = {
+    "character varying": "STRING",
+    "character": "STRING",
+    "varchar": "STRING",
+    "varchar2": "STRING",
+    "nvarchar": "STRING",
+    "char": "STRING",
+    "nchar": "STRING",
+    "text": "STRING",
+    "tinytext": "STRING",
+    "mediumtext": "STRING",
+    "longtext": "STRING",
+    "string": "STRING",
+    "bigint": "BIGINT",
+    "int8": "BIGINT",
+    "integer": "INT",
+    "int": "INT",
+    "int4": "INT",
+    "mediumint": "INT",
+    "smallint": "SMALLINT",
+    "int2": "SMALLINT",
+    "tinyint": "TINYINT",
+    "int1": "TINYINT",
+    "decimal": "DECIMAL",
+    "numeric": "DECIMAL",
+    "number": "DECIMAL",
+    "double": "DOUBLE",
+    "double precision": "DOUBLE",
+    "float8": "DOUBLE",
+    "real": "FLOAT",
+    "float": "FLOAT",
+    "float4": "FLOAT",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "timestamp": "TIMESTAMP",
+    "timestamp with time zone": "TIMESTAMP_TZ",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamptz": "TIMESTAMP_TZ",
+    "datetime": "TIMESTAMP",
+    "date": "DATE",
+    "time": "TIME",
+    "bytea": "BYTES",
+    "blob": "BYTES",
+    "binary": "BYTES",
+    "varbinary": "BYTES",
+    "bytes": "BYTES",
+}
+_CAST_TYPE_WITH_PARAMS_RE = re.compile(
+    r"^(?P<base>[A-Za-z][A-Za-z0-9_ ]*?)\s*(?P<params>\(\s*\d+(?:\s*,\s*\d+)?\s*\))?$"
+)
+
+
+def _seatunnel_cast_type(cast_to: str) -> str:
+    """把数据库原始类型名规范化为 SeaTunnel SQL Transform 支持的 CAST 类型。
+
+    PostgreSQL / MySQL 的元数据会返回 ``character varying``、``timestamp with time
+    zone``、``numeric`` 等类型；SeaTunnel 3.1 的 ``CastFunction`` 只接受
+    ``STRING`` / ``INT`` / ``BIGINT`` / ``DECIMAL`` / ``TIMESTAMP`` 等族名，
+    直接下发会导致 ``COMMON-05 Unsupported CAST`` 提交失败。
+    """
+    normalized = " ".join(cast_to.strip().lower().split())
+    match = _CAST_TYPE_WITH_PARAMS_RE.fullmatch(normalized)
+    if match is None:
+        return cast_to
+    base = match.group("base").strip()
+    params = (match.group("params") or "").replace(" ", "")
+    family = _SEATUNNEL_CAST_FAMILIES.get(base)
+    if family is None:
+        return cast_to
+    if family == "DECIMAL" and params:
+        return f"DECIMAL{params}"
+    return family
+
+
 def _sql_json_scalar(expression: str, value_kind: JsonValueKind) -> str:
     """把表达式渲染为错误表 ``raw_record_json`` 中的 JSON 标量。
 
     字符串使用 ``CHR(92)/CHR(34)`` 完成 JSON 转义，避免生成任何反斜杠字面量，
     从而不依赖执行引擎的字符串转义策略。
     """
-    as_text = f"CAST({expression} AS VARCHAR)"
+    as_text = f"CAST({expression} AS STRING)"
     if value_kind == "STRING":
         escaped = (
             f"REPLACE(REPLACE({as_text}, CHR(92), CONCAT(CHR(92), CHR(92))), "
@@ -691,16 +768,21 @@ def _mask_expression(transform: PiiTransform, expression: str) -> str:
     )
 
 
-def _render_mapping_expression(mapping: FieldMapping, source_alias: str) -> str:
-    """渲染单列映射表达式：源列 → 脱敏 → 显式 CAST。"""
+def _render_mapping_expression(
+    mapping: FieldMapping,
+    source_alias: str,
+    *,
+    apply_cast: bool = True,
+) -> str:
+    """渲染单列映射表达式：源列 → 脱敏 →（可选）显式 CAST。"""
     base = (
         mapping.expression
         if mapping.expression is not None
         else (f"{source_alias}.{mapping.source_column}")
     )
     expression = _mask_expression(mapping.pii_transform, base)
-    if mapping.cast_to is not None:
-        return f"CAST({expression} AS {mapping.cast_to})"
+    if apply_cast and mapping.cast_to is not None:
+        return f"CAST({expression} AS {_seatunnel_cast_type(mapping.cast_to)})"
     return expression
 
 
@@ -732,7 +814,27 @@ def _required_source_columns(plan: EtlPlan, table: str) -> list[str]:
     return columns
 
 
-def _render_source_query(plan: EtlPlan, table: str) -> str:
+def _source_column_for_target(plan: EtlPlan, target_column: str) -> str | None:
+    mapping = plan.mapping_for_target(target_column)
+    if mapping is None or mapping.expression is not None or mapping.pii_transform != "NONE":
+        return None
+    return mapping.source_column
+
+
+def _can_pushdown_dedup(plan: EtlPlan) -> bool:
+    """单表 + 直接列映射时，把去重下推为源端查询（SeaTunnel Zeta 不支持窗口函数）。"""
+    if plan.dedup_strategy is None or len(plan.source_tables) != 1:
+        return False
+    if _needs_wildcard(plan, plan.source_tables[0]):
+        return False
+    keys = list(plan.dedup_strategy.partition_keys)
+    order_column = plan.dedup_strategy.order_by_column
+    if not keys or not order_column:
+        return False
+    return all(_source_column_for_target(plan, key) for key in [*keys, order_column])
+
+
+def _render_source_query(plan: EtlPlan, table: str, *, dedup_pushed_down: bool = False) -> str:
     if _needs_wildcard(plan, table):
         return f"SELECT *\nFROM {table}"
     columns = _required_source_columns(plan, table)
@@ -742,6 +844,28 @@ def _render_source_query(plan: EtlPlan, table: str) -> str:
             f"源表 {table} 未参与任何字段映射或 Join，禁止无意义全表扫描",
         )
     rendered = ",\n  ".join(columns)
+    if dedup_pushed_down and plan.dedup_strategy is not None:
+        # SeaTunnel 3.1 Zeta SQLTransform 不支持 ROW_NUMBER() 窗口函数；
+        # 单表场景下把去重下推到源端 SQL（MySQL 8 / PostgreSQL 均原生支持）。
+        partition_columns = [
+            _source_column_for_target(plan, key)
+            for key in plan.dedup_strategy.partition_keys
+        ]
+        order_column = _source_column_for_target(plan, plan.dedup_strategy.order_by_column)
+        if all(partition_columns) and order_column:
+            partition = ", ".join(str(column) for column in partition_columns)
+            inner = (
+                f"SELECT\n  {rendered},\n"
+                f"  ROW_NUMBER() OVER (PARTITION BY {partition} "
+                f"ORDER BY {order_column} {plan.dedup_strategy.order_direction}) "
+                f"AS {DEDUP_ROW_NUMBER_COLUMN}\n"
+                f"FROM {table}"
+            )
+            return (
+                f"SELECT\n  {rendered}\n"
+                f"FROM (\n{inner}\n) AS __etl_dedup\n"
+                f"WHERE __etl_dedup.{DEDUP_ROW_NUMBER_COLUMN} = 1"
+            )
     return f"SELECT\n  {rendered}\nFROM {table}"
 
 
@@ -759,14 +883,14 @@ def _render_target_expression(
     return _render_mapping_expression(mapping, alias_by_table[mapping.source_table])
 
 
-def _build_joined_sql(plan: EtlPlan) -> str:
+def _build_joined_sql(plan: EtlPlan, *, dedup_pushed_down: bool = False) -> str:
     alias_by_table = {table: _source_alias(index) for index, table in enumerate(plan.source_tables)}
     select_items = [
-        f"{_render_mapping_expression(mapping, alias_by_table[mapping.source_table])} "
+        f"{_render_mapping_expression(mapping, alias_by_table[mapping.source_table], apply_cast=False)} "  # noqa: E501
         f"AS {mapping.target_column}"
         for mapping in plan.field_mappings
     ]
-    if plan.dedup_strategy is not None:
+    if plan.dedup_strategy is not None and not dedup_pushed_down:
         partition = ", ".join(
             _render_target_expression(plan, key, alias_by_table)
             for key in plan.dedup_strategy.partition_keys
@@ -796,24 +920,106 @@ def _build_joined_sql(plan: EtlPlan) -> str:
     return "\n".join(lines)
 
 
-def _build_valid_sql(plan: EtlPlan, quality: QualityContract) -> str:
+_NEGATED_COMPARISONS: Final[dict[type[exp.Expression], type[exp.Expression]]] = {
+    exp.GTE: exp.LT,
+    exp.GT: exp.LTE,
+    exp.LTE: exp.GT,
+    exp.LT: exp.GTE,
+    exp.EQ: exp.NEQ,
+    exp.NEQ: exp.EQ,
+}
+
+
+def _render_negated_expression(node: exp.Expression) -> str:
+    """把谓词 AST 下推为「违约条件」SQL（不使用 NOT / COALESCE 包裹谓词）。
+
+    SeaTunnel 3.1 Zeta 的 SQL Transform 不支持 ``NOT`` / ``COALESCE(predicate, ...)``，
+    因此错误表分支必须直接生成反向比较（``>=`` -> ``<``）或德摩根展开后的 AND/OR。
+    """
+    if isinstance(node, exp.Paren):
+        return _render_negated_expression(node.this)
+    if isinstance(node, exp.And):
+        return (
+            f"({_render_negated_expression(node.this)}) "
+            f"OR ({_render_negated_expression(node.expression)})"
+        )
+    if isinstance(node, exp.Or):
+        return (
+            f"({_render_negated_expression(node.this)}) "
+            f"AND ({_render_negated_expression(node.expression)})"
+        )
+    if isinstance(node, exp.Not) and isinstance(node.this, exp.Is):
+        return node.this.sql(dialect="mysql")
+    if isinstance(node, exp.Is) and isinstance(node.expression, exp.Null):
+        return f"{node.this.sql(dialect='mysql')} IS NOT NULL"
+    if isinstance(node, exp.In):
+        values = ", ".join(item.sql(dialect="mysql") for item in node.expressions)
+        return f"{node.this.sql(dialect='mysql')} NOT IN ({values})"
+    if isinstance(node, exp.Like):
+        return f"{node.this.sql(dialect='mysql')} NOT LIKE {node.expression.sql(dialect='mysql')}"
+    negated = _NEGATED_COMPARISONS.get(type(node))
+    if negated is not None:
+        operator = {
+            exp.LT: "<",
+            exp.LTE: "<=",
+            exp.GT: ">",
+            exp.GTE: ">=",
+            exp.EQ: "=",
+            exp.NEQ: "<>",
+        }[negated]
+        return (
+            f"{node.this.sql(dialect='mysql')} {operator} "
+            f"{node.expression.sql(dialect='mysql')}"
+        )
+    # 兜底：保持语义正确（该形态可能不被 SeaTunnel 支持，由门禁/集成测试暴露）。
+    return f"NOT ({node.sql(dialect='mysql')})"
+
+
+def negate_sql_predicate(predicate: str) -> str:
+    """把质量规则谓词转换为 SeaTunnel Zeta 可执行的反向条件。"""
+    try:
+        parsed = parse_one(f"SELECT 1 WHERE {predicate}", read="mysql")
+        where = parsed.args.get("where")
+        if where is None or where.this is None:
+            return f"NOT ({predicate})"
+        return _render_negated_expression(where.this)
+    except Exception:  # noqa: BLE001 —— 解析失败时保持保守回退
+        return f"NOT ({predicate})"
+
+
+def _build_valid_sql(
+    plan: EtlPlan,
+    quality: QualityContract,
+    *,
+    dedup_pushed_down: bool = False,
+) -> str:
     lines = ["SELECT"]
     columns = plan.target_columns
     for index, column in enumerate(columns):
         suffix = "," if index < len(columns) - 1 else ""
-        lines.append(f"  {column}{suffix}")
+        mapping = plan.mapping_for_target(column)
+        if mapping is not None and mapping.cast_to is not None:
+            cast_type = _seatunnel_cast_type(mapping.cast_to)
+            lines.append(f"  CAST({column} AS {cast_type}) AS {column}{suffix}")
+        else:
+            lines.append(f"  {column}{suffix}")
     lines.append(f"FROM {JOINED_VIEW}")
 
     conditions: list[str] = []
-    if plan.dedup_strategy is not None:
+    if plan.dedup_strategy is not None and not dedup_pushed_down:
         conditions.append(f"{DEDUP_ROW_NUMBER_COLUMN} = 1")
-    conditions.extend(f"COALESCE(({rule.sql_predicate}), FALSE)" for rule in quality.rules)
+    conditions.extend(f"({rule.sql_predicate})" for rule in quality.rules)
     if conditions:
         lines.append("WHERE " + "\n  AND ".join(conditions))
     return "\n".join(lines)
 
 
-def _build_error_sql(plan: EtlPlan, quality: QualityContract) -> str:
+def _build_error_sql(
+    plan: EtlPlan,
+    quality: QualityContract,
+    *,
+    dedup_pushed_down: bool = False,
+) -> str:
     lines = ["SELECT"]
     for column in plan.primary_keys:
         lines.append(f"  {column},")
@@ -822,7 +1028,7 @@ def _build_error_sql(plan: EtlPlan, quality: QualityContract) -> str:
         lines.append("  CASE")
         for rule in quality.rules:
             lines.append(
-                f"    WHEN NOT COALESCE(({rule.sql_predicate}), FALSE) "
+                f"    WHEN {negate_sql_predicate(rule.sql_predicate)} "
                 f"THEN {_sql_string_literal(rule.error_code)}"
             )
         lines.append("    ELSE NULL")
@@ -830,14 +1036,14 @@ def _build_error_sql(plan: EtlPlan, quality: QualityContract) -> str:
         lines.append("  CASE")
         for rule in quality.rules:
             lines.append(
-                f"    WHEN NOT COALESCE(({rule.sql_predicate}), FALSE) "
+                f"    WHEN {negate_sql_predicate(rule.sql_predicate)} "
                 f"THEN {_sql_string_literal(rule.sql_predicate)}"
             )
         lines.append("    ELSE NULL")
         lines.append("  END AS rule_expr,")
     else:
-        lines.append("  CAST(NULL AS VARCHAR) AS error_code,")
-        lines.append("  CAST(NULL AS VARCHAR) AS rule_expr,")
+        lines.append("  CAST(NULL AS STRING) AS error_code,")
+        lines.append("  CAST(NULL AS STRING) AS rule_expr,")
 
     json_parts: list[str] = [_sql_string_literal("{")]
     for index, mapping in enumerate(plan.field_mappings):
@@ -852,11 +1058,11 @@ def _build_error_sql(plan: EtlPlan, quality: QualityContract) -> str:
     lines.append(f"FROM {JOINED_VIEW}")
 
     conditions: list[str] = []
-    if plan.dedup_strategy is not None:
+    if plan.dedup_strategy is not None and not dedup_pushed_down:
         conditions.append(f"{DEDUP_ROW_NUMBER_COLUMN} = 1")
     if quality.rules:
         violations = " OR ".join(
-            f"NOT COALESCE(({rule.sql_predicate}), FALSE)" for rule in quality.rules
+            f"({negate_sql_predicate(rule.sql_predicate)})" for rule in quality.rules
         )
         conditions.append(f"({violations})")
     else:
@@ -904,6 +1110,9 @@ def _jdbc_url(ds_type: DataSourceTypeEnum, host: str, port: int, database: str) 
         return (
             f"jdbc:postgresql://{host}:{port}/{database}"
             "?reWriteBatchedInserts=true&ApplicationName=etl-agent"
+            # 错误表 raw_record_json 是 JSONB；stringtype=unspecified 让 PG 按目标列类型
+            # 隐式转换 JDBC 字符串参数，避免 character varying -> jsonb 类型不匹配。
+            "&stringtype=unspecified"
         )
     if ds_type is DataSourceTypeEnum.CLICKHOUSE:
         return f"jdbc:clickhouse://{host}:{port}/{database}"
@@ -943,10 +1152,35 @@ def _describe_datasource(datasource: Any, *, role: str) -> _JdbcEndpoint:
             "INVALID_DATASOURCE_PORT",
             f"{role} 数据源端口超出 1..65535：{raw_port}",
         )
+
+    # 控制面（宿主机）与数据面（Docker 网络中的 Zeta）看到的地址可能不同：
+    # 探查/连通性测试走 host:port，而 HOCON 中的 JDBC URL 需要容器网络地址。
+    # 通过 extra_params 的 jdbc_host / jdbc_port 显式覆盖，避免把 127.0.0.1
+    # 写进容器内 HOCON 造成 Connection refused。
+    extra_params = getattr(datasource, "extra_params", None)
+    jdbc_host = host
+    jdbc_port = raw_port
+    if isinstance(extra_params, Mapping):
+        candidate_host = extra_params.get("jdbc_host")
+        if isinstance(candidate_host, str) and candidate_host.strip():
+            jdbc_host = candidate_host.strip()
+        candidate_port = extra_params.get("jdbc_port")
+        if candidate_port is not None:
+            if (
+                isinstance(candidate_port, bool)
+                or not isinstance(candidate_port, int)
+                or not 1 <= candidate_port <= 65535
+            ):
+                raise HoconCompilationError(
+                    "INVALID_JDBC_PORT_OVERRIDE",
+                    f"{role} 数据源 extra_params.jdbc_port 不是合法端口：{candidate_port!r}",
+                )
+            jdbc_port = candidate_port
+
     return _JdbcEndpoint(
         role=role,
         ds_type=ds_type,
-        url=_jdbc_url(ds_type, host, raw_port, database_name),
+        url=_jdbc_url(ds_type, jdbc_host, jdbc_port, database_name),
         driver=_JDBC_DRIVERS[ds_type],
         username=username,
         database_name=database_name,
@@ -1035,10 +1269,11 @@ def compile_etl_plan_to_seatunnel_hocon(
     source_endpoint = _describe_datasource(source_ds, role="source")
     target_endpoint = _describe_datasource(target_ds, role="target")
     _validate_quality_alignment(plan, quality)
+    dedup_pushed_down = _can_pushdown_dedup(plan)
 
-    joined_sql = _build_joined_sql(plan)
-    valid_sql = _build_valid_sql(plan, quality)
-    error_sql = _build_error_sql(plan, quality)
+    joined_sql = _build_joined_sql(plan, dedup_pushed_down=dedup_pushed_down)
+    valid_sql = _build_valid_sql(plan, quality, dedup_pushed_down=dedup_pushed_down)
+    error_sql = _build_error_sql(plan, quality, dedup_pushed_down=dedup_pushed_down)
 
     lines: list[str] = ["env {", '  job.mode = "BATCH"']
     lines.append(f"  job.name = {_hocon_string(_job_name(plan, quality))}")
@@ -1055,7 +1290,12 @@ def compile_etl_plan_to_seatunnel_hocon(
         lines.append(f"    user = {_hocon_string(source_endpoint.username)}")
         lines.append(f"    password = {SOURCE_CREDENTIAL_PLACEHOLDER}")
         lines.append("    connection_check_timeout_sec = 30")
-        _emit_multiline(lines, "    ", "query", _render_source_query(plan, table))
+        _emit_multiline(
+            lines,
+            "    ",
+            "query",
+            _render_source_query(plan, table, dedup_pushed_down=dedup_pushed_down),
+        )
         lines.append("  }")
     lines.append("}")
     lines.append("")

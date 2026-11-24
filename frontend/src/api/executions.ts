@@ -44,6 +44,7 @@ export interface ExecutionRun {
   root_cause_diagnosis_json: Record<string, unknown> | null
   started_at: string | null
   finished_at: string | null
+  paused?: boolean
   created_at: string
   updated_at: string
   // 列表接口可能补充的展示字段（可选）。
@@ -177,6 +178,17 @@ function normalizeExecutionList(
   }
 }
 
+export interface ExecutionLogEntry {
+  timestamp: string
+  level: string
+  message: string
+}
+
+export interface ExecutionLogResponse {
+  run_id: string
+  items: ExecutionLogEntry[]
+}
+
 export const executionApi = {
   async list(): Promise<ExecutionListResponse> {
     const { data } = await apiClient.get<ExecutionRun[] | ExecutionListResponse>('/executions')
@@ -193,6 +205,25 @@ export const executionApi = {
       `/executions/${runId}/abort`,
       reason ? { reason } : undefined,
     )
+    return data
+  },
+
+  async pause(runId: string): Promise<{ run: ExecutionRun; paused: boolean }> {
+    const { data } = await apiClient.post<{ run: ExecutionRun; paused: boolean }>(
+      `/executions/${runId}/pause`,
+    )
+    return data
+  },
+
+  async resume(runId: string): Promise<{ run: ExecutionRun; paused: boolean }> {
+    const { data } = await apiClient.post<{ run: ExecutionRun; paused: boolean }>(
+      `/executions/${runId}/resume`,
+    )
+    return data
+  },
+
+  async logs(runId: string): Promise<ExecutionLogResponse> {
+    const { data } = await apiClient.get<ExecutionLogResponse>(`/executions/${runId}/logs`)
     return data
   },
 

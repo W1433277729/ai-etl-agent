@@ -102,11 +102,21 @@ class Settings(BaseSettings):
     # -------------------------------------------------- data plane (Phase 5/6)
     #: SeaTunnel Zeta REST API 根地址；为空时 Worker 直接落到内置 Embedded Runner。
     seatunnel_rest_url: str | None = None
+    #: ``ZETA_REST`` 强制真实引擎（不可用时直接失败）；``EMBEDDED`` 使用本地流式执行器；
+    #: 留空则按 REST 探活结果自动选择。
+    seatunnel_execution_mode: str | None = None
     #: REST 请求超时与作业状态轮询间隔（秒）。
     seatunnel_request_timeout_seconds: float = Field(default=10.0, gt=0)
     seatunnel_poll_interval_seconds: float = Field(default=0.5, gt=0)
     #: 嵌入式 Runner 的 micro-batch 行数。
     worker_batch_size: int = Field(default=50, ge=1, le=100_000)
+
+    # ------------------------------------------------------ benchmark (Phase 7)
+    #: ``local``（默认）= L2 使用 SQLite 仿真数据集；``real`` = 真实
+    #: MySQL -> SeaTunnel Zeta -> PostgreSQL 链路（需要本地靶场与 API/Worker）。
+    benchmark_env: Literal["local", "real"] = "local"
+    #: 真实 Benchmark 调用的控制面 API 根地址。
+    benchmark_api_base: str = "http://127.0.0.1:8000/api/v1"
 
     # ------------------------------------------------------------- validators
     @field_validator(

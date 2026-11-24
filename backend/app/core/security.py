@@ -59,6 +59,7 @@ class UserContext:
     tenant_id: UUID
     username: str
     roles: set[RoleEnum]
+    project_id: UUID | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +149,8 @@ def create_access_token(
         "iat": int(issued_at.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
+    if user.project_id is not None:
+        payload["project_id"] = str(user.project_id)
     return jwt.encode(payload, resolved.jwt_secret_key, algorithm=resolved.jwt_algorithm)
 
 
@@ -207,11 +210,23 @@ def decode_access_token(token: str, settings: Settings | None = None) -> UserCon
             detail="AUTH_INVALID_TOKEN_CLAIMS",
         )
 
+    project_id: UUID | None = None
+    raw_project_id = payload.get("project_id")
+    if raw_project_id:
+        try:
+            project_id = UUID(str(raw_project_id))
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="AUTH_INVALID_TOKEN_CLAIMS",
+            ) from exc
+
     return UserContext(
         user_id=user_id,
         tenant_id=tenant_id,
         username=username,
         roles=roles,
+        project_id=project_id,
     )
 
 

@@ -47,7 +47,7 @@ from sqlalchemy import func, select
 from app import models as _models  # noqa: F401  # 注册全部模型，保证外键可解析
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import Ed25519KeyManager
-from app.core.database import get_session_factory
+from app.core.database import dispose_engine, get_session_factory
 from app.core.redis_client import (
     REDIS_METRICS_SERIES_TTL_SECONDS,
     redis_metrics_series_key,
@@ -273,6 +273,7 @@ class WorkerContext:
     client: SeaTunnelZetaClient
     batch_size: int = DEFAULT_MICRO_BATCH_SIZE
     metrics_sink: Callable[[uuid.UUID, BatchMetricsSnapshot], Awaitable[None]] | None = None
+    control_redis: Any | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.batch_size, int) or self.batch_size <= 0:
@@ -553,6 +554,7 @@ async def execute_pipeline_workflow(
     run.status = ExecutionStatusEnum.STARTING
     run.started_at = datetime.now(UTC)
     run.updated_at = datetime.now(UTC)
+    _append_run_log(run, "Worker 已认领执行单，正在验签并物化凭据")
     await store.commit()
 
     # ------------------------------- 2) 内存物化凭据（绝不打日志/落盘）
@@ -579,9 +581,20 @@ async def execute_pipeline_workflow(
         batch_metrics: list[BatchMetricsSnapshot] = []
 
         async def on_metrics(snapshot: BatchMetricsSnapshot) -> None:
+            await _wait_if_paused(context, run, run_id)
             batch_metrics.append(snapshot)
             _apply_metrics(run, snapshot)
             run.updated_at = datetime.now(UTC)
+            throughput = (
+                snapshot.read_rows / snapshot.elapsed_seconds
+                if snapshot.elapsed_seconds > 0
+                else 0.0
+            )
+            _append_run_log(
+                run,
+                f"批次完成：读取 {snapshot.read_rows} 行，有效 {snapshot.valid_write_rows}，"
+                f"错误 {snapshot.error_redirect_rows}，吞吐 {throughput:.1f} rows/s",
+            )
             await store.flush()
             await _publish_metrics(context, run_id, snapshot)
 
@@ -650,6 +663,7 @@ async def execute_pipeline_workflow(
             )
 
         run.engine_job_id = result.job_id
+        _append_run_log(run, f"引擎作业已提交：job_id={result.job_id}")
         _apply_metrics(run, result.metrics)
 
         # ------------------------------------ 4) VERIFYING_QUALITY
@@ -1183,6 +1197,58 @@ def _snapshot_from_run(run: Any) -> BatchMetricsSnapshot:
     )
 
 
+def _append_run_log(run: Any, message: str, level: str = "INFO") -> None:
+    """把运维日志追加到 execution_runs.log_tail（最多 200 条，脱敏由调用方保证）。"""
+
+    logs = list(getattr(run, "log_tail", None) or [])
+    logs.append(
+        {
+            "timestamp": datetime.now(UTC).isoformat(),
+            "level": level,
+            "message": message[:2000],
+        }
+    )
+    run.log_tail = logs[-200:]
+
+
+async def _wait_if_paused(
+    context: WorkerContext,
+    run: Any,
+    run_id: uuid.UUID,
+) -> None:
+    """批次边界检查暂停控制；没有 Redis 控制通道时直接返回。"""
+
+    redis = context.control_redis
+    if redis is None:
+        return
+    key = f"etl:run:{run_id}:control"
+    try:
+        control = await redis.get(key)
+    except Exception:  # noqa: BLE001 - 控制旁路失败不得中断执行
+        return
+    if isinstance(control, bytes):
+        control = control.decode("utf-8", errors="ignore")
+    if str(control or "").lower() != "pause":
+        return
+
+    run.paused = True
+    _append_run_log(run, "操作员请求暂停，已在当前批次边界暂停", "WARNING")
+    await context.store.flush()
+    while True:
+        await asyncio.sleep(0.5)
+        try:
+            control = await redis.get(key)
+        except Exception:  # noqa: BLE001
+            break
+        if isinstance(control, bytes):
+            control = control.decode("utf-8", errors="ignore")
+        if str(control or "").lower() != "pause":
+            break
+    run.paused = False
+    _append_run_log(run, "暂停解除，继续执行", "INFO")
+    await context.store.flush()
+
+
 def _build_quality_report(
     *,
     run_id: uuid.UUID,
@@ -1478,6 +1544,7 @@ async def build_default_context(
         )
         client = SeaTunnelZetaClient(
             zeta_rest_url=resolved.seatunnel_rest_url,
+            mode=resolved.seatunnel_execution_mode or None,
             request_timeout=resolved.seatunnel_request_timeout_seconds,
             poll_interval=resolved.seatunnel_poll_interval_seconds,
         )
@@ -1496,6 +1563,7 @@ async def build_default_context(
                 metrics_sink=(
                     build_redis_metrics_sink(resolved_redis) if resolved_redis is not None else None
                 ),
+                control_redis=resolved_redis,
             )
         finally:
             await client.aclose()
@@ -1511,6 +1579,25 @@ async def _run_default(workflow: Callable[..., Awaitable[ExecutionOutcome]], *ar
         return await workflow(*args, context=context)
 
 
+def _run_celery_async(coroutine: Awaitable[Any]) -> Any:
+    """Celery 同步任务统一驱动协程，并在任务结束时释放进程级 AsyncEngine。
+
+    为什么必须释放：Celery 每个任务由 ``asyncio.run`` 新建事件循环，而进程级
+    ``AsyncEngine`` 的连接池会把 asyncpg 连接绑定在**上一个**事件循环上；不释放
+    时第二个任务复用旧连接会报 ``Event loop is closed`` /
+    ``'NoneType' object has no attribute 'send'``，Outbox Relay 从第二次起全部失败。
+    ``dispose_engine()`` 会清空单例，下一个任务重建引擎并绑定新循环。
+    """
+
+    async def _runner() -> Any:
+        try:
+            return await coroutine
+        finally:
+            await dispose_engine()
+
+    return asyncio.run(_runner())
+
+
 # ---------------------------------------------------------------------------
 # Celery 同步入口（Celery 未安装时仍可直接调用，便于本地排查）
 # ---------------------------------------------------------------------------
@@ -1521,7 +1608,7 @@ def outbox_relay_task(limit: int = 50) -> dict[str, Any]:
         async with build_default_context() as context:
             return await outbox_relay_workflow(context, limit=limit)
 
-    report = asyncio.run(_runner())
+    report = _run_celery_async(_runner())
     return {
         "scanned": report.scanned,
         "dispatched": report.dispatched,
@@ -1532,7 +1619,7 @@ def outbox_relay_task(limit: int = 50) -> dict[str, Any]:
 
 def execute_pipeline_task(run_id: str, capability_token_str: str) -> dict[str, Any]:
     """Celery 任务：Verfied Worker 执行一次影子表作业。"""
-    outcome = asyncio.run(
+    outcome = _run_celery_async(
         _run_default(
             execute_pipeline_workflow,
             uuid.UUID(str(run_id)),
@@ -1548,7 +1635,7 @@ def rollback_execution_task(
     capability_token_str: str,
 ) -> dict[str, Any]:
     """Celery 任务：执行受管回滚并清理影子表脏数据。"""
-    outcome = asyncio.run(
+    outcome = _run_celery_async(
         _run_default(
             rollback_execution_workflow,
             uuid.UUID(str(run_id)),
@@ -1577,7 +1664,7 @@ def abort_execution_task(
                 context=context,
             )
 
-    return asyncio.run(_runner()).to_dict()
+    return _run_celery_async(_runner()).to_dict()
 
 
 #: 供 ``celery_app`` 注册的任务清单（名称 -> 可调用对象）。

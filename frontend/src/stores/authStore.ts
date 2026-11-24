@@ -6,6 +6,7 @@ import {
   clearStoredToken,
   describeApiError,
   getStoredToken,
+  setActiveProjectId,
   setStoredToken,
   type RoleEnum,
   type UserProfile,
@@ -229,6 +230,39 @@ export const useAuthStore = defineStore('auth', () => {
     const persona = resolvePersona(profile)
     activePersonaKey.value = persona.key
     persistPreferredPersona(persona.key)
+    if (profile.project_id) {
+      setActiveProjectId(profile.project_id)
+    }
+  }
+
+  /** 真实账号登录（登录页调用）。 */
+  async function login(username: string, password: string): Promise<UserProfile> {
+    isSwitching.value = true
+    authError.value = ''
+    try {
+      const token = await authApi.login({ username, password })
+      setStoredToken(token.access_token)
+      const profile = await authApi.me()
+      applyProfile(profile)
+      lastLoginAt.value = new Date().toISOString()
+      return profile
+    } catch (error) {
+      clearStoredToken()
+      currentUser.value = null
+      authError.value = describeApiError(error)
+      throw error
+    } finally {
+      isSwitching.value = false
+    }
+  }
+
+  /** 退出登录：清空 JWT 与项目上下文。 */
+  function logout(): void {
+    clearStoredToken()
+    setActiveProjectId(null)
+    currentUser.value = null
+    authError.value = ''
+    lastLoginAt.value = null
   }
 
   /**
@@ -286,7 +320,6 @@ export const useAuthStore = defineStore('auth', () => {
           clearStoredToken()
         }
       }
-      await switchPersona(readPreferredPersona().key)
     } catch (error) {
       authError.value = describeApiError(error)
     } finally {
@@ -309,6 +342,7 @@ export const useAuthStore = defineStore('auth', () => {
     activePersonaKey,
     isSwitching,
     isBootstrapping,
+    bootstrapped,
     authError,
     lastLoginAt,
     // 派生
@@ -320,6 +354,8 @@ export const useAuthStore = defineStore('auth', () => {
     tenantShort,
     // 方法
     bootstrap,
+    login,
+    logout,
     clearAuthError,
   }
 })

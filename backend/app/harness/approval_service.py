@@ -208,6 +208,10 @@ class ApprovalService:
         ):
             # 跨租户一律 404，避免存在性探测。
             raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
+        if actor_context.project_id is not None and _attr(
+            preparation, "project_id", None
+        ) not in (None, actor_context.project_id):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
 
         current_status = PreparationStatusEnum(_enum_value(_attr(preparation, "status")))
         if current_status not in PENDING_PREPARATION_STATUSES:

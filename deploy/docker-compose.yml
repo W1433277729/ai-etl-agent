@@ -157,6 +157,12 @@ services:
       - ./seatunnel/hazelcast.yaml:/opt/seatunnel/config/hazelcast.yaml:ro
       - seatunnel_data:/opt/seatunnel/data
       - seatunnel_logs:/opt/seatunnel/logs
+      # --- 真实 JDBC 数据面（MySQL / PostgreSQL）单文件挂载点 ---
+      # 把驱动 jar 放到 deploy/seatunnel/lib/ 后取消注释；单文件挂载避免覆盖镜像自带库。
+      # - ./seatunnel/lib/mysql-connector-j-8.4.0.jar:/opt/seatunnel/lib/mysql-connector-j-8.4.0.jar:ro
+      # - ./seatunnel/lib/postgresql-42.7.4.jar:/opt/seatunnel/lib/postgresql-42.7.4.jar:ro
+      # 若镜像未内置 JDBC connector，把同版本 connector-jdbc-3.1.0.jar 放入 connectors 后取消注释：
+      # - ./seatunnel/connectors/connector-jdbc-3.1.0.jar:/opt/seatunnel/connectors/connector-jdbc-3.1.0.jar:ro
     healthcheck:
       test: ["CMD-SHELL", "timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5801'"]
       interval: 15s

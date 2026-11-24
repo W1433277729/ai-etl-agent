@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "sqlalchemy[asyncio]>=2.0.30",
     "asyncpg>=0.29",
+    "aiomysql>=0.2.0",
     "alembic>=1.13",
     "pydantic>=2.7",
     "pydantic-settings>=2.2",
@@ -21,6 +22,7 @@ dependencies = [
     "sqlglot>=23.0",
     "langgraph>=0.2",
     "langgraph-checkpoint-postgres>=2.0",
+    "psycopg[binary]>=3.2",
     "langchain-core>=0.2",
     "celery>=5.4",
     "redis>=5.0",
@@ -29,6 +31,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# 异构连接器：按需安装。未安装时前端会收到明确的 DRIVER_UNAVAILABLE，
+# 不会影响核心 JDBC / 文件探查链路。
+connectors = [
+    "pyarrow>=16.0",
+    "openpyxl>=3.1",
+    "clickhouse-driver>=0.2.7",
+    "oracledb>=2.4",
+    "boto3>=1.34",
+]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
@@ -53,6 +64,9 @@ asyncio_default_test_loop_scope = "function"
 # 本地/沙箱环境下 pytest 原子缓存目录可能被文件策略拦截，禁用缓存插件以保证输出干净；
 # 需要 --lf 等能力时可在受信任的开发机上移除 -p no:cacheprovider。
 addopts = "-ra --strict-markers --strict-config -p no:cacheprovider"
+markers = [
+    "integration: 需要真实 Docker 靶场（MySQL / SeaTunnel Zeta / PostgreSQL）与 API/Worker，默认离线回归不会执行",
+]
 
 # -----------------------------------------------------------------------------
 # ruff：生产级静态检查

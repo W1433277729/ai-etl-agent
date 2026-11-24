@@ -39,6 +39,7 @@ let originalModel: monaco.editor.ITextModel | null = null
 let modifiedModel: monaco.editor.ITextModel | null = null
 let resizeObserver: ResizeObserver | null = null
 let languageRegistered = false
+let layoutTimer: number | undefined
 
 const isDiff = computed(() => props.mode === 'diff')
 const hasContent = computed(() =>
@@ -52,8 +53,8 @@ const COMMON_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
   domReadOnly: true,
   automaticLayout: true,
   minimap: { enabled: false },
-  fontSize: 11.5,
-  lineHeight: 19,
+  fontSize: 12,
+  lineHeight: 20,
   fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
   scrollBeyondLastLine: false,
   wordWrap: 'on',
@@ -64,7 +65,7 @@ const COMMON_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
   overviewRulerLanes: 0,
   hideCursorInOverviewRuler: true,
   contextmenu: false,
-  padding: { top: 8, bottom: 8 },
+  padding: { top: 10, bottom: 10 },
   smoothScrolling: true,
   tabSize: 2,
 }
@@ -139,7 +140,7 @@ function ensureLanguage(): void {
     inherit: true,
     rules: [
       { token: 'comment', foreground: '94a3b8', fontStyle: 'italic' },
-      { token: 'keyword', foreground: '4f46e5', fontStyle: 'bold' },
+      { token: 'keyword', foreground: '1d4ed8', fontStyle: 'bold' },
       { token: 'attribute.name', foreground: '0369a1' },
       { token: 'string', foreground: '0f766e' },
       { token: 'variable', foreground: 'b45309', fontStyle: 'bold' },
@@ -148,7 +149,7 @@ function ensureLanguage(): void {
       { token: 'delimiter', foreground: '94a3b8' },
     ],
     colors: {
-      'editor.background': '#fbfcff',
+      'editor.background': '#fbfdff',
       'editor.foreground': '#1e293b',
       'editorLineNumber.foreground': '#cbd5e1',
       'editorLineNumber.activeForeground': '#64748b',
@@ -161,6 +162,37 @@ function ensureLanguage(): void {
       'editor.lineHighlightBackground': '#f1f5f9',
     },
   })
+}
+
+/**
+ * Monaco 在容器尚未获得真实宽高时会按 5×5 初始化；Tab 切换或异步组件挂载时首帧尺寸可能为 0。
+ * 这里按宿主元素的真实尺寸显式 layout 一次，避免编辑器塌缩成 5px。
+ */
+function relayoutEditor(): boolean {
+  if (!editor || !host.value) return false
+  const rect = host.value.getBoundingClientRect()
+  if (rect.width <= 10 || rect.height <= 10) {
+    return false
+  }
+  editor.layout({ width: rect.width, height: rect.height })
+  return true
+}
+
+/**
+ * Tab 切换动画期间容器尺寸仍为 0，ResizeObserver 又可能不触发；
+ * 轮询等待宿主获得真实宽高后再 layout，最多重试 2 秒。
+ */
+function scheduleLayout(attempt = 0): void {
+  if (layoutTimer !== undefined) {
+    window.clearTimeout(layoutTimer)
+  }
+  layoutTimer = window.setTimeout(() => {
+    const laidOut = relayoutEditor()
+    layoutTimer = undefined
+    if (!laidOut && attempt < 16) {
+      scheduleLayout(attempt + 1)
+    }
+  }, attempt === 0 ? 100 : 120)
 }
 
 function disposeEditor(): void {
@@ -203,6 +235,10 @@ function buildEditor(): void {
     })
   }
   isReady.value = true
+  void nextTick(() => {
+    relayoutEditor()
+    scheduleLayout()
+  })
 }
 
 function updateContent(): void {
@@ -226,12 +262,17 @@ function toggleLayout(): void {
   }
 }
 
+function handleWindowResize(): void {
+  scheduleLayout()
+}
+
 onMounted(async () => {
   await nextTick()
+  window.addEventListener('resize', handleWindowResize)
   buildEditor()
   if (typeof ResizeObserver !== 'undefined' && host.value) {
     resizeObserver = new ResizeObserver(() => {
-      editor?.layout()
+      relayoutEditor()
     })
     resizeObserver.observe(host.value)
   }
@@ -265,6 +306,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleWindowResize)
+  if (layoutTimer !== undefined) {
+    window.clearTimeout(layoutTimer)
+  }
   resizeObserver?.disconnect()
   disposeEditor()
 })
@@ -276,38 +321,24 @@ onBeforeUnmount(() => {
       <div class="hocon-title">
         <span class="hocon-dot" />
         <strong>{{ isDiff ? 'SeaTunnel HOCON 版本 Diff' : 'SeaTunnel HOCON' }}</strong>
-        <span class="badge badge-green">只读</span>
-        <span class="badge badge-outline">${SECRET_*} 占位符</span>
+        <el-tag size="small" type="success" effect="plain" round>只读</el-tag>
+        <el-tag size="small" effect="plain" round>${SECRET_*} 占位符</el-tag>
       </div>
       <div class="hocon-actions">
         <span v-if="isDiff" class="diff-legend">
           <i class="diff-dot removed" />删除
           <i class="diff-dot added" />新增
         </span>
-        <button v-if="isDiff" type="button" class="hocon-button" @click="toggleLayout">
+        <el-button v-if="isDiff" size="small" @click="toggleLayout">
           {{ sideBySide ? '内联视图' : '并排视图' }}
-        </button>
+        </el-button>
       </div>
     </header>
 
     <div v-if="loading" class="hocon-loading" :style="hostStyle">
-      <span class="hocon-spinner" />
-      正在加载 HOCON 文本…
+      <el-skeleton :rows="6" animated />
     </div>
-    <div v-else-if="!hasContent" class="hocon-empty" :style="hostStyle">
-      <span class="hocon-empty-glyph">
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path
-            d="M5 4h14v16H5zM8 8h8M8 12h5M8 16h3"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
-        </svg>
-      </span>
-      <p>{{ emptyText }}</p>
-    </div>
+    <el-empty v-else-if="!hasContent" :description="emptyText" :image-size="64" :style="hostStyle" />
     <div v-show="hasContent && !loading" ref="host" class="hocon-host" :style="hostStyle" />
     <footer v-if="isDiff && hasContent" class="hocon-foot">
       <span>左：基线版本</span>
@@ -319,161 +350,89 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .hocon-viewer {
+  min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  background: #fbfcff;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
+  background: #fbfdff;
 }
 
 .hocon-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
-  padding: 7px 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 9px 12px;
+  border-bottom: 1px solid #eef2f7;
   background: #fff;
 }
 
 .hocon-title {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--app-text-strong);
 }
 
 .hocon-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: #0f766e;
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
-}
-
-.hocon-title strong {
-  font-size: 11px;
-  color: var(--ink-800);
+  background: #1d4ed8;
 }
 
 .hocon-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
 }
 
 .diff-legend {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 8.5px;
-  color: var(--slate-500);
+  gap: 5px;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .diff-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
   border-radius: 2px;
-  margin-left: 4px;
 }
 
 .diff-dot.removed {
-  background: #fca5a5;
+  background: #fecaca;
 }
 
 .diff-dot.added {
-  background: #86efac;
+  background: #bbf7d0;
 }
 
-.hocon-button {
-  border: 1px solid var(--slate-200);
-  border-radius: 6px;
-  background: #fff;
-  color: var(--slate-600);
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 3px 8px;
-  cursor: pointer;
-}
-
-.hocon-button:hover {
-  border-color: #c7d2fe;
-  color: var(--brand-600);
-  background: var(--brand-soft);
+.hocon-loading {
+  padding: 16px;
 }
 
 .hocon-host {
   width: 100%;
 }
 
-.hocon-loading,
-.hocon-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  text-align: center;
-}
-
-.hocon-loading {
-  flex-direction: row;
-  font-size: 10.5px;
-  color: var(--slate-500);
-}
-
-.hocon-spinner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: hocon-spin 0.8s linear infinite;
-}
-
-.hocon-empty p {
-  max-width: 38ch;
-  margin: 0;
-  font-size: 10.5px;
-  color: var(--slate-500);
-}
-
-.hocon-empty-glyph {
-  display: grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
-  background: var(--slate-100);
-  color: var(--slate-500);
-}
-
-.hocon-empty-glyph svg {
-  width: 21px;
-  height: 21px;
-}
-
 .hocon-foot {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 4px 10px;
-  border-top: 1px solid var(--border);
+  gap: 16px;
+  padding: 7px 12px;
+  border-top: 1px solid #eef2f7;
   background: #fff;
-  font-size: 8.5px;
-  color: var(--slate-400);
-  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .hocon-rendering {
   margin-left: auto;
-  color: var(--brand-600);
-}
-
-@keyframes hocon-spin {
-  to {
-    transform: rotate(360deg);
-  }
+  color: #b45309;
 }
 </style>

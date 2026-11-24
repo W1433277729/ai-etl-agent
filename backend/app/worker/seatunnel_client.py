@@ -990,7 +990,9 @@ class AsyncpgStreamingConnection:
         connection = await asyncpg.connect(self._dsn, timeout=self._timeout)
         try:
             async with connection.transaction(readonly=True):
-                cursor = await connection.cursor(query, *params, prefetch=batch_size)
+                # asyncpg 仅在“可迭代游标”模式下允许 prefetch；这里显式
+                # ``await cursor.fetch(batch_size)``，因此不能传 prefetch。
+                cursor = await connection.cursor(query, *params)
                 try:
                     while True:
                         rows = await cursor.fetch(batch_size)
@@ -998,7 +1000,8 @@ class AsyncpgStreamingConnection:
                             break
                         yield [dict(row) for row in rows]
                 finally:
-                    await cursor.close()
+                    # asyncpg Cursor 没有显式 close()，事务退出时自动释放服务端游标。
+                    pass
         finally:
             await connection.close()
 
@@ -1687,7 +1690,6 @@ class SeaTunnelZetaClient:
             hocon_text,
             job_name=job_name,
             secrets=secrets,
-            job_id=job_id,
         )
         job_id = submitted_id
         if supervisor is not None:
@@ -1776,34 +1778,62 @@ class SeaTunnelZetaClient:
         *,
         job_name: str | None = None,
         secrets: Mapping[str, str] | None = None,
-        job_id: str | None = None,
     ) -> str:
-        """把物化凭据后的 HOCON 提交到 Zeta REST API，返回作业 ID。
+        """把物化凭据后的 HOCON 提交到 Zeta REST API，返回服务端生成的作业 ID。
 
-        优先 V2（``/submit-job`` → ``/seatunnel/api/v1/job/submit``），任一返回 404
-        即回退 V1（``/hazelcast/rest/maps/submit-job``）。真实口令只存在于本次请求体，
-        绝不写日志或落盘。
+        3.1.0（V2）使用官方 REST 契约：``POST /submit-job?format=hocon&jobName=...``，
+        body 为**原始 HOCON 文本**（``Content-Type: text/plain``）。2.3.x（V1）走 Hazelcast
+        的 multipart 表单（``config`` 文件 + ``jobName``）。任一版本族返回 404 时继续尝试
+        另一族。
+
+        注意：**不发送客户端自造的 ``jobId``**——SeaTunnel 的 ``jobId`` 是 ``long``，
+        传字符串会被 400 拒绝，且重复 jobId 还会命中历史重复校验；统一由引擎生成并从
+        响应读取。
+
+        安全约定：真实口令只存在于本次请求体，绝不写日志或落盘。
         """
         if self._zeta_rest_url is None:
             raise SeaTunnelConfigurationError("未配置 zeta_rest_url")
         materialized = materialize_hocon_secrets(hocon_text, dict(secrets or {}))
-        resolved_job_id = job_id or self._new_job_id()
-        if not _JOB_ID_RE.fullmatch(resolved_job_id):
-            raise SeaTunnelConfigurationError(f"非法作业 ID：{resolved_job_id!r}")
+        resolved_job_name = job_name or self._new_job_id()
+        # V1（2.3.x Hazelcast）要求数值型 jobId；V2（3.1.0）由引擎生成，绝不传字符串。
+        v1_job_id = str(uuid.uuid4().int & ((1 << 63) - 1))
         client = self._get_http_client()
-        payload = {
-            "jobId": resolved_job_id,
-            "jobName": job_name or resolved_job_id,
-            "jobConfig": materialized,
-        }
         attempted: list[str] = []
         for family, path in self._submit_candidates():
             try:
-                response = await client.post(
-                    f"{self._zeta_rest_url}{path}",
-                    json=payload,
-                    headers=self._headers,
-                )
+                if family is RestApiFamily.V2:
+                    # 3.x：格式与作业名走 query 参数，body 必须是原始 HOCON。
+                    response = await client.post(
+                        f"{self._zeta_rest_url}{path}",
+                        params={
+                            "format": "hocon",
+                            "jobName": resolved_job_name,
+                        },
+                        content=materialized.encode("utf-8"),
+                        headers={
+                            **self._headers,
+                            "Content-Type": "text/plain; charset=utf-8",
+                        },
+                    )
+                else:
+                    # 2.3.x Hazelcast REST：multipart 表单，config 作为文件 part；
+                    # jobId 必须是 long 字符串，否则 Hazelcast 解析失败。
+                    response = await client.post(
+                        f"{self._zeta_rest_url}{path}",
+                        data={
+                            "jobId": v1_job_id,
+                            "jobName": resolved_job_name,
+                        },
+                        files={
+                            "config": (
+                                "job.conf",
+                                materialized.encode("utf-8"),
+                                "text/plain",
+                            )
+                        },
+                        headers=self._headers,
+                    )
             except httpx.HTTPError as exc:
                 raise SeaTunnelExecutionError(
                     f"SeaTunnel submit-job 网络异常：{type(exc).__name__}"
@@ -1909,9 +1939,12 @@ class SeaTunnelZetaClient:
 
     def _job_id_from_response(self, response: httpx.Response) -> str:
         payload = self._decode_json(response)
-        candidate = self._find_text(payload, ("jobId", "job_id"))
-        if candidate:
-            return candidate
+        value = self._find_value(payload, ("jobId", "job_id"))
+        if value is not None and not isinstance(value, bool):
+            # SeaTunnel 3.x 的 jobId 是 long，JSON 里可能是数字而非字符串。
+            candidate = str(value).strip()
+            if candidate and _JOB_ID_RE.fullmatch(candidate):
+                return candidate
         text = (response.text or "").strip()
         if text and _JOB_ID_RE.fullmatch(text):
             return text

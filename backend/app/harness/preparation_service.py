@@ -810,6 +810,7 @@ class PreparationService:
         preparation = Preparation(
             id=preparation_id,
             tenant_id=user.tenant_id,
+            project_id=_attr(pipeline, "project_id", None),
             pipeline_version_id=pipeline_version_id,
             maker_id=user.user_id,
             pdp_risk_level=decision.risk_level,
@@ -881,6 +882,11 @@ class PreparationService:
         preparation = await db.get_preparation(preparation_id)
         if preparation is None or _as_uuid(_attr(preparation, "tenant_id")) != user.tenant_id:
             raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
+        if user.project_id is not None and _attr(preparation, "project_id", None) not in (
+            None,
+            user.project_id,
+        ):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
         slots = await db.list_approval_slots(preparation_id)
         return preparation_view(preparation, slots)
 
@@ -901,9 +907,18 @@ class PreparationService:
         )
         items: list[PreparationView] = []
         for record in records:
+            if user.project_id is not None and _attr(record, "project_id", None) not in (
+                None,
+                user.project_id,
+            ):
+                continue
             slots = await db.list_approval_slots(_as_uuid(_attr(record, "id")))
             items.append(preparation_view(record, slots))
-        total = await db.count_preparations(user.tenant_id, status=status)
+        total = (
+            len(items)
+            if user.project_id is not None
+            else await db.count_preparations(user.tenant_id, status=status)
+        )
         return PreparationListResponse(items=items, total=int(total))
 
     # ---------------------------------------------------------------- internal

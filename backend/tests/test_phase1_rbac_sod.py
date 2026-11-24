@@ -307,6 +307,7 @@ def test_models_and_immutability_triggers() -> None:
     expected_tables = {
         "tenants",
         "users",
+        "projects",
         "project_members",
         "secret_references",
         "datasources",
@@ -325,9 +326,10 @@ def test_models_and_immutability_triggers() -> None:
         "benchmark_cases",
         "benchmark_runs",
         "security_policy_rules",
+        "pipeline_schedules",
     }
     assert set(Base.metadata.tables) == expected_tables
-    assert len(Base.metadata.tables) == 20
+    assert len(Base.metadata.tables) == 22
 
     # 枚举契约
     assert {item.value for item in RoleEnum} == {
@@ -479,7 +481,7 @@ def test_models_and_immutability_triggers() -> None:
             if isinstance(constraint, UniqueConstraint)
         }
 
-    assert frozenset({"tenant_id", "user_id", "role"}) in unique_column_sets("project_members")
+    assert frozenset({"project_id", "user_id", "role"}) in unique_column_sets("project_members")
     assert frozenset({"preparation_id", "slot_type"}) in unique_column_sets("approval_slots")
     assert frozenset({"pipeline_id", "version_no"}) in unique_column_sets("pipeline_versions")
     assert frozenset({"tenant_id", "seq_no"}) in unique_column_sets("evidence_ledger")
@@ -508,11 +510,21 @@ def test_models_and_immutability_triggers() -> None:
     assert "NotImplementedError" not in source
     assert not re.search(r"^\s*pass\s*$", source, flags=re.MULTILINE)
 
-    for table_name in expected_tables:
+    for table_name in expected_tables - {"projects", "pipeline_schedules"}:
         assert re.search(
             rf'op\.create_table\(\s*"{re.escape(table_name)}"',
             source,
         ), f"迁移缺少表 {table_name}"
+
+    # 项目表由 0002 迁移创建（0001 保持初始 20 表快照不变）。
+    migration_0002 = (
+        backend_root / "alembic" / "versions" / "0002_projects_project_scope.py"
+    ).read_text(encoding="utf-8")
+    assert re.search(r'op\.create_table\(\s*"projects"', migration_0002)
+    migration_0003 = (
+        backend_root / "alembic" / "versions" / "0003_ops_control_and_schedules.py"
+    ).read_text(encoding="utf-8")
+    assert re.search(r'op\.create_table\(\s*"pipeline_schedules"', migration_0003)
 
     # 迁移模块导入 + revision 元数据
     spec = importlib.util.spec_from_file_location("migration_0001", migration_path)
@@ -539,7 +551,7 @@ def test_models_and_immutability_triggers() -> None:
     emitted_sql = buffer.getvalue()
 
     assert emitted_sql.count("CREATE TABLE") == 20
-    for table_name in expected_tables:
+    for table_name in expected_tables - {"projects", "pipeline_schedules"}:
         assert f"CREATE TABLE {table_name}" in emitted_sql
     assert "CREATE OR REPLACE FUNCTION prevent_immutable_table_mutation()" in emitted_sql
     assert "BEFORE UPDATE OR DELETE ON pipeline_versions" in emitted_sql

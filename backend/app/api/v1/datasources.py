@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.projects import get_current_project_id
 from app.core.secret_provider import (
     BaseSecretProvider,
     SecretProviderError,
@@ -51,6 +52,7 @@ from app.schemas.datasource import (
     DataSourceCreateRequest,
     DataSourceListResponse,
     DataSourceResponse,
+    DataSourceUpdateRequest,
     MetadataProfilePayload,
     MetadataProfileResponse,
 )
@@ -147,6 +149,15 @@ class DataSourceRepository(Protocol):
         """持久化新的数据源并补齐主键与时间戳。"""
         ...
 
+    async def delete(self, datasource: DataSource) -> None:
+        secret_ref_id = datasource.secret_ref_id
+        await self._session.delete(datasource)
+        await self._session.flush()
+        if secret_ref_id is not None:
+            reference = await self._session.get(SecretReference, secret_ref_id)
+            if reference is not None:
+                await self._session.delete(reference)
+
     async def list_with_secret_uri(
         self,
         tenant_id: uuid.UUID,
@@ -217,6 +228,15 @@ class SqlAlchemyDataSourceRepository:
         self._session.add(datasource)
         await self._session.flush()
         return datasource
+
+    async def delete(self, datasource: DataSource) -> None:
+        secret_ref_id = datasource.secret_ref_id
+        await self._session.delete(datasource)
+        await self._session.flush()
+        if secret_ref_id is not None:
+            reference = await self._session.get(SecretReference, secret_ref_id)
+            if reference is not None:
+                await self._session.delete(reference)
 
     async def list_with_secret_uri(
         self,
@@ -379,6 +399,16 @@ def _datasource_not_found() -> HTTPException:
     )
 
 
+def _assert_project_scope(resource: Any, project_id: uuid.UUID | None) -> None:
+    """项目隔离：有项目上下文时只允许访问同项目或历史未归属资源。"""
+
+    if project_id is None:
+        return
+    resource_project = getattr(resource, "project_id", None)
+    if resource_project not in (None, project_id):
+        raise _datasource_not_found()
+
+
 def _assert_no_credential_extra_params(params: Mapping[str, Any]) -> None:
     """拒绝把密码 / Token 混进 ``extra_params`` 的任何层级。"""
     pending: list[Mapping[str, Any]] = [params]
@@ -439,6 +469,7 @@ async def create_datasource(
     payload: DataSourceCreateRequest,
     user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
     context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceResponse:
     _assert_no_credential_extra_params(payload.extra_params)
     try:
@@ -459,6 +490,7 @@ async def create_datasource(
 
     datasource = DataSource(
         tenant_id=user.tenant_id,
+        project_id=project_id,
         name=payload.name,
         ds_type=payload.ds_type,
         environment=payload.environment,
@@ -493,6 +525,82 @@ async def create_datasource(
     )
 
 
+@router.patch(
+    "/{datasource_id}",
+    response_model=DataSourceResponse,
+    summary="更新数据源连接信息或轮换凭据",
+)
+async def update_datasource(
+    datasource_id: uuid.UUID,
+    payload: DataSourceUpdateRequest,
+    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
+) -> DataSourceResponse:
+    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    if pair is None:
+        raise _datasource_not_found()
+    datasource, secret_uri = pair
+    _assert_project_scope(datasource, project_id)
+
+    if payload.extra_params is not None:
+        _assert_no_credential_extra_params(payload.extra_params)
+        datasource.extra_params = dict(payload.extra_params)
+    for field_name in ("name", "host", "port", "database_name", "username"):
+        value = getattr(payload, field_name)
+        if value is not None:
+            setattr(datasource, field_name, value)
+    if payload.sensitivity_level is not None:
+        datasource.sensitivity_level = payload.sensitivity_level
+    if payload.status is not None:
+        datasource.status = payload.status
+
+    if payload.raw_secret:
+        try:
+            await context.secret_provider.rotate_secret(
+                secret_uri,
+                user.tenant_id,
+                payload.raw_secret,
+            )
+        except SecretProviderError as exc:
+            logger.error(
+                "datasource_secret_rotate_failed tenant_id=%s code=%s",
+                user.tenant_id,
+                str(exc),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="SECRET_ROTATION_FAILED",
+            ) from None
+        _audit("DATASOURCE_SECRET_ROTATED", user, datasource_id=str(datasource_id))
+
+    datasource.updated_at = datetime.now(UTC)
+    await context.repository.commit()
+    _audit("DATASOURCE_UPDATED", user, datasource_id=str(datasource_id))
+    return DataSourceResponse.from_persisted(datasource, secret_uri=secret_uri)
+
+
+@router.delete(
+    "/{datasource_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除数据源及其脱敏元数据快照",
+)
+async def delete_datasource(
+    datasource_id: uuid.UUID,
+    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
+) -> None:
+    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    if pair is None:
+        raise _datasource_not_found()
+    datasource, _secret_uri = pair
+    _assert_project_scope(datasource, project_id)
+    await context.repository.delete(datasource)
+    await context.repository.commit()
+    _audit("DATASOURCE_DELETED", user, datasource_id=str(datasource_id))
+
+
 @router.get(
     "",
     response_model=DataSourceListResponse,
@@ -501,8 +609,15 @@ async def create_datasource(
 async def list_datasources(
     user: UserContext = Depends(get_current_user),
     context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceListResponse:
     rows = await context.repository.list_with_secret_uri(user.tenant_id)
+    if project_id is not None:
+        rows = [
+            (datasource, secret_uri)
+            for datasource, secret_uri in rows
+            if getattr(datasource, "project_id", None) in (None, project_id)
+        ]
     items = [
         DataSourceResponse.from_persisted(datasource, secret_uri=secret_uri)
         for datasource, secret_uri in rows
@@ -519,12 +634,14 @@ async def test_datasource_connection(
     datasource_id: uuid.UUID,
     user: UserContext = Depends(require_roles(RoleEnum.MAKER, RoleEnum.OPERATOR)),
     context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> ConnectionTestResponse:
     pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
     datasource, secret_uri = pair
+    _assert_project_scope(datasource, project_id)
     response = await context.explorer.probe_connection(
         datasource,
         secret_uri=secret_uri,
@@ -550,12 +667,14 @@ async def explore_datasource(
     payload: DataSourceExploreRequest | None = None,
     user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
     context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> list[MetadataProfileResponse]:
     pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
     datasource, secret_uri = pair
+    _assert_project_scope(datasource, project_id)
     request = payload or DataSourceExploreRequest()
     try:
         if request.table_name:
@@ -643,11 +762,13 @@ async def list_datasource_profiles(
     datasource_id: uuid.UUID,
     user: UserContext = Depends(get_current_user),
     context: DataSourceContext = Depends(get_datasource_context),
+    project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> list[MetadataProfileResponse]:
     pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
+    _assert_project_scope(pair[0], project_id)
     profiles = await context.repository.list_profiles(user.tenant_id, datasource_id)
     _audit(
         "DATASOURCE_PROFILES_VIEWED",

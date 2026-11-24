@@ -26,13 +26,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, Protocol
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -40,7 +42,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import Ed25519KeyManager, canonical_json_bytes
-from app.core.database import get_db
+from app.core.database import get_db, get_session_factory
+from app.core.redis_client import get_redis_client
 from app.core.security import UserContext, get_current_user, require_roles
 from app.langgraph_agent.graph import (
     GraphConfigurationError,
@@ -92,6 +95,13 @@ from app.schemas.studio import (
     diff_quality_contracts,
     diff_schema_mappings,
 )
+from app.services.studio_events import (
+    InMemoryStudioEventBus,
+    RedisStreamStudioEventBus,
+    StudioEventBus,
+    format_sse_event,
+    service_stage_for_node,
+)
 
 __all__ = [
     "ARTIFACT_VERSION_FROZEN",
@@ -99,11 +109,14 @@ __all__ = [
     "SqlAlchemyStudioStore",
     "StudioGraphRunner",
     "StudioService",
+    "StudioServiceFactory",
     "StudioStore",
     "build_frozen_ledger_entry",
     "get_graph_runner",
     "get_ledger_key_manager",
+    "get_studio_event_bus",
     "get_studio_service",
+    "get_studio_stream_factory",
     "get_studio_store",
     "router",
 ]
@@ -117,6 +130,30 @@ _ZERO_HASH = "0" * 64
 _GATE_FAILED_STATUS = ConversationWorkflowStatusEnum.GATE_FAILED.value
 _COMPLETED_STATUS = ConversationWorkflowStatusEnum.COMPLETED.value
 _MAX_MESSAGE_LENGTH = 4000
+
+#: LangGraph 顶层节点名（含注册名与函数名两种形态，兼容 partial 包装）。
+_GRAPH_NODE_NAMES = frozenset(
+    {
+        "intent_parser",
+        "intent_parser_node",
+        "plan_generator",
+        "plan_generator_node",
+        "deterministic_gate",
+        "deterministic_gate_node",
+        "auto_repair",
+        "auto_repair_node",
+        "human_review",
+        "human_review_node",
+    }
+)
+
+#: SSE 心跳间隔（秒）；与 Redis ``XREAD BLOCK`` 保持同值。
+_STUDIO_EVENT_BLOCK_SECONDS = 15
+_STUDIO_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +287,7 @@ class StudioStore(Protocol):
         source_datasource_id: uuid.UUID,
         target_datasource_id: uuid.UUID,
         created_by: uuid.UUID,
+        project_id: uuid.UUID | None = None,
     ) -> Any: ...
 
     async def get_pipeline(self, pipeline_id: uuid.UUID, tenant_id: uuid.UUID) -> Any | None: ...
@@ -344,11 +382,13 @@ class SqlAlchemyStudioStore:
         source_datasource_id: uuid.UUID,
         target_datasource_id: uuid.UUID,
         created_by: uuid.UUID,
+        project_id: uuid.UUID | None = None,
     ) -> Any:
         now = datetime.now(UTC)
         pipeline = Pipeline(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
+            project_id=project_id,
             name=name,
             description=description,
             source_ds_id=source_datasource_id,
@@ -601,6 +641,14 @@ class StudioGraphRunner(Protocol):
 
     async def load_state(self, *, thread_id: str) -> Mapping[str, Any]: ...
 
+    def astream_events(
+        self,
+        *,
+        thread_id: str,
+        state: EtlGraphState,
+        datasources: Mapping[str, Any],
+    ) -> AsyncIterator[Mapping[str, Any]]: ...
+
 
 class LangGraphRunner:
     """生产运行器：每次调用挂载 ``AsyncPostgresSaver`` 并编译状态机。"""
@@ -654,7 +702,30 @@ class LangGraphRunner:
             dsn=self._dsn,
         ) as graph:
             snapshot = await graph.aget_state(self._config(thread_id))
-            return dict(snapshot.values)
+            values = dict(snapshot.values)
+            interrupts = list(getattr(snapshot, "interrupts", ()) or ())
+            if interrupts:
+                values["__interrupt__"] = interrupts
+            return values
+
+    async def astream_events(
+        self,
+        *,
+        thread_id: str,
+        state: EtlGraphState,
+        datasources: Mapping[str, Any],
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        """以 LangGraph 原生事件流运行图（节点 started/completed 实时可观测）。"""
+        async with build_postgres_graph(
+            self._runtime(datasources),
+            dsn=self._dsn,
+        ) as graph:
+            async for event in graph.astream_events(
+                state,
+                self._config(thread_id),
+                version="v2",
+            ):
+                yield event
 
 
 def get_graph_runner(
@@ -701,12 +772,23 @@ def get_ledger_key_manager(
 # 服务层
 # ---------------------------------------------------------------------------
 @dataclass(slots=True)
+class _ChatContext:
+    """一次 Chat 的准备工作（Pipeline / Session / 元数据 / 初始状态）。"""
+
+    pipeline: Any
+    session: Any
+    datasources: dict[str, Any]
+    state: EtlGraphState
+
+
+@dataclass(slots=True)
 class StudioService:
     """Studio 业务编排：持久化、LangGraph 运行、门禁复核与账本冻结。"""
 
     store: StudioStore
     runner: StudioGraphRunner
     key_manager: Ed25519KeyManager
+    event_bus: StudioEventBus | None = None
 
     # --------------------------------------------------------------- pipeline
     async def create_pipeline(
@@ -726,6 +808,7 @@ class StudioService:
             source_datasource_id=payload.source_datasource_id,
             target_datasource_id=payload.target_datasource_id,
             created_by=user.user_id,
+            project_id=user.project_id,
         )
         session = await self.store.create_session(
             tenant_id=user.tenant_id,
@@ -746,7 +829,24 @@ class StudioService:
         payload: ChatRequest,
         user: UserContext,
     ) -> ChatResponse:
-        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id)
+        context = await self._prepare_chat(pipeline_id, payload, user)
+        result = await self._run_graph(
+            self.runner.start,
+            thread_id=str(_attr(context.session, "langgraph_thread_id")),
+            state=context.state,
+            datasources=context.datasources,
+        )
+        response = _chat_response(context.pipeline, context.session, result)
+        await self._persist_chat(context, payload, response)
+        return response
+
+    async def _prepare_chat(
+        self,
+        pipeline_id: uuid.UUID,
+        payload: ChatRequest,
+        user: UserContext,
+    ) -> _ChatContext:
+        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         session = await self.store.get_latest_session(pipeline_id)
         if session is None:
             session = await self.store.create_session(
@@ -769,22 +869,227 @@ class StudioService:
             target_profile_snapshot=target_snapshot,
             source_tables=[snapshot["table_name"] for snapshot in source_snapshots],
         )
-        result = await self._run_graph(
-            self.runner.start,
-            thread_id=str(_attr(session, "langgraph_thread_id")),
-            state=state,
+        return _ChatContext(
+            pipeline=pipeline,
+            session=session,
             datasources=datasources,
+            state=state,
         )
-        response = _chat_response(pipeline, session, result)
+
+    async def _persist_chat(
+        self,
+        context: _ChatContext,
+        payload: ChatRequest,
+        response: ChatResponse,
+    ) -> None:
         await self.store.add_message(
-            _attr(session, "id"),
+            _attr(context.session, "id"),
             role=ConversationRoleEnum.USER.value,
             content=payload.message,
             structured_payload=None,
         )
-        await self._persist_session(session, response)
+        await self._persist_session(context.session, response)
         await self.store.commit()
-        return response
+
+    # ------------------------------------------------------------- chat stream
+    async def stream_chat(
+        self,
+        pipeline_id: uuid.UUID,
+        payload: ChatRequest,
+        user: UserContext,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """运行 LangGraph 并逐事件产出 SSE 事件（不包含任何凭据/原始样本）。
+
+        每个 LangGraph 节点开始/结束都会发布 ``node.started`` / ``node.completed``；
+        澄清中断、门禁结果、候选制品与最终结果分别发布 ``clarification``、
+        ``gate.completed``、``artifact.ready``、``run.completed``；异常发布
+        ``run.failed``（只含稳定错误码）。
+        """
+        pipeline_key = str(pipeline_id)
+        try:
+            context = await self._prepare_chat(pipeline_id, payload, user)
+        except HTTPException as exc:
+            yield await self._emit(
+                pipeline_key,
+                "run.failed",
+                status="failed",
+                payload={
+                    "error_code": str(exc.detail),
+                    "http_status": exc.status_code,
+                },
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 —— 只暴露稳定错误码
+            logger.error("studio_stream_prepare_failed type=%s", type(exc).__name__)
+            yield await self._emit(
+                pipeline_key,
+                "run.failed",
+                status="failed",
+                payload={"error_code": "GRAPH_EXECUTION_FAILED"},
+            )
+            return
+
+        thread_id = str(_attr(context.session, "langgraph_thread_id"))
+        try:
+            yield await self._emit(
+                pipeline_key,
+                "node.started",
+                node="prepare",
+                status="started",
+                payload={"stage": "profile"},
+            )
+            yield await self._emit(
+                pipeline_key,
+                "node.completed",
+                node="prepare",
+                status="completed",
+                payload={"stage": "profile"},
+            )
+
+            streamer = getattr(self.runner, "astream_events", None)
+            if callable(streamer):
+                async for event in self._stream_graph_events(
+                    pipeline_key,
+                    streamer(
+                        thread_id=thread_id,
+                        state=context.state,
+                        datasources=context.datasources,
+                    ),
+                ):
+                    yield event
+                result = await self._run_graph(
+                    self.runner.load_state,
+                    thread_id=thread_id,
+                )
+            else:  # pragma: no cover - 兼容测试注入的简化运行器
+                result = await self._run_graph(
+                    self.runner.start,
+                    thread_id=thread_id,
+                    state=context.state,
+                    datasources=context.datasources,
+                )
+
+            response = _chat_response(context.pipeline, context.session, result)
+            await self._persist_chat(context, payload, response)
+
+            if response.clarification_request is not None:
+                yield await self._emit(
+                    pipeline_key,
+                    "clarification",
+                    status="interrupted",
+                    payload=response.clarification_request.model_dump(mode="json"),
+                )
+            if response.candidate_etl_plan is not None or response.candidate_hocon:
+                yield await self._emit(
+                    pipeline_key,
+                    "artifact.ready",
+                    status=response.status.lower(),
+                    payload={
+                        "candidate_etl_plan": response.candidate_etl_plan,
+                        "candidate_hocon": response.candidate_hocon,
+                        "dag": response.dag.model_dump(mode="json")
+                        if response.dag is not None
+                        else None,
+                        "gate_report": response.gate_report.model_dump(mode="json")
+                        if response.gate_report is not None
+                        else None,
+                    },
+                )
+            yield await self._emit(
+                pipeline_key,
+                "run.completed",
+                status=response.status,
+                payload=response.model_dump(mode="json"),
+            )
+        except HTTPException as exc:
+            await self._safe_rollback()
+            yield await self._emit(
+                pipeline_key,
+                "run.failed",
+                status="failed",
+                payload={
+                    "error_code": str(exc.detail),
+                    "http_status": exc.status_code,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("studio_stream_failed type=%s", type(exc).__name__)
+            await self._safe_rollback()
+            yield await self._emit(
+                pipeline_key,
+                "run.failed",
+                status="failed",
+                payload={"error_code": "GRAPH_EXECUTION_FAILED"},
+            )
+
+    async def _stream_graph_events(
+        self,
+        pipeline_key: str,
+        source: AsyncIterator[Mapping[str, Any]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """把 LangGraph 原生事件流投影为 Studio 领域事件。"""
+        async for raw in source:
+            event_name = str(raw.get("event") or "")
+            node_name = str(raw.get("name") or "")
+            stage = service_stage_for_node(node_name)
+            if event_name == "on_chain_start" and node_name in _GRAPH_NODE_NAMES:
+                yield await self._emit(
+                    pipeline_key,
+                    "node.started",
+                    node=node_name,
+                    status="started",
+                    payload={"stage": stage},
+                )
+            elif event_name == "on_chain_end" and node_name in _GRAPH_NODE_NAMES:
+                yield await self._emit(
+                    pipeline_key,
+                    "node.completed",
+                    node=node_name,
+                    status="completed",
+                    payload={"stage": stage},
+                )
+                if stage == "gate":
+                    gate_event = _gate_event_from_node_output(raw)
+                    if gate_event is not None:
+                        yield await self._emit(
+                            pipeline_key,
+                            "gate.completed",
+                            node=node_name,
+                            status="passed" if gate_event["passed"] else "failed",
+                            payload=gate_event,
+                        )
+
+    async def _emit(
+        self,
+        pipeline_id: str,
+        event_type: str,
+        *,
+        node: str | None = None,
+        status: str = "",
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self.event_bus is None:
+            return {
+                "event_id": "",
+                "type": event_type,
+                "node": node or "",
+                "status": status,
+                "payload": dict(payload or {}),
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        return await self.event_bus.publish(
+            pipeline_id,
+            event_type,
+            node=node,
+            status=status,
+            payload=payload,
+        )
+
+    async def _safe_rollback(self) -> None:
+        try:
+            await self.store.rollback()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("studio_stream_rollback_failed type=%s", type(exc).__name__)
 
     # ----------------------------------------------------------------- resume
     async def resume(
@@ -793,7 +1098,7 @@ class StudioService:
         payload: ResumeRequest,
         user: UserContext,
     ) -> ChatResponse:
-        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id)
+        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         session = await self.store.get_latest_session(pipeline_id)
         if session is None:
             raise _http_error(status.HTTP_404_NOT_FOUND, "CONVERSATION_SESSION_NOT_FOUND")
@@ -829,7 +1134,7 @@ class StudioService:
         payload: FreezeVersionRequest,
         user: UserContext,
     ) -> FreezeVersionResponse:
-        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id)
+        pipeline = await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         session = (
             await self.store.get_session(payload.session_id, user.tenant_id)
             if payload.session_id is not None
@@ -1005,7 +1310,7 @@ class StudioService:
         pipeline_id: uuid.UUID,
         user: UserContext,
     ) -> PipelineVersionListResponse:
-        await self._require_pipeline(pipeline_id, user.tenant_id)
+        await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         versions = await self.store.list_versions(pipeline_id)
         items = [_version_summary(version) for version in versions]
         return PipelineVersionListResponse(items=items, total=len(items))
@@ -1016,7 +1321,7 @@ class StudioService:
         version_id: uuid.UUID,
         user: UserContext,
     ) -> PipelineVersionDetailResponse:
-        await self._require_pipeline(pipeline_id, user.tenant_id)
+        await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         version = await self.store.get_version(version_id)
         if version is None or str(_attr(version, "pipeline_id")) != str(pipeline_id):
             raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_VERSION_NOT_FOUND")
@@ -1038,7 +1343,7 @@ class StudioService:
         v2: uuid.UUID,
         user: UserContext,
     ) -> VersionDiffResponse:
-        await self._require_pipeline(pipeline_id, user.tenant_id)
+        await self._require_pipeline(pipeline_id, user.tenant_id, user.project_id)
         before = await self.store.get_version(v1)
         after = await self.store.get_version(v2)
         if (
@@ -1067,9 +1372,19 @@ class StudioService:
         )
 
     # ---------------------------------------------------------------- internal
-    async def _require_pipeline(self, pipeline_id: uuid.UUID, tenant_id: uuid.UUID) -> Any:
+    async def _require_pipeline(
+        self,
+        pipeline_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        project_id: uuid.UUID | None = None,
+    ) -> Any:
         pipeline = await self.store.get_pipeline(pipeline_id, tenant_id)
         if pipeline is None:
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_NOT_FOUND")
+        if project_id is not None and getattr(pipeline, "project_id", None) not in (
+            None,
+            project_id,
+        ):
             raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_NOT_FOUND")
         return pipeline
 
@@ -1146,6 +1461,51 @@ def get_studio_service(
     key_manager: Ed25519KeyManager = Depends(get_ledger_key_manager),
 ) -> StudioService:
     return StudioService(store=store, runner=runner, key_manager=key_manager)
+
+
+#: 流式端点使用的服务作用域工厂（每次流式请求独立数据库会话）。
+StudioServiceFactory = Callable[[], Any]
+
+
+def get_studio_event_bus(
+    settings: Settings = Depends(get_settings),
+) -> StudioEventBus:
+    """Studio 事件总线：Redis 可用时使用 Stream，否则降级为进程内缓冲。"""
+    redis = get_redis_client(settings)
+    if redis is None:
+        return InMemoryStudioEventBus()
+    return RedisStreamStudioEventBus(redis)
+
+
+def get_studio_stream_factory(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    key_manager: Ed25519KeyManager = Depends(get_ledger_key_manager),
+    event_bus: StudioEventBus = Depends(get_studio_event_bus),
+) -> StudioServiceFactory:
+    """构造流式请求专属的 ``StudioService`` 作用域。
+
+    流式响应在依赖清理之后才迭代生成器，因此这里显式持有一个独立
+    ``AsyncSession``，避免请求级会话提前关闭导致持久化失败。
+    """
+    llm_client = getattr(request.app.state, "llm_client", None)
+    dsn = _libpq_dsn(settings.control_database_url)
+
+    def factory() -> Any:
+        @asynccontextmanager
+        async def scope() -> AsyncIterator[StudioService]:
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                yield StudioService(
+                    store=SqlAlchemyStudioStore(session),
+                    runner=LangGraphRunner(dsn, llm_client=llm_client),
+                    key_manager=key_manager,
+                    event_bus=event_bus,
+                )
+
+        return scope()
+
+    return factory
 
 
 # ---------------------------------------------------------------------------
@@ -1239,6 +1599,35 @@ def _clarification_view(payload: Mapping[str, Any]) -> ClarificationRequestView:
             status.HTTP_502_BAD_GATEWAY,
             "CLARIFICATION_PAYLOAD_INVALID",
         ) from exc
+
+
+def _gate_event_from_node_output(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """从 ``deterministic_gate`` 节点输出中提取可安全广播的门禁摘要。"""
+    data = raw.get("data")
+    output = data.get("output") if isinstance(data, Mapping) else None
+    if not isinstance(output, Mapping):
+        return None
+    errors = [
+        issue for issue in output.get("gate_validation_errors") or [] if isinstance(issue, Mapping)
+    ]
+    warnings = [
+        issue
+        for issue in output.get("gate_validation_warnings") or []
+        if isinstance(issue, Mapping)
+    ]
+    p0_blocked = any(
+        str(issue.get("severity") or "") == GateSeverity.P0_BLOCKED.value for issue in errors
+    )
+    can_auto_repair = bool(errors) and not p0_blocked and all(
+        bool(issue.get("repairable")) for issue in errors
+    )
+    return {
+        "passed": bool(output.get("gate_passed")),
+        "error_codes": [str(issue.get("code") or "") for issue in errors],
+        "warning_codes": [str(issue.get("code") or "") for issue in warnings],
+        "ast_digest": str(output.get("gate_ast_digest") or ""),
+        "can_auto_repair": can_auto_repair,
+    }
 
 
 def _gate_report(state: Mapping[str, Any]) -> GateReportView | None:
@@ -1347,6 +1736,77 @@ async def chat(
     service: StudioService = Depends(get_studio_service),
 ) -> ChatResponse:
     return await service.chat(pipeline_id, payload, user)
+
+
+@router.post(
+    "/pipelines/{pipeline_id}/chat/stream",
+    summary="流式运行 LangGraph 并通过 SSE 推送节点状态",
+    response_class=StreamingResponse,
+)
+async def chat_stream(
+    pipeline_id: uuid.UUID,
+    payload: ChatRequest,
+    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    factory: StudioServiceFactory = Depends(get_studio_stream_factory),
+) -> StreamingResponse:
+    async def event_source() -> AsyncIterator[str]:
+        async with factory() as service:
+            async for event in service.stream_chat(pipeline_id, payload, user):
+                yield format_sse_event(event)
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers=_STUDIO_SSE_HEADERS,
+    )
+
+
+@router.get(
+    "/pipelines/{pipeline_id}/events",
+    summary="订阅 Pipeline 节点事件（支持 Last-Event-ID 回放）",
+    response_class=StreamingResponse,
+)
+async def stream_pipeline_events(
+    pipeline_id: uuid.UUID,
+    request: Request,
+    last_event_id: str | None = Query(default=None, description="从该事件之后开始回放"),
+    last_event_header: str | None = Header(default=None, alias="Last-Event-ID"),
+    user: UserContext = Depends(get_current_user),
+    store: StudioStore = Depends(get_studio_store),
+    event_bus: StudioEventBus = Depends(get_studio_event_bus),
+) -> StreamingResponse:
+    pipeline = await store.get_pipeline(pipeline_id, user.tenant_id)
+    if pipeline is None or (
+        user.project_id is not None
+        and getattr(pipeline, "project_id", None) not in (None, user.project_id)
+    ):
+        raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_NOT_FOUND")
+
+    cursor = last_event_id or last_event_header
+
+    async def event_source() -> AsyncIterator[str]:
+        nonlocal cursor
+        yield "retry: 3000\n\n"
+        while True:
+            if await request.is_disconnected():
+                return
+            events = await event_bus.read(
+                pipeline_id,
+                cursor,
+                block_ms=_STUDIO_EVENT_BLOCK_SECONDS * 1000,
+            )
+            if not events:
+                yield ": keep-alive\n\n"
+                continue
+            for event in events:
+                cursor = str(event.get("event_id") or cursor or "")
+                yield format_sse_event(event)
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers=_STUDIO_SSE_HEADERS,
+    )
 
 
 @router.post(

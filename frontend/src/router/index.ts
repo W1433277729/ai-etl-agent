@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 
+import { useAuthStore } from '@/stores/authStore'
+
 declare module 'vue-router' {
   interface RouteMeta {
     title: string
@@ -10,8 +12,28 @@ declare module 'vue-router' {
 
 const routes: RouteRecordRaw[] = [
   {
+    path: '/login',
+    name: 'login',
+    component: () => import('@/views/LoginView.vue'),
+    meta: {
+      title: '登录',
+      subtitle: '使用真实账号或演示角色进入控制台',
+      eyebrow: 'Account / Sign in',
+    },
+  },
+  {
     path: '/',
     redirect: '/overview',
+  },
+  {
+    path: '/users',
+    name: 'users',
+    component: () => import('@/views/UserManagementView.vue'),
+    meta: {
+      title: '组织与权限',
+      subtitle: '用户账号、角色绑定与项目成员管理',
+      eyebrow: 'Settings / Access Control',
+    },
   },
   {
     path: '/overview',
@@ -73,6 +95,20 @@ const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes,
   scrollBehavior: () => ({ top: 0 }),
+})
+
+router.beforeEach(async (to) => {
+  const auth = useAuthStore()
+  if (!auth.bootstrapped) {
+    await auth.bootstrap()
+  }
+  if (to.name === 'login') {
+    return auth.isAuthenticated ? { path: '/overview' } : true
+  }
+  if (!auth.isAuthenticated) {
+    return { name: 'login', query: { redirect: to.fullPath } }
+  }
+  return true
 })
 
 router.afterEach((to) => {

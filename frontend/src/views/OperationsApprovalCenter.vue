@@ -3,6 +3,14 @@ import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import {
+  CircleCheck,
+  CircleClose,
+  Lock,
+  Monitor,
+  Refresh,
+  Warning,
+} from '@element-plus/icons-vue'
 
 import PreparationApprovalCard from '@/components/PreparationApprovalCard.vue'
 import { ApiError, describeApiError } from '@/api/client'
@@ -20,10 +28,12 @@ import {
   toNumber,
   type ExecutionDetailResponse,
   type ExecutionRun,
+  type ExecutionLogEntry,
   type ExecutionStatus,
   type RootCauseDiagnosis,
 } from '@/api/executions'
 import { useAuthStore } from '@/stores/authStore'
+import { tagType } from '@/utils/tags'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -67,7 +77,7 @@ const STATUS_META: Record<ExecutionStatus, { label: string; badge: string; color
   QUEUED: { label: '排队中', badge: 'badge-slate', color: '#94a3b8' },
   STARTING: { label: '启动中', badge: 'badge-cyan', color: '#38bdf8' },
   RUNNING_SHADOW: { label: '影子表写入', badge: 'badge-cyan', color: '#0ea5e9' },
-  VERIFYING_QUALITY: { label: '质量校验', badge: 'badge-brand', color: '#6366f1' },
+  VERIFYING_QUALITY: { label: '质量校验', badge: 'badge-brand', color: '#4f7bf0' },
   SWAPPING_ATOMIC: { label: '原子 Swap', badge: 'badge-violet', color: '#8b5cf6' },
   SUCCEEDED: { label: '成功', badge: 'badge-green', color: '#16a34a' },
   ABORTED_BY_SUPERVISOR: { label: '监督硬中断', badge: 'badge-red', color: '#dc2626' },
@@ -121,6 +131,9 @@ const detailLoading = ref(false)
 const detailError = ref('')
 const aborting = ref(false)
 const rollingBack = ref(false)
+const pausing = ref(false)
+const logs = ref<ExecutionLogEntry[]>([])
+const logsLoading = ref(false)
 const polling = ref(false)
 const throughputHistory = ref<ThroughputPoint[]>([])
 const executionSection = ref<HTMLElement | null>(null)
@@ -291,6 +304,10 @@ function shortId(value: string | null | undefined): string {
   return value ? `${value.slice(0, 8)}…` : '—'
 }
 
+function mediumId(value: string | null | undefined): string {
+  return value ? `${value.slice(0, 16)}${value.length > 16 ? '…' : ''}` : '—'
+}
+
 function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined) return '—'
   return new Intl.NumberFormat('zh-CN').format(value)
@@ -354,7 +371,7 @@ async function loadPreparations(preferredId?: string): Promise<void> {
     const target =
       preferredId ??
       (queryId && response.items.some((item) => item.id === queryId) ? queryId : undefined) ??
-      selectedPrepId.value ??
+      (selectedPrepId.value || undefined) ??
       response.items[0]?.id
     if (target) {
       await selectPreparation(target)
@@ -457,7 +474,7 @@ async function loadExecutions(preferredId?: string): Promise<void> {
     const target =
       preferredId ??
       (queryId && response.items.some((item) => item.id === queryId) ? queryId : undefined) ??
-      selectedRunId.value ??
+      (selectedRunId.value || undefined) ??
       response.items[0]?.id
     if (target) {
       await selectExecution(target)
@@ -478,6 +495,7 @@ async function selectExecution(runId: string): Promise<void> {
   executionDetail.value = null
   detailError.value = ''
   throughputHistory.value = []
+  logs.value = []
   await refreshExecution(runId)
 }
 
@@ -495,6 +513,7 @@ async function refreshExecution(runId: string, silent = false): Promise<void> {
       item.id === detail.run.id ? detail.run : item,
     )
     appendHistory(detail)
+    void loadLogs(detail.run.id)
     await nextTick()
     initCharts()
     renderCharts()
@@ -553,6 +572,45 @@ function stopPolling(): void {
     pollTimer = undefined
   }
   polling.value = false
+}
+
+async function loadLogs(runId: string): Promise<void> {
+  logsLoading.value = true
+  try {
+    logs.value = (await executionApi.logs(runId)).items
+  } catch {
+    logs.value = []
+  } finally {
+    logsLoading.value = false
+  }
+}
+
+async function pauseRun(): Promise<void> {
+  if (!run.value) return
+  pausing.value = true
+  try {
+    await executionApi.pause(run.value.id)
+    showNotice('info', '已请求暂停，执行将在当前批次边界暂停。')
+    await refreshExecution(run.value.id)
+  } catch (error) {
+    detailError.value = describeApiError(error)
+  } finally {
+    pausing.value = false
+  }
+}
+
+async function resumeRun(): Promise<void> {
+  if (!run.value) return
+  pausing.value = true
+  try {
+    await executionApi.resume(run.value.id)
+    showNotice('success', '已恢复执行。')
+    await refreshExecution(run.value.id)
+  } catch (error) {
+    detailError.value = describeApiError(error)
+  } finally {
+    pausing.value = false
+  }
 }
 
 async function abortRun(): Promise<void> {
@@ -625,13 +683,13 @@ function renderCharts(): void {
   if (throughputChart) {
     const points = throughputHistory.value
     const option: EChartsOption = {
-      grid: { left: 8, right: 14, top: 26, bottom: 6, containLabel: true },
+      grid: { left: 8, right: 14, top: 28, bottom: 6, containLabel: true },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#0f172a',
+        backgroundColor: 'rgba(15, 23, 42, 0.92)',
         borderWidth: 0,
         padding: [6, 9],
-        textStyle: { color: '#f8fafc', fontSize: 10 },
+        textStyle: { color: '#f8fafc', fontSize: 11 },
         formatter: '{b}<br/>吞吐 <b>{c}</b> rows/s',
       },
       xAxis: {
@@ -640,13 +698,13 @@ function renderCharts(): void {
         data: points.map((point) => point.label),
         axisLine: { lineStyle: { color: '#e2e8f0' } },
         axisTick: { show: false },
-        axisLabel: { color: '#94a3b8', fontSize: 9, hideOverlap: true },
+        axisLabel: { color: '#94a3b8', fontSize: 10, hideOverlap: true },
       },
       yAxis: {
         type: 'value',
         minInterval: 1,
         splitLine: { lineStyle: { color: '#eef2f7' } },
-        axisLabel: { color: '#94a3b8', fontSize: 9 },
+        axisLabel: { color: '#94a3b8', fontSize: 10 },
       },
       series: [
         {
@@ -654,8 +712,8 @@ function renderCharts(): void {
           smooth: true,
           showSymbol: false,
           data: points.map((point) => point.throughput),
-          lineStyle: { color: '#4f46e5', width: 2 },
-          itemStyle: { color: '#4f46e5' },
+          lineStyle: { color: '#1d4ed8', width: 2.2 },
+          itemStyle: { color: '#1d4ed8' },
           areaStyle: {
             color: {
               type: 'linear',
@@ -664,8 +722,8 @@ function renderCharts(): void {
               x2: 0,
               y2: 1,
               colorStops: [
-                { offset: 0, color: 'rgba(79,70,229,0.22)' },
-                { offset: 1, color: 'rgba(79,70,229,0.01)' },
+                { offset: 0, color: 'rgba(29,78,216,0.22)' },
+                { offset: 1, color: 'rgba(29,78,216,0.01)' },
               ],
             },
           },
@@ -678,14 +736,14 @@ function renderCharts(): void {
   if (diversionChart) {
     const current = run.value
     const option: EChartsOption = {
-      grid: { left: 8, right: 12, top: 26, bottom: 6, containLabel: true },
+      grid: { left: 8, right: 12, top: 28, bottom: 6, containLabel: true },
       tooltip: {
         trigger: 'axis',
         axisPointer: { type: 'shadow' },
-        backgroundColor: '#0f172a',
+        backgroundColor: 'rgba(15, 23, 42, 0.92)',
         borderWidth: 0,
         padding: [6, 9],
-        textStyle: { color: '#f8fafc', fontSize: 10 },
+        textStyle: { color: '#f8fafc', fontSize: 11 },
         formatter: '{b}<br/><b>{c}</b> 行',
       },
       xAxis: {
@@ -693,24 +751,24 @@ function renderCharts(): void {
         data: ['读取行数', '有效写入', '错误分流'],
         axisLine: { lineStyle: { color: '#e2e8f0' } },
         axisTick: { show: false },
-        axisLabel: { color: '#64748b', fontSize: 9 },
+        axisLabel: { color: '#64748b', fontSize: 10 },
       },
       yAxis: {
         type: 'value',
         minInterval: 1,
         splitLine: { lineStyle: { color: '#eef2f7' } },
-        axisLabel: { color: '#94a3b8', fontSize: 9 },
+        axisLabel: { color: '#94a3b8', fontSize: 10 },
       },
       series: [
         {
           type: 'bar',
-          barWidth: 34,
+          barWidth: 36,
           itemStyle: { borderRadius: [6, 6, 0, 0] },
           label: {
             show: true,
             position: 'top',
             color: '#475569',
-            fontSize: 9,
+            fontSize: 10,
             fontWeight: 700,
           },
           data: [
@@ -747,105 +805,126 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="ops-page">
-    <section class="ops-hero card">
-      <div class="hero-copy">
-        <p class="eyebrow">Runtime / Operations</p>
-        <h2>运行中心与审批控制台</h2>
-        <p class="hero-sub">
+  <div class="page ops-page">
+    <section class="page-hero">
+      <div class="page-hero__body">
+        <div class="page-hero__eyebrow">
+          <el-icon><Monitor /></el-icon>
+          <span>Runtime · Operations</span>
+        </div>
+        <h1>运行中心与审批控制台</h1>
+        <p>
           四眼职责分离审批、Ed25519 单次令牌 Commit、实时运行时监督与可解释根因诊断。
           当前身份：<strong>{{ auth.displayName }}</strong>（{{ auth.roleLabel }}）。
         </p>
-        <div class="hero-chips">
-          <span class="badge badge-amber">SoD 硬约束</span>
-          <span class="badge badge-brand">Ed25519 300s</span>
-          <span class="badge badge-cyan">RuntimeSupervisor</span>
-          <span class="badge badge-teal">Managed Rollback</span>
+        <div class="hero-tags">
+          <el-tag size="small" type="warning" effect="plain" round>SoD 硬约束</el-tag>
+          <el-tag size="small" effect="plain" round>Ed25519 300s</el-tag>
+          <el-tag size="small" type="info" effect="plain" round>RuntimeSupervisor</el-tag>
+          <el-tag size="small" type="success" effect="plain" round>Managed Rollback</el-tag>
         </div>
       </div>
-      <div class="hero-actions">
-        <RouterLink to="/studio" class="btn">Pipeline Studio</RouterLink>
-        <RouterLink to="/overview" class="btn">返回总览</RouterLink>
+      <div class="page-hero__actions">
+        <RouterLink to="/studio">
+          <el-button>Pipeline Studio</el-button>
+        </RouterLink>
+        <RouterLink to="/overview">
+          <el-button>返回总览</el-button>
+        </RouterLink>
       </div>
     </section>
 
-    <div v-if="notice" class="notice-banner" :class="`notice-${notice.tone}`">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>{{ notice.text }}</span>
-      <button type="button" aria-label="关闭提示" @click="notice = null">×</button>
-    </div>
+    <el-alert
+      v-if="notice"
+      :type="notice.tone === 'success' ? 'success' : 'info'"
+      show-icon
+      :title="notice.text"
+      @close="notice = null"
+    />
 
-    <div v-if="actionError" class="alert alert-danger">
-      <svg viewBox="0 0 20 20" aria-hidden="true">
-        <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>{{ actionError }}</span>
-    </div>
+    <el-alert
+      v-if="actionError"
+      type="error"
+      show-icon
+      :closable="false"
+      :title="actionError"
+    />
 
-    <div class="ops-kpis">
-      <article class="ops-kpi card">
-        <span>待四眼审批</span>
-        <strong>{{ pendingPrepCount }}</strong>
-        <small>准备单待 Checker 1 / Checker 2 独立决策</small>
+    <section class="metric-grid">
+      <article class="metric-card" style="--metric-accent: #b45309; --metric-bg: #fffbeb">
+        <div class="metric-card__top">
+          <span class="metric-card__label">待四眼审批</span>
+          <span class="metric-card__icon"><el-icon><Lock /></el-icon></span>
+        </div>
+        <strong class="metric-card__value">{{ pendingPrepCount }}</strong>
+        <span class="metric-card__hint">准备单待 Checker 1 / Checker 2 独立决策</span>
       </article>
-      <article class="ops-kpi card">
-        <span>双槽已通过</span>
-        <strong>{{ fullyApprovedCount }}</strong>
-        <small>等待 OPERATOR Commit 签发单次令牌</small>
+      <article class="metric-card" style="--metric-accent: #16a34a; --metric-bg: #ecfdf5">
+        <div class="metric-card__top">
+          <span class="metric-card__label">双槽已通过</span>
+          <span class="metric-card__icon"><el-icon><CircleCheck /></el-icon></span>
+        </div>
+        <strong class="metric-card__value">{{ fullyApprovedCount }}</strong>
+        <span class="metric-card__hint">等待 OPERATOR Commit 签发单次令牌</span>
       </article>
-      <article class="ops-kpi card">
-        <span>运行中作业</span>
-        <strong>{{ activeExecutionCount }}</strong>
-        <small>每 3 秒轮询运行详情与吞吐指标</small>
+      <article class="metric-card" style="--metric-accent: #1d4ed8; --metric-bg: #eff4ff">
+        <div class="metric-card__top">
+          <span class="metric-card__label">运行中作业</span>
+          <span class="metric-card__icon"><el-icon><Monitor /></el-icon></span>
+        </div>
+        <strong class="metric-card__value">{{ activeExecutionCount }}</strong>
+        <span class="metric-card__hint">每 3 秒轮询运行详情与吞吐指标</span>
       </article>
-      <article class="ops-kpi card">
-        <span>当前执行拒绝率</span>
-        <strong :class="{ 'kpi-danger': rejectionPct > maxRejectionPct }">
+      <article class="metric-card" style="--metric-accent: #dc2626; --metric-bg: #fef2f2">
+        <div class="metric-card__top">
+          <span class="metric-card__label">当前执行拒绝率</span>
+          <span class="metric-card__icon"><el-icon><Warning /></el-icon></span>
+        </div>
+        <strong class="metric-card__value" :class="{ 'text-danger': rejectionPct > maxRejectionPct }">
           {{ run ? formatPercent(rejectionPct) : '—' }}
         </strong>
-        <small>阈值 {{ formatPercent(maxRejectionPct) }} · 超限触发硬中断</small>
+        <span class="metric-card__hint">阈值 {{ formatPercent(maxRejectionPct) }} · 超限触发硬中断</span>
       </article>
-    </div>
+    </section>
 
     <!-- ============================== 审批区 ============================== -->
-    <section class="console-section">
-      <header class="console-head">
+    <section>
+      <div class="section-head">
         <div>
-          <p class="eyebrow">Four-Eyes Approval</p>
-          <h2 class="section-title">准备单与四眼审批</h2>
-          <p class="section-sub">准备单冻结事实、PDP 风险、预算配额与双槽独立审批</p>
+          <h2>准备单与四眼审批</h2>
+          <p>准备单冻结事实、PDP 风险、预算配额与双槽独立审批</p>
         </div>
-        <button type="button" class="btn btn-sm" :disabled="prepLoading" @click="loadPreparations()">
-          <svg :class="{ spin: prepLoading }" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+        <el-button size="small" :loading="prepLoading" @click="loadPreparations()">
+          <el-icon><Refresh /></el-icon>
           刷新准备单
-        </button>
-      </header>
-
-      <div v-if="prepError" class="alert alert-danger">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{{ prepError }}（Harness API 由 T4.5 交付，若尚未挂载请稍后刷新）</span>
+        </el-button>
       </div>
 
+      <el-alert
+        v-if="prepError"
+        type="error"
+        show-icon
+        :closable="false"
+        :title="`${prepError}（Harness API 由 T4.5 交付，若尚未挂载请稍后刷新）`"
+      />
+
       <div class="console-grid">
-        <aside class="queue-card card">
-          <header class="queue-head">
-            <strong>准备单队列</strong>
-            <span class="badge badge-outline">{{ preparations.length }}</span>
-          </header>
-          <div v-if="prepLoading" class="queue-loading">
-            <span class="mini-spinner" /> 正在加载准备单…
-          </div>
-          <div v-else-if="preparations.length === 0" class="queue-empty">
-            <strong>暂无准备单</strong>
-            <p>在 Pipeline Studio 冻结版本后提交 Prepare，准备单会出现在这里。</p>
-            <RouterLink to="/studio" class="btn btn-sm">前往 Studio</RouterLink>
-          </div>
+        <el-card shadow="never" class="queue-card">
+          <template #header>
+            <div class="queue-head">
+              <strong>准备单队列</strong>
+              <el-tag size="small" effect="plain" round>{{ preparations.length }}</el-tag>
+            </div>
+          </template>
+          <el-skeleton v-if="prepLoading" :rows="4" animated />
+          <el-empty v-else-if="preparations.length === 0" description="暂无准备单" :image-size="64">
+            <p class="queue-empty-hint">
+              在 Pipeline Studio 冻结版本后提交 Prepare，准备单会出现在这里。
+            </p>
+            <RouterLink to="/studio">
+              <el-button size="small">前往 Studio</el-button>
+            </RouterLink>
+          </el-empty>
           <div v-else class="queue-list">
             <button
               v-for="item in preparations"
@@ -855,15 +934,20 @@ onBeforeUnmount(() => {
               :class="{ active: selectedPrepId === item.id }"
               @click="selectPreparation(item.id)"
             >
-              <div class="queue-item-top">
-                <span class="badge" :class="riskMeta(item.pdp_risk_level).badge">
+              <div class="queue-item__top">
+                <el-tag size="small" :type="tagType(riskMeta(item.pdp_risk_level).badge)" effect="plain" round>
                   {{ riskMeta(item.pdp_risk_level).label }}
-                </span>
-                <span class="badge" :class="prepStatusMeta(item.status).badge">
+                </el-tag>
+                <el-tag
+                  size="small"
+                  :type="tagType(prepStatusMeta(item.status).badge)"
+                  effect="plain"
+                  round
+                >
                   {{ prepStatusMeta(item.status).label }}
-                </span>
+                </el-tag>
               </div>
-              <strong class="queue-id">{{ shortId(item.id) }}</strong>
+              <strong class="queue-id">{{ mediumId(item.id) }}</strong>
               <span class="queue-meta">
                 Maker {{ shortId(item.maker_id) }} · {{ item.environment }} ·
                 {{ item.approval_slots.length }} 槽位
@@ -873,7 +957,7 @@ onBeforeUnmount(() => {
               </span>
             </button>
           </div>
-        </aside>
+        </el-card>
 
         <div class="prep-main">
           <PreparationApprovalCard
@@ -886,21 +970,17 @@ onBeforeUnmount(() => {
             @approve="handleApprove"
             @commit="handleCommit"
           />
-          <div v-else class="card empty-state prep-empty">
-            <span class="empty-glyph">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M4 5h16v14H4zM8 9h8M8 13h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-              </svg>
-            </span>
-            <strong>请选择一张准备单</strong>
-            <p>左侧队列展示当前租户的全部 Preparation，选择后可查看冻结事实与审批槽位。</p>
-          </div>
+          <el-empty v-else description="请选择一张准备单" :image-size="72">
+            <p class="queue-empty-hint">左侧队列展示当前租户的全部 Preparation，选择后可查看冻结事实与审批槽位。</p>
+          </el-empty>
 
-          <div v-if="commitResult" class="commit-result card">
-            <header>
-              <span class="badge badge-brand">COMMIT SUCCEEDED</span>
-              <span class="capability-ttl">Ed25519 单次令牌 · 300s TTL</span>
-            </header>
+          <el-card v-if="commitResult" shadow="never" class="commit-result">
+            <template #header>
+              <div class="commit-result__head">
+                <el-tag size="small" effect="plain" round>COMMIT SUCCEEDED</el-tag>
+                <span class="commit-ttl">Ed25519 单次令牌 · 300s TTL</span>
+              </div>
+            </template>
             <div class="commit-grid">
               <div>
                 <span>execution_run_id</span>
@@ -919,65 +999,64 @@ onBeforeUnmount(() => {
                 <code>{{ commitResult.ledger_hash }}</code>
               </div>
             </div>
-          </div>
+          </el-card>
         </div>
       </div>
     </section>
 
     <!-- ============================== 执行区 ============================== -->
-    <section ref="executionSection" class="console-section">
-      <header class="console-head">
+    <section ref="executionSection">
+      <div class="section-head">
         <div>
-          <p class="eyebrow">Runtime Supervision</p>
-          <h2 class="section-title">执行监控与质量诊断</h2>
-          <p class="section-sub">状态步进、吞吐曲线、有效 / 错误分流、错误码分布与受管回滚</p>
+          <h2>执行监控与质量诊断</h2>
+          <p>状态步进、吞吐曲线、有效 / 错误分流、错误码分布与受管回滚</p>
         </div>
-        <div class="console-head-actions">
-          <span v-if="polling" class="polling-chip"><span class="polling-dot" /> 实时轮询 3s</span>
-          <button type="button" class="btn btn-sm" :disabled="executionsLoading" @click="loadExecutions()">
+        <div class="section-actions">
+          <el-tag v-if="polling" size="small" type="success" effect="plain" round>
+            实时轮询 3s
+          </el-tag>
+          <el-button size="small" :loading="executionsLoading" @click="loadExecutions()">
             刷新运行
-          </button>
+          </el-button>
         </div>
-      </header>
-
-      <div v-if="executionsError" class="alert alert-danger">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{{ executionsError }}（Executions API 由 T5.4 交付，若尚未挂载请稍后刷新）</span>
       </div>
 
+      <el-alert
+        v-if="executionsError"
+        type="error"
+        show-icon
+        :closable="false"
+        :title="`${executionsError}（Executions API 由 T5.4 交付，若尚未挂载请稍后刷新）`"
+      />
+
       <div class="console-grid">
-        <aside class="queue-card card">
-          <header class="queue-head">
-            <strong>运行实例</strong>
-            <span class="badge badge-outline">{{ executions.length }}</span>
-          </header>
-          <div v-if="executionsLoading" class="queue-loading">
-            <span class="mini-spinner" /> 正在加载运行列表…
-          </div>
-          <div v-else-if="executions.length === 0" class="queue-empty">
-            <strong>暂无运行实例</strong>
-            <p>双槽审批通过并由 Operator Commit 后，ExecutionRun 会自动出现在这里。</p>
-          </div>
+        <el-card shadow="never" class="queue-card">
+          <template #header>
+            <div class="queue-head">
+              <strong>运行实例</strong>
+              <el-tag size="small" effect="plain" round>{{ executions.length }}</el-tag>
+            </div>
+          </template>
+          <el-skeleton v-if="executionsLoading" :rows="4" animated />
+          <el-empty v-else-if="executions.length === 0" description="暂无运行实例" :image-size="64">
+            <p class="queue-empty-hint">双槽审批通过并由 Operator Commit 后，ExecutionRun 会自动出现在这里。</p>
+          </el-empty>
           <div v-else class="queue-list">
             <button
               v-for="item in executions"
               :key="item.id"
               type="button"
-              class="queue-item run-item"
+              class="queue-item"
               :class="{ active: selectedRunId === item.id }"
               @click="selectExecution(item.id)"
             >
-              <div class="queue-item-top">
-                <span class="badge" :class="STATUS_META[item.status].badge">
+              <div class="queue-item__top">
+                <el-tag size="small" :type="tagType(STATUS_META[item.status].badge)" effect="plain" round>
                   {{ STATUS_META[item.status].label }}
-                </span>
+                </el-tag>
                 <span class="run-id">{{ shortId(item.id) }}</span>
               </div>
-              <strong class="run-title">
-                {{ item.pipeline_name || `Run ${shortId(item.id)}` }}
-              </strong>
+              <strong class="queue-id">{{ item.pipeline_name || `Run ${shortId(item.id)}` }}</strong>
               <span class="queue-meta">
                 版本 {{ item.version_sha256 ? `${item.version_sha256.slice(0, 10)}…` : '—' }} ·
                 有效 {{ formatNumber(item.valid_write_rows) }} · 错误
@@ -988,31 +1067,23 @@ onBeforeUnmount(() => {
               </span>
             </button>
           </div>
-        </aside>
+        </el-card>
 
         <div class="exec-main">
-          <div v-if="detailLoading && !executionDetail" class="card exec-loading">
-            <span class="mini-spinner" /> 正在加载运行详情…
-          </div>
+          <el-card v-if="detailLoading && !executionDetail" shadow="never">
+            <el-skeleton :rows="5" animated />
+          </el-card>
 
-          <div v-else-if="!executionDetail" class="card empty-state exec-empty">
-            <span class="empty-glyph">
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 8v4l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-              </svg>
-            </span>
-            <strong>请选择一次运行实例</strong>
-            <p>运行详情将展示实时指标、质量报告、错误码分布与根因诊断。</p>
-          </div>
+          <el-empty v-else-if="!executionDetail" description="请选择一次运行实例" :image-size="72">
+            <p class="queue-empty-hint">运行详情将展示实时指标、质量报告、错误码分布与根因诊断。</p>
+          </el-empty>
 
           <template v-else>
-            <div class="exec-header card">
+            <el-card shadow="never" class="exec-header">
               <div class="exec-title">
                 <span class="exec-status-dot" :style="{ background: statusMeta.color }" />
                 <div>
-                  <h3>
-                    {{ run?.pipeline_name || `ExecutionRun ${shortId(run?.id)}` }}
-                  </h3>
+                  <h3>{{ run?.pipeline_name || `ExecutionRun ${shortId(run?.id)}` }}</h3>
                   <p>
                     <code>{{ shortId(run?.id) }}</code> ·
                     版本 <code>{{ run?.version_sha256?.slice(0, 10) || shortId(run?.pipeline_version_id) }}</code> ·
@@ -1021,33 +1092,46 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="exec-actions">
-                <span class="badge" :class="statusMeta.badge">{{ statusMeta.label }}</span>
-                <button
+                <el-tag size="small" :type="tagType(statusMeta.badge)" effect="plain" round>
+                  {{ statusMeta.label }}
+                </el-tag>
+                <el-tag v-if="run?.paused" size="small" type="warning" effect="plain" round>
+                  已暂停
+                </el-tag>
+                <el-button
+                  v-if="isActive && isOperator"
+                  size="small"
+                  :loading="pausing"
+                  @click="run?.paused ? resumeRun() : pauseRun()"
+                >
+                  {{ run?.paused ? '恢复执行' : '暂停执行' }}
+                </el-button>
+                <el-button
                   v-if="canAbort"
-                  type="button"
-                  class="btn btn-sm btn-danger-outline"
-                  :disabled="aborting"
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="aborting"
                   @click="abortRun"
                 >
-                  {{ aborting ? '中断中…' : '人工紧急中断' }}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="detailLoading"
-                  @click="refreshExecution(selectedRunId)"
-                >
+                  人工紧急中断
+                </el-button>
+                <el-button size="small" :loading="detailLoading" @click="refreshExecution(selectedRunId)">
                   刷新
-                </button>
+                </el-button>
               </div>
-            </div>
+            </el-card>
 
-            <div v-if="detailError" class="alert alert-danger">
-              <span>{{ detailError }}</span>
-            </div>
+            <el-alert
+              v-if="detailError"
+              type="error"
+              show-icon
+              :closable="false"
+              :title="detailError"
+            />
 
             <!-- stepper -->
-            <div class="stepper card">
+            <el-card shadow="never" class="stepper-card">
               <ol class="step-list">
                 <li
                   v-for="step in stepper"
@@ -1056,12 +1140,8 @@ onBeforeUnmount(() => {
                   :class="`step-${step.state}`"
                 >
                   <span class="step-dot">
-                    <svg v-if="step.state === 'done'" viewBox="0 0 20 20" aria-hidden="true">
-                      <path d="m5 10.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                    <svg v-else-if="step.state === 'failed'" viewBox="0 0 20 20" aria-hidden="true">
-                      <path d="m6 6 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                    </svg>
+                    <el-icon v-if="step.state === 'done'"><CircleCheck /></el-icon>
+                    <el-icon v-else-if="step.state === 'failed'"><CircleClose /></el-icon>
                     <span v-else>{{ step.index + 1 }}</span>
                   </span>
                   <div class="step-copy">
@@ -1070,53 +1150,62 @@ onBeforeUnmount(() => {
                   </div>
                 </li>
               </ol>
-              <div v-if="branchState" class="branch-step" :class="`branch-${branchState.tone}`">
-                <span class="branch-arrow">↳</span>
-                <strong>{{ branchState.label }}</strong>
-                <span>{{ branchState.detail }}</span>
-              </div>
-            </div>
+              <el-alert
+                v-if="branchState"
+                class="branch-step"
+                :type="
+                  branchState.tone === 'danger'
+                    ? 'error'
+                    : branchState.tone === 'warning'
+                      ? 'warning'
+                      : 'info'
+                "
+                show-icon
+                :closable="false"
+                :title="`${branchState.label} · ${branchState.detail}`"
+              />
+            </el-card>
 
             <!-- metrics -->
-            <div class="metrics-grid">
-              <article class="metric card">
+            <div class="exec-metrics">
+              <article class="mini-metric">
                 <span>读取行数</span>
                 <strong>{{ formatNumber(run?.read_rows) }}</strong>
                 <small>read_rows</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>有效写入</span>
-                <strong class="metric-green">{{ formatNumber(run?.valid_write_rows) }}</strong>
+                <strong class="text-success">{{ formatNumber(run?.valid_write_rows) }}</strong>
                 <small>valid_write_rows</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>错误分流</span>
-                <strong class="metric-red">{{ formatNumber(run?.error_redirect_rows) }}</strong>
+                <strong class="text-danger">{{ formatNumber(run?.error_redirect_rows) }}</strong>
                 <small>error_redirect_rows</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>拒绝率</span>
-                <strong :class="{ 'metric-red': rejectionPct > maxRejectionPct }">
+                <strong :class="{ 'text-danger': rejectionPct > maxRejectionPct }">
                   {{ formatPercent(rejectionPct) }}
                 </strong>
                 <small>阈值 {{ formatPercent(maxRejectionPct) }}</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>输出放大比</span>
                 <strong>{{ amplification ? `${amplification.toFixed(2)}x` : '—' }}</strong>
                 <small>amplification_ratio</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>平均吞吐</span>
                 <strong>{{ throughput ? formatNumber(Math.round(throughput)) : '—' }}</strong>
                 <small>rows/s</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>写入字节</span>
                 <strong>{{ formatBytes(run?.write_bytes) }}</strong>
                 <small>write_bytes</small>
               </article>
-              <article class="metric card">
+              <article class="mini-metric">
                 <span>执行时长</span>
                 <strong>{{ durationText }}</strong>
                 <small>{{ run?.engine_job_id || 'engine job —' }}</small>
@@ -1125,43 +1214,78 @@ onBeforeUnmount(() => {
 
             <!-- charts -->
             <div class="chart-grid">
-              <article class="card chart-card">
-                <header class="chart-head">
-                  <div>
-                    <h3>实时吞吐量</h3>
-                    <p>本地轮询采样 · {{ throughputHistory.length }} 点</p>
+              <el-card shadow="never">
+                <template #header>
+                  <div class="chart-head">
+                    <div>
+                      <h3>实时吞吐量</h3>
+                      <p>本地轮询采样 · {{ throughputHistory.length }} 点</p>
+                    </div>
+                    <el-tag size="small" effect="plain" round>rows/s</el-tag>
                   </div>
-                  <span class="badge badge-brand">rows/s</span>
-                </header>
+                </template>
                 <div ref="throughputEl" class="chart-canvas" role="img" aria-label="实时吞吐量曲线" />
-              </article>
-              <article class="card chart-card">
-                <header class="chart-head">
-                  <div>
-                    <h3>有效 / 错误分流</h3>
-                    <p>读取 vs 影子表写入 vs 错误表</p>
+              </el-card>
+              <el-card shadow="never">
+                <template #header>
+                  <div class="chart-head">
+                    <div>
+                      <h3>有效 / 错误分流</h3>
+                      <p>读取 vs 影子表写入 vs 错误表</p>
+                    </div>
+                    <el-tag size="small" type="success" effect="plain" round>
+                      {{ formatPercent(100 - rejectionPct) }} 有效
+                    </el-tag>
                   </div>
-                  <span class="badge badge-green">{{ formatPercent(100 - rejectionPct) }} 有效</span>
-                </header>
+                </template>
                 <div ref="diversionEl" class="chart-canvas" role="img" aria-label="有效与错误分流行数对比图" />
-              </article>
+              </el-card>
             </div>
+
+            <!-- runtime logs -->
+            <el-card shadow="never">
+              <template #header>
+                <div class="chart-head">
+                  <div>
+                    <h3>运行日志</h3>
+                    <p>批次边界与引擎/监督事件 · 最近 {{ logs.length }} 条</p>
+                  </div>
+                  <el-button size="small" text :loading="logsLoading" @click="run && loadLogs(run.id)">
+                    刷新日志
+                  </el-button>
+                </div>
+              </template>
+              <div v-if="logs.length === 0" class="log-empty">暂无运行日志</div>
+              <div v-else class="log-list">
+                <div v-for="(entry, index) in logs" :key="index" class="log-entry">
+                  <span class="log-time">{{ new Date(entry.timestamp).toLocaleTimeString('zh-CN', { hour12: false }) }}</span>
+                  <el-tag
+                    size="small"
+                    :type="entry.level === 'ERROR' ? 'danger' : entry.level === 'WARNING' ? 'warning' : 'info'"
+                    effect="plain"
+                  >
+                    {{ entry.level }}
+                  </el-tag>
+                  <span class="log-message">{{ entry.message }}</span>
+                </div>
+              </div>
+            </el-card>
 
             <!-- table counts -->
             <div class="table-counts">
-              <div class="count-card card">
+              <div class="count-card">
                 <span>正式表行数</span>
                 <strong>{{ formatNumber(executionDetail?.target_table_row_count) }}</strong>
               </div>
-              <div class="count-card card">
+              <div class="count-card">
                 <span>影子表行数</span>
                 <strong>{{ formatNumber(executionDetail?.shadow_table_row_count) }}</strong>
               </div>
-              <div class="count-card card">
+              <div class="count-card">
                 <span>错误表行数</span>
-                <strong class="metric-red">{{ formatNumber(executionDetail?.error_table_row_count) }}</strong>
+                <strong class="text-danger">{{ formatNumber(executionDetail?.error_table_row_count) }}</strong>
               </div>
-              <div class="count-card card">
+              <div class="count-card">
                 <span>原子 Swap</span>
                 <strong>{{ quality?.swap_executed ? '已执行' : '未执行' }}</strong>
               </div>
@@ -1169,89 +1293,79 @@ onBeforeUnmount(() => {
 
             <!-- quality -->
             <div class="quality-grid">
-              <section class="card panel">
-                <header class="panel-head">
-                  <h3>错误码分布</h3>
-                  <span class="badge badge-outline">{{ errorCodes.length }} 类</span>
-                </header>
-                <div v-if="errorCodes.length === 0" class="panel-empty">暂无错误分流记录</div>
-                <table v-else class="data-table">
-                  <thead>
-                    <tr>
-                      <th>ErrorCode</th>
-                      <th>行数</th>
-                      <th>占比</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in errorCodes" :key="row.code">
-                      <td><code class="error-code">{{ row.code }}</code></td>
-                      <td>{{ formatNumber(row.count) }}</td>
-                      <td>
-                        <div class="pct-cell">
-                          <span class="pct-bar"><i :style="{ width: `${row.pct}%` }" /></span>
-                          <span>{{ row.pct.toFixed(1) }}%</span>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </section>
+              <el-card shadow="never">
+                <template #header>
+                  <div class="chart-head">
+                    <h3>错误码分布</h3>
+                    <el-tag size="small" effect="plain" round>{{ errorCodes.length }} 类</el-tag>
+                  </div>
+                </template>
+                <el-table v-if="errorCodes.length > 0" :data="errorCodes" size="small">
+                  <el-table-column label="ErrorCode" min-width="130">
+                    <template #default="{ row }">
+                      <code class="error-code">{{ row.code }}</code>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="行数" width="80">
+                    <template #default="{ row }">{{ formatNumber(row.count) }}</template>
+                  </el-table-column>
+                  <el-table-column label="占比" min-width="110">
+                    <template #default="{ row }">
+                      <div class="pct-cell">
+                        <el-progress :percentage="row.pct" :stroke-width="6" :show-text="false" />
+                        <span>{{ row.pct.toFixed(1) }}%</span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <el-empty v-else description="暂无错误分流记录" :image-size="56" />
+              </el-card>
 
-              <section class="card panel">
-                <header class="panel-head">
-                  <h3>脱敏违规样本</h3>
-                  <span class="badge badge-amber">已脱敏</span>
-                </header>
-                <div v-if="sampleRows.length === 0" class="panel-empty">暂无违规样本</div>
-                <div v-else class="data-table-wrap sample-wrap">
-                  <table class="data-table sample-table">
-                    <thead>
-                      <tr>
-                        <th v-for="column in sampleColumns" :key="column">{{ column }}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="(row, index) in sampleRows" :key="index">
-                        <td
-                          v-for="column in sampleColumns"
-                          :key="column"
-                          :class="{ 'cell-masked': isMasked(row[column]) }"
-                        >
-                          <mark v-if="isMasked(row[column])" class="masked">
-                            {{ cellText(row[column]) }}
-                          </mark>
-                          <span v-else>{{ cellText(row[column]) }}</span>
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+              <el-card shadow="never">
+                <template #header>
+                  <div class="chart-head">
+                    <h3>脱敏违规样本</h3>
+                    <el-tag size="small" type="warning" effect="plain" round>已脱敏</el-tag>
+                  </div>
+                </template>
+                <el-table
+                  v-if="sampleRows.length > 0"
+                  :data="sampleRows"
+                  size="small"
+                  border
+                >
+                  <el-table-column v-for="column in sampleColumns" :key="column" :min-width="120">
+                    <template #header><code>{{ column }}</code></template>
+                    <template #default="{ row }">
+                      <mark v-if="isMasked(row[column])" class="masked">{{ cellText(row[column]) }}</mark>
+                      <span v-else>{{ cellText(row[column]) }}</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <el-empty v-else description="暂无违规样本" :image-size="56" />
+              </el-card>
             </div>
 
             <!-- root cause -->
-            <section v-if="showDiagnosis" class="root-cause">
-              <header class="root-head">
-                <span class="root-icon">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12 9v4m0 4h.01M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                </span>
-                <div>
-                  <p class="root-kicker">Root Cause Diagnosis</p>
-                  <h3>可解释根因诊断</h3>
-                  <p class="root-sub">
-                    {{
-                      diagnosis?.summary_zh ||
-                      '运行时监督触发硬中断，禁止进入原子 Swap；请检查错误码分布与违规样本。'
-                    }}
-                  </p>
+            <el-card v-if="showDiagnosis" shadow="never" class="root-cause">
+              <template #header>
+                <div class="root-head">
+                  <span class="root-icon"><el-icon><Warning /></el-icon></span>
+                  <div>
+                    <p class="root-kicker">Root Cause Diagnosis</p>
+                    <h3>可解释根因诊断</h3>
+                    <p class="root-sub">
+                      {{
+                        diagnosis?.summary_zh ||
+                        '运行时监督触发硬中断，禁止进入原子 Swap；请检查错误码分布与违规样本。'
+                      }}
+                    </p>
+                  </div>
+                  <el-tag size="small" type="danger" effect="plain" round>
+                    {{ diagnosis?.breach_type || run?.status }}
+                  </el-tag>
                 </div>
-                <span class="badge badge-red">
-                  {{ diagnosis?.breach_type || run?.status }}
-                </span>
-              </header>
+              </template>
 
               <div class="root-grid">
                 <div class="root-metric">
@@ -1271,20 +1385,18 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="root-metric">
                   <span>受影响行数</span>
-                  <strong>
-                    {{ formatNumber(diagnosis?.total_error_rows ?? run?.error_redirect_rows) }}
-                  </strong>
+                  <strong>{{ formatNumber(diagnosis?.total_error_rows ?? run?.error_redirect_rows) }}</strong>
                   <small>error_redirect_rows</small>
                 </div>
               </div>
 
               <div v-if="diagnosis?.engine_error" class="root-engine-error">
-                <span class="root-suggestion-label">引擎异常（已脱敏）</span>
+                <span class="root-label">引擎异常（已脱敏）</span>
                 <code>{{ diagnosis.engine_error }}</code>
               </div>
 
               <div v-if="diagnosis?.remediation_suggestions?.length" class="root-suggestions">
-                <span class="root-suggestion-label">修复建议</span>
+                <span class="root-label">修复建议</span>
                 <ul>
                   <li v-for="(suggestion, index) in diagnosis.remediation_suggestions" :key="index">
                     {{ suggestion }}
@@ -1293,14 +1405,17 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="diagnosis?.sample_corrupted_values_masked?.length" class="root-samples">
-                <span class="root-suggestion-label">样本已脱敏</span>
+                <span class="root-label">样本已脱敏</span>
                 <div class="sample-chips">
-                  <code
+                  <el-tag
                     v-for="(sample, index) in diagnosis.sample_corrupted_values_masked.slice(0, 6)"
                     :key="index"
+                    size="small"
+                    type="warning"
+                    effect="plain"
                   >
                     {{ cellText(sample) }}
-                  </code>
+                  </el-tag>
                 </div>
               </div>
 
@@ -1317,17 +1432,17 @@ onBeforeUnmount(() => {
                     }}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  class="btn rollback-button"
+                <el-button
+                  type="danger"
+                  plain
+                  :loading="rollingBack"
                   :disabled="!canRollback"
                   @click="rollbackRun"
                 >
-                  <span v-if="rollingBack" class="mini-spinner" />
                   {{ rollingBack ? '回滚中…' : '一键触发受管回滚' }}
-                </button>
+                </el-button>
               </footer>
-            </section>
+            </el-card>
           </template>
         </div>
       </div>
@@ -1336,175 +1451,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.ops-page {
-  display: flex;
-  flex-direction: column;
-  gap: 13px;
-}
-
-.ops-hero {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 22px;
-  padding: 20px 22px;
-  background: linear-gradient(120deg, #ffffff 0%, #fffdf8 55%, #fff8ec 100%);
-}
-
-.hero-copy {
-  max-width: 880px;
-}
-
-.ops-hero h2 {
-  margin: 0 0 5px;
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
-}
-
-.hero-sub {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.65;
-  color: var(--slate-600);
-}
-
-.hero-sub strong {
-  color: var(--amber);
-}
-
-.hero-chips {
+.hero-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 10px;
-}
-
-.hero-actions {
-  display: flex;
   gap: 8px;
-  flex: none;
-  padding-top: 4px;
-}
-
-.notice-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: 9px;
-  border: 1px solid #bbf7d0;
-  background: #f0fdf4;
-  color: #15803d;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.notice-banner svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
-
-.notice-banner button {
-  margin-left: auto;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font-size: 16px;
-  cursor: pointer;
-}
-
-.ops-kpis {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.ops-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 11px 13px;
-}
-
-.ops-kpi > span {
-  font-size: 8.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--slate-400);
-}
-
-.ops-kpi strong {
-  font-size: 22px;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  color: var(--ink-900);
-  font-variant-numeric: tabular-nums;
-}
-
-.ops-kpi strong.kpi-danger {
-  color: var(--red);
-}
-
-.ops-kpi small {
-  font-size: 8.5px;
-  line-height: 1.4;
-  color: var(--slate-500);
-}
-
-.console-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.console-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.console-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.polling-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  background: #ecfdf5;
-  border: 1px solid #d1fae5;
-  color: #047857;
-  font-size: 8.5px;
-  font-weight: 700;
-}
-
-.polling-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #22c55e;
-  animation: ops-pulse 1.2s ease-in-out infinite;
+  margin-top: 12px;
 }
 
 .console-grid {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: minmax(270px, 320px) minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
+  margin-top: 12px;
 }
 
-.queue-card {
-  overflow: hidden;
+.queue-card :deep(.el-card__body) {
+  padding: 8px;
 }
 
 .queue-head {
@@ -1512,321 +1475,216 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 11px;
-  border-bottom: 1px solid var(--border);
-  background: var(--slate-50);
-}
-
-.queue-head strong {
-  font-size: 10px;
-  font-weight: 800;
-  color: var(--ink-800);
-}
-
-.queue-loading,
-.queue-empty {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 16px 12px;
-  font-size: 9.5px;
-  color: var(--slate-500);
-}
-
-.queue-loading {
-  flex-direction: row;
-  align-items: center;
-}
-
-.queue-empty strong {
-  font-size: 10.5px;
-  color: var(--ink-800);
-}
-
-.queue-empty p {
-  margin: 0;
-  font-size: 9px;
-  line-height: 1.45;
+  font-size: 13px;
+  color: var(--app-text-strong);
 }
 
 .queue-list {
   display: flex;
   flex-direction: column;
-  max-height: 660px;
+  gap: 7px;
+  max-height: 560px;
   overflow-y: auto;
 }
 
 .queue-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border: none;
-  border-bottom: 1px solid var(--slate-100);
-  background: transparent;
+  gap: 3px;
+  padding: 10px 11px;
+  border: 1px solid #eef2f7;
+  border-radius: 9px;
+  background: #fff;
   text-align: left;
   cursor: pointer;
-  transition: background 0.14s ease;
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease;
 }
 
 .queue-item:hover {
-  background: #fafbff;
+  border-color: #c3d2fa;
+  background: #fbfdff;
 }
 
 .queue-item.active {
-  background: var(--brand-soft);
-  box-shadow: inset 3px 0 0 var(--brand);
+  border-color: #1d4ed8;
+  background: #f5f8ff;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.08);
 }
 
-.queue-item-top {
+.queue-item__top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-}
-
-.queue-id {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  color: var(--slate-600);
-}
-
-.queue-meta,
-.queue-expire {
-  overflow: hidden;
-  font-size: 8px;
-  color: var(--slate-500);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.queue-expire {
-  font-family: var(--font-mono);
-  color: var(--slate-400);
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .run-id {
   margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--slate-400);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10px;
+  color: #94a3b8;
 }
 
-.run-title {
-  overflow: hidden;
-  font-size: 9.5px;
-  color: var(--ink-800);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.queue-id {
+  font-size: 12px;
+  color: var(--app-text-strong);
+  word-break: break-all;
+}
+
+.queue-meta {
+  font-size: 10.5px;
+  color: var(--app-text-muted);
+}
+
+.queue-expire {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.queue-empty-hint {
+  margin: 0 0 12px;
+  max-width: 46ch;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
 .prep-main,
 .exec-main {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 14px;
   min-width: 0;
 }
 
-.prep-empty,
-.exec-empty {
-  padding: 55px 18px;
-}
-
-.commit-result {
-  padding: 11px 13px;
-  border-color: #dbe2ff;
-  background: linear-gradient(120deg, #f8faff, #f5f3ff);
-}
-
-.commit-result header {
+.commit-result__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
 }
 
-.capability-ttl {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--brand-600);
+.commit-ttl {
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .commit-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 8px;
+  gap: 10px;
 }
 
-.commit-grid > div {
+.commit-grid div {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  min-width: 0;
+  gap: 3px;
 }
 
 .commit-grid span {
-  font-size: 7.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--slate-400);
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .commit-grid code {
-  overflow: hidden;
-  font-size: 8.5px;
-  color: var(--brand-600);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 10.5px;
+  word-break: break-all;
 }
 
-.exec-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 60px 18px;
-  font-size: 10px;
-  color: var(--slate-500);
-}
-
-.exec-header {
+.exec-header :deep(.el-card__body) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 14px;
   flex-wrap: wrap;
-  padding: 11px 13px;
+  padding: 15px 18px;
 }
 
 .exec-title {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
 }
 
 .exec-status-dot {
-  width: 8px;
-  height: 8px;
-  flex: none;
+  width: 9px;
+  height: 9px;
+  margin-top: 6px;
   border-radius: 50%;
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
 }
 
 .exec-title h3 {
   margin: 0;
-  font-size: 12px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .exec-title p {
-  margin: 1px 0 0;
-  font-size: 8.5px;
-  color: var(--slate-500);
-}
-
-.exec-title code {
-  font-size: 8px;
-  color: var(--brand-600);
+  margin: 3px 0 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .exec-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.btn-danger-outline {
-  border-color: #fecaca;
-  color: #b91c1c;
-}
-
-.btn-danger-outline:hover:not(:disabled) {
-  border-color: #f87171;
-  background: #fef2f2;
-  color: #991b1b;
-}
-
-/* stepper */
-.stepper {
-  padding: 11px 13px;
+.stepper-card :deep(.el-card__body) {
+  padding: 16px 18px;
 }
 
 .step-list {
-  display: flex;
-  align-items: flex-start;
-  gap: 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
   margin: 0;
   padding: 0;
   list-style: none;
-  overflow-x: auto;
 }
 
 .step-item {
   position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  flex: 1;
-  min-width: 120px;
-  padding-right: 12px;
-}
-
-.step-item::after {
-  content: '';
-  position: absolute;
-  top: 11px;
-  right: 4px;
-  width: 10px;
-  height: 1px;
-  background: var(--slate-200);
-}
-
-.step-item:last-child::after {
-  display: none;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
 }
 
 .step-dot {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
-  flex: none;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
-  border: 1px solid var(--slate-200);
-  background: #fff;
-  color: var(--slate-400);
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 800;
-}
-
-.step-dot svg {
-  width: 12px;
-  height: 12px;
+  background: #f1f5f9;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .step-done .step-dot {
-  border-color: #bbf7d0;
   background: #dcfce7;
   color: #15803d;
 }
 
 .step-active .step-dot {
-  border-color: #c7d2fe;
-  background: var(--brand);
-  color: #fff;
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+  background: #dbe4ff;
+  color: #1d4ed8;
+  box-shadow: 0 0 0 4px rgba(29, 78, 216, 0.1);
 }
 
 .step-failed .step-dot {
-  border-color: #fecaca;
   background: #fee2e2;
   color: #b91c1c;
 }
@@ -1834,562 +1692,368 @@ onBeforeUnmount(() => {
 .step-copy {
   display: flex;
   flex-direction: column;
-  min-width: 0;
+  line-height: 1.35;
 }
 
 .step-copy strong {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  color: var(--slate-500);
-  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--app-text-strong);
 }
 
 .step-copy span {
-  overflow: hidden;
-  font-size: 7.5px;
-  color: var(--slate-400);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.step-done .step-copy strong {
-  color: #15803d;
-}
-
-.step-active .step-copy strong {
-  color: var(--brand-600);
-}
-
-.step-failed .step-copy strong {
-  color: #b91c1c;
+  font-size: 10px;
+  color: var(--app-text-muted);
 }
 
 .branch-step {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 5px 8px;
-  border-radius: 7px;
-  font-size: 8.5px;
+  margin-top: 12px;
 }
 
-.branch-danger {
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #b91c1c;
-}
-
-.branch-warning {
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #b45309;
-}
-
-.branch-neutral {
-  background: var(--slate-50);
-  border: 1px solid var(--slate-200);
-  color: var(--slate-600);
-}
-
-.branch-arrow {
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.branch-step strong {
-  font-family: var(--font-mono);
-  font-size: 8px;
-}
-
-/* metrics */
-.metrics-grid {
+.exec-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 7px;
+  gap: 10px;
 }
 
-.metric {
+.mini-metric {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 8px 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--app-border);
+  border-radius: 11px;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.04);
 }
 
-.metric > span {
-  font-size: 7.5px;
+.mini-metric span {
+  font-size: 11px;
+  color: var(--app-text-muted);
+}
+
+.mini-metric strong {
+  margin: 3px 0 1px;
+  font-size: 19px;
   font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--slate-400);
-}
-
-.metric strong {
-  font-size: 16px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
+  color: var(--app-text-strong);
   font-variant-numeric: tabular-nums;
 }
 
-.metric small {
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  color: var(--slate-400);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.mini-metric small {
+  font-size: 10px;
+  color: #94a3b8;
 }
 
-.metric-green {
-  color: #15803d !important;
-}
-
-.metric-red {
-  color: var(--red) !important;
-}
-
-/* charts */
 .chart-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
-.chart-card {
-  padding: 9px 11px 5px;
+.chart-grid :deep(.el-card__body) {
+  padding: 10px 14px;
 }
 
 .chart-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
 }
 
 .chart-head h3 {
   margin: 0;
-  font-size: 10px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .chart-head p {
-  margin: 1px 0 0;
-  font-size: 8px;
-  color: var(--slate-400);
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .chart-canvas {
-  width: 100%;
-  height: 190px;
+  height: 230px;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px 2px;
+}
+
+.log-entry {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--app-text-muted);
+}
+
+.log-time {
+  flex-shrink: 0;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.log-message {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.log-empty {
+  padding: 18px 4px;
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
 }
 
 .table-counts {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 7px;
+  gap: 10px;
 }
 
 .count-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
+  flex-direction: column;
+  padding: 12px 14px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: #fff;
 }
 
 .count-card span {
-  font-size: 8.5px;
-  color: var(--slate-500);
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
 .count-card strong {
-  font-size: 13px;
-  font-weight: 800;
-  color: var(--ink-900);
-  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--app-text-strong);
 }
 
-/* quality */
 .quality-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.panel {
-  padding: 10px 11px;
-  min-width: 0;
-}
-
-.panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 7px;
-}
-
-.panel-head h3 {
-  margin: 0;
-  font-size: 10px;
-  font-weight: 800;
-  color: var(--ink-900);
-}
-
-.panel-empty {
-  padding: 18px 8px;
-  text-align: center;
-  font-size: 9px;
-  color: var(--slate-400);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .error-code {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 700;
   color: #b91c1c;
-  background: #fef2f2;
-  border-radius: 3px;
-  padding: 0 4px;
+  font-size: 11px;
 }
 
 .pct-cell {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 110px;
+  gap: 8px;
 }
 
-.pct-bar {
+.pct-cell .el-progress {
   flex: 1;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--slate-100);
-  overflow: hidden;
+  min-width: 52px;
 }
 
-.pct-bar i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #f87171, #dc2626);
-}
-
-.pct-cell > span:last-child {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--slate-500);
-  width: 38px;
+.pct-cell span {
+  width: 42px;
+  font-size: 10.5px;
+  color: var(--app-text-muted);
   text-align: right;
-}
-
-.sample-wrap {
-  max-height: 190px;
-  border: none;
-}
-
-.sample-table {
-  width: max-content;
-  min-width: 100%;
-}
-
-.sample-table td,
-.sample-table th {
-  font-size: 8px;
-  padding: 5px 7px;
-  white-space: nowrap;
-}
-
-.cell-masked {
-  background: #fffbeb;
-}
-
-/* root cause */
-.root-cause {
-  padding: 13px 14px;
-  border: 1.5px solid #fca5a5;
-  border-radius: 12px;
-  background: linear-gradient(150deg, #fff7f7, #fff1f2);
-  box-shadow: 0 12px 28px -24px rgba(185, 28, 28, 0.7);
 }
 
 .root-head {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
+  gap: 10px;
 }
 
 .root-icon {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
   border-radius: 8px;
-  background: #fee2e2;
+  background: #fef2f2;
   color: #b91c1c;
-}
-
-.root-icon svg {
-  width: 17px;
-  height: 17px;
-}
-
-.root-head > div {
-  flex: 1;
-  min-width: 0;
 }
 
 .root-kicker {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 800;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: #b91c1c;
+  margin: 0 0 1px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  color: #94a3b8;
 }
 
 .root-head h3 {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 800;
-  color: #7f1d1d;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .root-sub {
-  margin: 2px 0 0;
-  font-size: 9px;
-  line-height: 1.55;
-  color: #991b1b;
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
+}
+
+.root-head .el-tag {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 
 .root-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  margin-top: 10px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .root-metric {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 7px 9px;
+  padding: 11px 13px;
   border: 1px solid #fecaca;
-  border-radius: 7px;
-  background: #fff;
+  border-radius: 9px;
+  background: #fffafa;
 }
 
-.root-metric > span {
-  font-size: 7.5px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #b91c1c;
+.root-metric span {
+  font-size: 10.5px;
+  color: var(--app-text-muted);
 }
 
 .root-metric strong {
-  overflow: hidden;
+  margin: 2px 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--app-text-strong);
+}
+
+.root-metric strong.error-code {
   font-size: 12px;
-  font-weight: 800;
-  color: #7f1d1d;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.root-metric small {
-  font-size: 7.5px;
-  color: #b91c1c;
-}
-
-.root-suggestions {
-  margin-top: 8px;
-  padding: 8px 9px;
-  border: 1px solid #fecaca;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.7);
-}
-
-.root-engine-error {
-  margin-top: 8px;
-  padding: 8px 9px;
-  border: 1px solid #fecaca;
-  border-radius: 7px;
-  background: #fff;
-}
-
-.root-engine-error code {
-  display: block;
-  max-height: 90px;
-  margin-top: 3px;
-  overflow: auto;
-  font-family: var(--font-mono);
-  font-size: 8px;
   line-height: 1.45;
-  color: #7f1d1d;
   word-break: break-all;
 }
 
-.root-suggestion-label {
-  font-size: 7.5px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #b91c1c;
+.root-metric small {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.root-engine-error,
+.root-suggestions,
+.root-samples {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 0;
+  border-top: 1px dashed #eef2f7;
+}
+
+.root-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--app-text-muted);
+}
+
+.root-engine-error code {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #f8fafc;
+  font-size: 11px;
+  word-break: break-all;
 }
 
 .root-suggestions ul {
-  display: grid;
-  gap: 2px;
-  margin: 4px 0 0;
-  padding-left: 13px;
-}
-
-.root-suggestions li {
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: #7f1d1d;
-}
-
-.root-samples {
-  margin-top: 7px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
 .sample-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
-}
-
-.sample-chips code {
-  padding: 2px 5px;
-  border: 1px solid #fecaca;
-  border-radius: 4px;
-  background: #fff;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: #b91c1c;
+  gap: 6px;
 }
 
 .root-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 14px;
   flex-wrap: wrap;
-  margin-top: 10px;
-  padding-top: 9px;
-  border-top: 1px dashed #fecaca;
+  padding-top: 12px;
+  border-top: 1px solid #eef2f7;
 }
 
 .root-action-copy strong {
-  font-size: 9.5px;
-  color: #7f1d1d;
+  font-size: 12px;
+  color: var(--app-text-strong);
 }
 
 .root-action-copy p {
-  margin: 1px 0 0;
-  font-size: 8px;
-  color: #b91c1c;
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.rollback-button {
-  border-color: #b91c1c;
-  background: #b91c1c;
-  color: #fff;
-}
-
-.rollback-button:hover:not(:disabled) {
-  border-color: #991b1b;
-  background: #991b1b;
-  color: #fff;
-}
-
-.mini-spinner {
-  width: 11px;
-  height: 11px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: ops-spin 0.8s linear infinite;
-  flex: none;
-}
-
-.mini-spinner.light {
-  border-color: rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
-}
-
-@keyframes ops-spin {
-  to {
-    transform: rotate(360deg);
+@media (max-width: 1400px) {
+  .step-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    row-gap: 14px;
   }
 }
 
-@keyframes ops-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
-}
-
-@media (max-width: 1240px) {
-  .console-grid {
-    grid-template-columns: 240px minmax(0, 1fr);
-  }
-
-  .ops-kpis {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 900px) {
+@media (max-width: 1200px) {
   .console-grid {
     grid-template-columns: 1fr;
   }
 
   .queue-list {
-    max-height: 260px;
+    max-height: 300px;
+  }
+
+  .exec-metrics,
+  .root-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .chart-grid,
   .quality-grid {
     grid-template-columns: 1fr;
   }
-
-  .root-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .ops-hero {
-    flex-direction: column;
-    gap: 12px;
-  }
 }
 
-@media (max-width: 620px) {
-  .ops-kpis,
-  .metrics-grid,
+@media (max-width: 760px) {
+  .step-list,
+  .exec-metrics,
   .table-counts,
   .root-grid,
   .commit-grid {
     grid-template-columns: 1fr;
   }
 
-  .console-head {
-    align-items: flex-start;
-    flex-direction: column;
+  .root-head {
+    flex-wrap: wrap;
+  }
+
+  .root-head .el-tag {
+    margin-left: 42px;
   }
 }
 </style>

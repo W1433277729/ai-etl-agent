@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { CircleCheck, Clock, Lock, Warning } from '@element-plus/icons-vue'
 
 import type {
   ApprovalDecisionInput,
@@ -9,6 +10,7 @@ import type {
   RiskLevel,
   RoleName,
 } from '@/api/harness'
+import { tagType } from '@/utils/tags'
 
 /**
  * 准备单冻结事实 + 四眼审批槽位卡片。
@@ -379,42 +381,48 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="prep-card card">
-    <header class="prep-head">
-      <div class="prep-head-main">
-        <p class="eyebrow">Preparation / Four-Eyes Approval</p>
-        <h2>准备单冻结事实与审批槽位</h2>
-        <p class="prep-sub">
-          <code class="code-inline">{{ shortId(preparation.id) }}</code>
-          由 Maker <code class="code-inline">{{ shortId(preparation.maker_id) }}</code>
-          提交，服务端在行级锁内强制四眼职责分离。
-        </p>
+  <el-card shadow="never" class="prep-card">
+    <template #header>
+      <div class="prep-head">
+        <div class="prep-head__main">
+          <p class="prep-kicker">Preparation · Four-Eyes Approval</p>
+          <h2>准备单冻结事实与审批槽位</h2>
+          <p class="prep-sub">
+            <code class="code-inline">{{ shortId(preparation.id) }}</code>
+            由 Maker <code class="code-inline">{{ shortId(preparation.maker_id) }}</code>
+            提交，服务端在行级锁内强制四眼职责分离。
+          </p>
+        </div>
+        <div class="prep-head__tags">
+          <el-tag size="small" :type="tagType(riskMeta.badge)" effect="plain" round>
+            {{ riskMeta.label }}
+          </el-tag>
+          <el-tag size="small" :type="tagType(statusMeta.badge)" effect="plain" round>
+            {{ statusMeta.label }}
+          </el-tag>
+          <el-tag size="small" effect="plain" round>{{ preparation.environment }}</el-tag>
+          <el-tag size="small" type="info" effect="plain" round>
+            {{ SENSITIVITY_LABEL[preparation.data_sensitivity_level] ?? preparation.data_sensitivity_level }}
+          </el-tag>
+        </div>
       </div>
-      <div class="prep-badges">
-        <span class="badge" :class="riskMeta.badge">{{ riskMeta.label }}</span>
-        <span class="badge" :class="statusMeta.badge">{{ statusMeta.label }}</span>
-        <span class="badge badge-outline">{{ preparation.environment }}</span>
-        <span class="badge badge-slate">
-          {{ SENSITIVITY_LABEL[preparation.data_sensitivity_level] ?? preparation.data_sensitivity_level }}
-        </span>
-      </div>
-    </header>
+    </template>
 
-    <div v-if="sodError" class="sod-alert" role="alert">
-      <span class="sod-icon">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <path d="M10 6v5m0 3h.01M10 2.5 18 17H2L10 2.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      </span>
-      <div>
-        <strong>四眼职责分离拦截 · 403</strong>
-        <p>
+    <el-alert
+      v-if="sodError"
+      type="error"
+      show-icon
+      :closable="false"
+      class="sod-alert"
+      title="四眼职责分离拦截 · 403"
+    >
+      <template #default>
+        <p class="sod-copy">
           <code>{{ sodError.code }}</code>
           {{ sodError.message || '服务端拒绝该审批动作，操作未生效。' }}
         </p>
-      </div>
-      <span class="badge badge-red">SOD VIOLATION</span>
-    </div>
+      </template>
+    </el-alert>
 
     <div class="prep-facts">
       <div class="fact">
@@ -448,8 +456,8 @@ onBeforeUnmount(() => {
     <div class="prep-grid">
       <section class="prep-block">
         <header class="block-head">
-          <h3>影响资源范围</h3>
-          <span class="badge badge-outline">{{ scopeItems.length }} 项</span>
+          <h3><el-icon><CircleCheck /></el-icon> 影响资源范围</h3>
+          <el-tag size="small" effect="plain" round>{{ scopeItems.length }} 项</el-tag>
         </header>
         <dl class="kv-list">
           <div v-for="item in scopeItems" :key="item.key">
@@ -468,10 +476,10 @@ onBeforeUnmount(() => {
 
       <section class="prep-block">
         <header class="block-head">
-          <h3>运行预算配额</h3>
-          <span class="badge badge-amber">RuntimeSupervision</span>
+          <h3><el-icon><Clock /></el-icon> 运行预算配额</h3>
+          <el-tag size="small" type="warning" effect="plain" round>RuntimeSupervision</el-tag>
         </header>
-        <dl class="budget-list">
+        <dl class="kv-list budget-list">
           <div v-for="item in budgetItems" :key="item.key">
             <dt>{{ item.label }}</dt>
             <dd>{{ item.value }}</dd>
@@ -481,8 +489,8 @@ onBeforeUnmount(() => {
 
       <section class="prep-block">
         <header class="block-head">
-          <h3>回滚方案</h3>
-          <span class="badge badge-teal">Managed Rollback</span>
+          <h3><el-icon><Warning /></el-icon> 回滚方案</h3>
+          <el-tag size="small" type="success" effect="plain" round>Managed Rollback</el-tag>
         </header>
         <ol v-if="rollbackSteps.length" class="rollback-steps">
           <li v-for="(step, index) in rollbackSteps" :key="index">{{ step }}</li>
@@ -508,13 +516,17 @@ onBeforeUnmount(() => {
         </ul>
       </div>
       <div v-if="preparation.secret_refs.length" class="secret-refs">
-        <span class="meta-label">
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path d="M6 9V7a4 4 0 0 1 8 0v2m-9 0h10v7H5V9Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-          </svg>
-          受管凭据引用
-        </span>
-        <code v-for="ref in preparation.secret_refs" :key="ref" class="secret-ref">{{ ref }}</code>
+        <span class="meta-label"><el-icon><Lock /></el-icon> 受管凭据引用</span>
+        <el-tag
+          v-for="ref in preparation.secret_refs"
+          :key="ref"
+          size="small"
+          type="info"
+          effect="plain"
+          class="secret-ref"
+        >
+          {{ ref }}
+        </el-tag>
       </div>
     </div>
 
@@ -530,9 +542,9 @@ onBeforeUnmount(() => {
             }}
           </p>
         </div>
-        <span class="slots-role">
+        <el-tag size="small" type="info" effect="plain" round>
           当前身份：{{ currentRole ? ROLE_LABEL[currentRole] : '未登录' }}
-        </span>
+        </el-tag>
       </div>
 
       <div class="slot-grid" :class="{ 'single-slot': visibleSlotMetas.length === 1 }">
@@ -549,13 +561,15 @@ onBeforeUnmount(() => {
           ]"
         >
           <header class="slot-head">
-            <span class="slot-key">{{ meta.slotType }}</span>
-            <span
-              class="badge"
-              :class="decisionBadge(slotFor(meta.slotType)).badge"
+            <code class="slot-key">{{ meta.slotType }}</code>
+            <el-tag
+              size="small"
+              :type="tagType(decisionBadge(slotFor(meta.slotType)).badge)"
+              effect="plain"
+              round
             >
               {{ decisionBadge(slotFor(meta.slotType)).label }}
-            </span>
+            </el-tag>
           </header>
           <h4>{{ meta.title }}</h4>
           <p class="slot-checker">{{ meta.checker }}</p>
@@ -565,7 +579,7 @@ onBeforeUnmount(() => {
 
           <div v-if="hasDecision(meta.slotType)" class="slot-decision">
             <p>
-              <span class="badge badge-outline">{{ meta.role }}</span>
+              <el-tag size="small" type="info" effect="plain">{{ meta.role }}</el-tag>
               审批人 <code>{{ slotApprover(meta.slotType) }}</code>
             </p>
             <p class="slot-comment">“{{ slotCommentText(meta.slotType) }}”</p>
@@ -577,53 +591,46 @@ onBeforeUnmount(() => {
 
           <div v-else class="slot-form">
             <div class="slot-comment-row">
-              <input
+              <el-input
                 v-model="comments[meta.slotType]"
-                class="input"
-                type="text"
                 maxlength="2000"
                 placeholder="填写审批意见（至少 4 个字符）"
                 :disabled="approvalBusySlot !== null || commitBusy"
               />
-              <button
-                type="button"
-                class="quick-comment"
+              <el-button
+                size="small"
                 title="填入标准审批意见"
                 :disabled="approvalBusySlot !== null || commitBusy"
                 @click="quickComment(meta.slotType)"
               >
                 快捷
-              </button>
+              </el-button>
             </div>
             <p v-if="commentError[meta.slotType]" class="field-error">
               {{ commentError[meta.slotType] }}
             </p>
             <div class="slot-actions">
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
+              <el-button
+                type="primary"
+                size="small"
+                :loading="approvalBusySlot === meta.slotType"
                 :disabled="!pendingActions || approvalBusySlot !== null || commitBusy"
                 :title="pendingActions ? '提交独立审批通过' : '准备单不在可审批状态'"
                 @click="submitDecision(meta.slotType, 'APPROVED')"
               >
-                <span
-                  v-if="approvalBusySlot === meta.slotType"
-                  class="mini-spinner light"
-                />
-                {{ approvalBusySlot === meta.slotType ? '提交中…' : '通过' }}
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm btn-danger-outline"
+                通过
+              </el-button>
+              <el-button
+                type="danger"
+                plain
+                size="small"
                 :disabled="!pendingActions || approvalBusySlot !== null || commitBusy"
                 @click="submitDecision(meta.slotType, 'REJECTED')"
               >
                 驳回
-              </button>
+              </el-button>
             </div>
-            <p class="slot-hint">
-              允许以任意身份点击以演示服务端拦截；后端会校验角色与 SoD。
-            </p>
+            <p class="slot-hint">允许以任意身份点击以演示服务端拦截；后端会校验角色与 SoD。</p>
           </div>
         </article>
       </div>
@@ -631,12 +638,7 @@ onBeforeUnmount(() => {
 
     <footer class="commit-area">
       <div class="commit-copy">
-        <span class="commit-icon">
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path d="M6 9V7a4 4 0 0 1 8 0v2m-9 0h10v7H5V9Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-            <path d="m8 13 1.5 1.5L13 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
+        <span class="commit-icon"><el-icon><Lock /></el-icon></span>
         <div>
           <strong>Operator Commit & 签发 Ed25519 单次令牌</strong>
           <p>
@@ -652,660 +654,454 @@ onBeforeUnmount(() => {
           </p>
         </div>
       </div>
-      <button
-        type="button"
-        class="btn btn-primary commit-button"
+      <el-button
+        type="primary"
+        size="large"
+        :loading="commitBusy"
         :disabled="!canCommit"
         :title="canCommit ? 'Commit 并签发 Ed25519 单次令牌' : '双槽通过且当前为 OPERATOR 时才可 Commit'"
         @click="emit('commit')"
       >
-        <span v-if="commitBusy" class="mini-spinner light" />
         {{ commitBusy ? 'Commit 中…' : 'Commit & 签发单次令牌' }}
-      </button>
+      </el-button>
     </footer>
-  </section>
+  </el-card>
 </template>
 
 <style scoped>
-.prep-card {
-  padding: 16px 18px;
-}
-
 .prep-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 14px;
+  gap: 16px;
   flex-wrap: wrap;
+}
+
+.prep-kicker {
+  margin: 0 0 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #94a3b8;
 }
 
 .prep-head h2 {
-  margin: 0 0 3px;
-  font-size: 16px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  color: var(--ink-900);
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .prep-sub {
-  margin: 0;
-  font-size: 10px;
-  color: var(--slate-500);
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--app-text-muted);
 }
 
-.prep-sub code {
-  font-size: 9px;
-}
-
-.prep-badges {
+.prep-head__tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
 }
 
-/* SOD alert */
 .sod-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  margin-top: 10px;
-  padding: 10px 12px;
-  border: 1.5px solid #fca5a5;
-  border-radius: 10px;
-  background: linear-gradient(120deg, #fef2f2, #fff1f2);
-  box-shadow: 0 8px 20px -18px rgba(185, 28, 28, 0.6);
-  animation: sod-in 0.2s ease;
+  margin-bottom: 14px;
 }
 
-.sod-icon {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  flex: none;
-  border-radius: 8px;
-  background: #fee2e2;
-  color: #b91c1c;
+.sod-copy {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
 }
 
-.sod-icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-.sod-alert > div {
-  flex: 1;
-  min-width: 0;
-}
-
-.sod-alert strong {
-  display: block;
-  font-size: 11px;
-  color: #991b1b;
-}
-
-.sod-alert p {
-  margin: 2px 0 0;
-  font-size: 10px;
-  line-height: 1.5;
-  color: #b91c1c;
-}
-
-.sod-alert code {
-  font-size: 9.5px;
-  font-weight: 700;
-  background: #fff;
-  border: 1px solid #fecaca;
-  border-radius: 4px;
-  padding: 0 4px;
-}
-
-/* facts */
 .prep-facts {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 7px;
-  margin-top: 12px;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .fact {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 8px 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--slate-50);
+  padding: 12px 14px;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
+  background: #fbfdff;
 }
 
-.fact > span {
-  font-size: 8px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--slate-400);
+.fact span {
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .fact strong {
-  font-size: 12px;
-  color: var(--ink-900);
+  margin: 3px 0 1px;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--app-text-strong);
 }
 
 .fact small {
-  font-size: 8px;
-  line-height: 1.35;
-  color: var(--slate-500);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #94a3b8;
 }
 
 .text-expired {
-  color: #b91c1c !important;
-  font-weight: 700;
+  color: #dc2626 !important;
 }
 
 .fingerprint-block {
-  margin-top: 8px;
-  padding: 8px 9px;
-  border: 1px solid #dbe2ff;
-  border-radius: 8px;
-  background: linear-gradient(120deg, #f8faff, #f5f3ff);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid #dbe4ff;
+  border-radius: 10px;
+  background: #f8faff;
 }
 
 .fingerprint-label {
   display: block;
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  color: var(--slate-400);
+  margin-bottom: 4px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.6px;
+  color: var(--app-text-muted);
 }
 
 .fingerprint {
   display: block;
-  margin-top: 2px;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  line-height: 1.5;
-  color: var(--brand-600);
+  padding: 6px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #fff;
+  color: #334155;
+  font-size: 11px;
   word-break: break-all;
 }
 
 .fingerprint-hint {
   display: block;
-  margin-top: 2px;
-  font-size: 8px;
-  color: var(--slate-500);
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
-/* blocks */
 .prep-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 9px;
+  gap: 12px;
 }
 
 .prep-block {
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: #fff;
   min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
+  background: #fff;
 }
 
 .block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
 .block-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   margin: 0;
-  font-size: 9.5px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
-.kv-list,
-.budget-list {
+.block-head .el-icon {
+  color: var(--app-primary);
+}
+
+.kv-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 6px;
   margin: 0;
 }
 
-.kv-list > div,
-.budget-list > div {
+.kv-list div {
   display: flex;
-  align-items: baseline;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 3px;
-  border-bottom: 1px dashed var(--slate-100);
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed #f1f5f9;
 }
 
-.kv-list > div:last-child,
-.budget-list > div:last-child {
+.kv-list div:last-child {
   border-bottom: none;
   padding-bottom: 0;
 }
 
-.kv-list dt,
-.budget-list dt {
-  flex: none;
-  font-size: 8px;
-  color: var(--slate-500);
+.kv-list dt {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--app-text-muted);
 }
 
-.kv-list dd,
-.budget-list dd {
+.kv-list dd {
   margin: 0;
-  overflow: hidden;
-  font-size: 8.5px;
-  font-weight: 600;
-  color: var(--ink-700);
+  font-size: 11px;
+  color: var(--app-text-strong);
   text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.kv-list dd code {
-  font-size: 8px;
-  color: var(--brand-600);
+  word-break: break-all;
 }
 
 .rollback-steps {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
   margin: 0;
-  padding-left: 13px;
-}
-
-.rollback-steps li {
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-600);
+  padding-left: 18px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
 .prep-meta {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 8px;
-  margin-top: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
 }
 
 .rationale,
 .secret-refs {
-  padding: 8px 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--slate-50);
+  padding: 11px 13px;
+  border: 1px dashed #e2e8f0;
+  border-radius: 9px;
+  background: #fbfdff;
 }
 
 .meta-label {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 8px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--slate-500);
-}
-
-.meta-label svg {
-  width: 11px;
-  height: 11px;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--app-text-muted);
 }
 
 .rationale ul {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 4px 0 0;
-  padding-left: 12px;
-}
-
-.rationale li {
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: var(--slate-600);
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
 .secret-refs {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .secret-ref {
-  overflow: hidden;
-  padding: 2px 5px;
-  border: 1px solid #dbe2ff;
-  border-radius: 4px;
-  background: #fff;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--brand-600);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  margin: 6px 4px 0 0;
+  font-family: 'JetBrains Mono', Consolas, monospace;
 }
 
-/* slots */
+.secret-ref :deep(.el-tag__content) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .slots-section {
-  margin-top: 13px;
-  padding-top: 11px;
-  border-top: 1px dashed var(--slate-200);
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #eef2f7;
 }
 
 .slots-head {
   display: flex;
-  align-items: flex-end;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 7px;
+  margin-bottom: 10px;
 }
 
 .slots-head h3 {
   margin: 0;
-  font-size: 11px;
-  font-weight: 800;
-  color: var(--ink-900);
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .slots-head p {
   margin: 2px 0 0;
-  font-size: 8.5px;
-  color: var(--slate-500);
-}
-
-.slots-role {
-  font-size: 8.5px;
-  font-weight: 700;
-  color: var(--slate-500);
-  background: var(--slate-100);
-  border-radius: 999px;
-  padding: 2px 8px;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .slot-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .slot-grid.single-slot {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .slot-card {
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  border-top-width: 3px;
-  border-radius: 9px;
-  background: var(--slate-50);
+  min-width: 0;
+  padding: 14px 15px;
+  border: 1px solid #eef2f7;
+  border-top: 3px solid #0ea5e9;
+  border-radius: 10px;
+  background: #fff;
 }
 
-.slot-cyan {
-  border-top-color: #0ea5e9;
+.slot-card.slot-teal {
+  border-top-color: #0f766e;
 }
 
-.slot-teal {
-  border-top-color: #0d9488;
-}
-
-.slot-approved {
-  background: #f0fdf4;
+.slot-card.slot-approved {
+  background: #f6fef9;
   border-color: #bbf7d0;
+  border-top-color: #16a34a;
 }
 
-.slot-rejected {
-  background: #fef2f2;
+.slot-card.slot-rejected {
+  background: #fffafa;
   border-color: #fecaca;
+  border-top-color: #dc2626;
 }
 
 .slot-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .slot-key {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  color: var(--slate-500);
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 10px;
+  font-weight: 650;
 }
 
 .slot-card h4 {
-  margin: 5px 0 1px;
-  font-size: 10.5px;
-  font-weight: 800;
-  color: var(--ink-900);
+  margin: 8px 0 2px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--app-text-strong);
 }
 
 .slot-checker {
   margin: 0;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  color: var(--slate-500);
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .slot-points {
-  display: grid;
-  gap: 2px;
-  margin: 6px 0;
-  padding: 6px 0 0;
-  border-top: 1px dashed var(--slate-200);
-  list-style: none;
-}
-
-.slot-points li {
-  position: relative;
-  padding-left: 8px;
-  font-size: 8px;
-  color: var(--slate-600);
-}
-
-.slot-points li::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 5px;
-  width: 2px;
-  height: 2px;
-  border-radius: 50%;
-  background: var(--slate-400);
+  margin: 8px 0 10px;
+  padding-left: 16px;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--app-text-muted);
 }
 
 .slot-comment-row {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  gap: 8px;
 }
 
-.slot-comment-row .input {
+.slot-comment-row .el-input {
   flex: 1;
-  padding: 4px 6px;
-  font-size: 8.5px;
 }
 
-.quick-comment {
-  flex: none;
-  border: 1px solid var(--slate-200);
-  border-radius: 5px;
-  background: #fff;
-  color: var(--slate-600);
-  font-size: 8px;
-  font-weight: 700;
-  padding: 3px 6px;
-  cursor: pointer;
-}
-
-.quick-comment:hover {
-  border-color: #c7d2fe;
-  color: var(--brand-600);
+.field-error {
+  margin: 4px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #dc2626;
 }
 
 .slot-actions {
   display: flex;
-  gap: 4px;
-  margin-top: 5px;
-}
-
-.slot-actions .btn {
-  flex: 1;
-  padding: 4px 7px;
-  font-size: 9px;
-}
-
-.btn-danger-outline {
-  border-color: #fecaca;
-  color: #b91c1c;
-}
-
-.btn-danger-outline:hover:not(:disabled) {
-  border-color: #f87171;
-  color: #991b1b;
-  background: #fef2f2;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .slot-hint {
-  margin: 4px 0 0;
-  font-size: 7.5px;
-  line-height: 1.35;
-  color: var(--slate-400);
-}
-
-.slot-decision {
-  padding: 6px 7px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: #fff;
+  margin: 6px 0 0;
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 .slot-decision p {
-  margin: 0 0 2px;
-  font-size: 8.5px;
-  line-height: 1.4;
-  color: var(--slate-600);
-}
-
-.slot-decision p:last-child {
-  margin-bottom: 0;
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  color: var(--app-text-muted);
 }
 
 .slot-comment {
+  color: var(--app-text-strong) !important;
   font-style: italic;
-  color: var(--ink-700) !important;
 }
 
-.slot-time {
-  font-family: var(--font-mono);
-  font-size: 7.5px !important;
-  color: var(--slate-400) !important;
-}
-
+.slot-time,
 .slot-signature {
-  font-family: var(--font-mono);
-  font-size: 7.5px !important;
-  color: var(--brand-600) !important;
-  word-break: break-all;
+  font-size: 10.5px !important;
+  color: #94a3b8 !important;
 }
 
-/* commit */
 .commit-area {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 16px;
   flex-wrap: wrap;
-  margin-top: 11px;
-  padding: 10px 11px;
-  border: 1px solid #fde68a;
-  border-radius: 9px;
-  background: linear-gradient(120deg, #fffbeb, #fffdf5);
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #eef2f7;
 }
 
 .commit-copy {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
+  gap: 10px;
 }
 
 .commit-icon {
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
-  flex: none;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
   border-radius: 8px;
-  background: #fef3c7;
-  color: #b45309;
-}
-
-.commit-icon svg {
-  width: 14px;
-  height: 14px;
+  background: var(--app-primary-soft);
+  color: var(--app-primary);
 }
 
 .commit-copy strong {
-  display: block;
-  font-size: 10.5px;
-  color: #92400e;
+  font-size: 12.5px;
+  color: var(--app-text-strong);
 }
 
 .commit-copy p {
   margin: 2px 0 0;
-  font-size: 8.5px;
-  line-height: 1.45;
-  color: #a16207;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--app-text-muted);
 }
 
-.commit-button {
-  flex: none;
-}
-
-.mini-spinner {
-  width: 11px;
-  height: 11px;
-  border: 2px solid #c7d2fe;
-  border-top-color: var(--brand);
-  border-radius: 50%;
-  animation: prep-spin 0.8s linear infinite;
-  flex: none;
-}
-
-.mini-spinner.light {
-  border-color: rgba(255, 255, 255, 0.45);
-  border-top-color: #fff;
-}
-
-@keyframes prep-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes sod-in {
-  from {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@media (max-width: 1100px) {
+@media (max-width: 1200px) {
   .prep-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1313,13 +1109,21 @@ onBeforeUnmount(() => {
   .prep-grid {
     grid-template-columns: 1fr;
   }
+}
 
-  .prep-meta {
+@media (max-width: 760px) {
+  .prep-facts,
+  .prep-meta,
+  .slot-grid {
     grid-template-columns: 1fr;
   }
 
-  .slot-grid {
-    grid-template-columns: 1fr;
+  .commit-area {
+    align-items: stretch;
+  }
+
+  .commit-area .el-button {
+    width: 100%;
   }
 }
 </style>

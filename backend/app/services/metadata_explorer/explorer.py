@@ -25,6 +25,7 @@ import asyncio
 import csv
 import json
 import re
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -137,6 +138,7 @@ class FileFormat(StrEnum):
     JSON = "JSON"
     JSONL = "JSONL"
     PARQUET = "PARQUET"
+    EXCEL = "EXCEL"
 
 
 _SQL_DIALECT_BY_DS_TYPE: Final[dict[DataSourceTypeEnum, SqlDialect]] = {
@@ -147,7 +149,12 @@ _SQL_DIALECT_BY_DS_TYPE: Final[dict[DataSourceTypeEnum, SqlDialect]] = {
     DataSourceTypeEnum.ORACLE: SqlDialect.ORACLE,
 }
 _FILE_DS_TYPES: Final[frozenset[DataSourceTypeEnum]] = frozenset(
-    {DataSourceTypeEnum.CSV, DataSourceTypeEnum.PARQUET}
+    {
+        DataSourceTypeEnum.CSV,
+        DataSourceTypeEnum.JSON,
+        DataSourceTypeEnum.PARQUET,
+        DataSourceTypeEnum.EXCEL,
+    }
 )
 _FILE_FORMAT_BY_NAME: Final[dict[str, FileFormat]] = {
     "csv": FileFormat.CSV,
@@ -155,6 +162,8 @@ _FILE_FORMAT_BY_NAME: Final[dict[str, FileFormat]] = {
     "jsonl": FileFormat.JSONL,
     "ndjson": FileFormat.JSONL,
     "parquet": FileFormat.PARQUET,
+    "xlsx": FileFormat.EXCEL,
+    "xlsm": FileFormat.EXCEL,
 }
 
 
@@ -208,6 +217,14 @@ class DataSourceTarget:
     @property
     def is_file_source(self) -> bool:
         return self.ds_type in _FILE_DS_TYPES
+
+    @property
+    def is_s3_source(self) -> bool:
+        return self.ds_type is DataSourceTypeEnum.S3
+
+    @property
+    def is_rest_source(self) -> bool:
+        return self.ds_type is DataSourceTypeEnum.REST_API
 
     @property
     def dialect(self) -> SqlDialect:
@@ -1009,8 +1026,14 @@ def _resolve_file_format(target: DataSourceTarget, path: Path) -> FileFormat:
         return FileFormat.JSONL
     if suffix == ".parquet":
         return FileFormat.PARQUET
+    if suffix in {".xlsx", ".xlsm"}:
+        return FileFormat.EXCEL
     if target.ds_type is DataSourceTypeEnum.PARQUET:
         return FileFormat.PARQUET
+    if target.ds_type is DataSourceTypeEnum.EXCEL:
+        return FileFormat.EXCEL
+    if target.ds_type is DataSourceTypeEnum.JSON:
+        return FileFormat.JSON
     if target.ds_type is DataSourceTypeEnum.CSV:
         return FileFormat.CSV
     raise ExplorerUnsupportedSourceError(f"FILE_FORMAT_UNSUPPORTED {suffix or 'unknown'}")
@@ -1108,6 +1131,47 @@ def _read_json_rows(
     records = _parse_json_records(path.read_text(encoding=encoding), path)
     total = len(records) if len(records) <= MAX_FILE_SCAN_ROWS else None
     return records[:limit], total
+
+
+def _read_excel_rows(
+    path: Path,
+    *,
+    limit: int,
+) -> tuple[list[dict[str, Any]], int | None]:
+    try:
+        from openpyxl import load_workbook
+    except ImportError:
+        raise ExplorerDependencyError("DRIVER_UNAVAILABLE openpyxl") from None
+
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+    except Exception as exc:
+        raise ExplorerSourceError(f"FILE_FORMAT_INVALID {path.name}") from exc
+
+    try:
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        header = next(rows, None)
+        if header is None:
+            raise ExplorerSourceError(f"FILE_HEADER_MISSING {path.name}")
+        names = [str(value) if value is not None else f"column_{index + 1}" for index, value in enumerate(header)]
+        samples: list[dict[str, Any]] = []
+        scanned = 0
+        for row in rows:
+            scanned += 1
+            if len(samples) < limit:
+                samples.append(
+                    {
+                        name: row[index] if index < len(row) else None
+                        for index, name in enumerate(names)
+                    }
+                )
+            if scanned >= MAX_FILE_SCAN_ROWS:
+                break
+        total = int(sheet.max_row - 1) if sheet.max_row else 0
+        return samples, total
+    finally:
+        workbook.close()
 
 
 def _read_parquet_rows(
@@ -1223,14 +1287,123 @@ def _read_local_file(
         columns = _infer_columns(names, samples)
         return samples, total, size_bytes, columns
 
+    if file_format is FileFormat.EXCEL:
+        samples, total = _read_excel_rows(path, limit=limit)
+        columns = _infer_columns(_collect_keys(samples), samples)
+        return samples, total, size_bytes, columns
+
     samples, total = _read_json_rows(path, limit=limit, encoding=encoding)
     columns = _infer_columns(_collect_keys(samples), samples)
     return samples, total, size_bytes, columns
 
 
 # ---------------------------------------------------------------------------
-# 探查器
+# S3 / REST API 只读探查
 # ---------------------------------------------------------------------------
+def _s3_config(target: DataSourceTarget) -> tuple[str, str, str | None]:
+    extra = target.extra_params or {}
+    bucket = str(extra.get("bucket") or target.database_name or "").strip()
+    key = str(extra.get("key") or extra.get("prefix") or "").strip()
+    endpoint = str(extra.get("endpoint_url") or extra.get("endpoint") or "").strip()
+    if not bucket:
+        raise ExplorerConfigurationError("S3_BUCKET_REQUIRED")
+    return bucket, key, endpoint or None
+
+
+def _s3_client(target: DataSourceTarget, password: str, endpoint: str | None) -> Any:
+    try:
+        import boto3
+    except ImportError:
+        raise ExplorerDependencyError("DRIVER_UNAVAILABLE boto3") from None
+    extra = target.extra_params or {}
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name=str(extra.get("region") or "") or None,
+        aws_access_key_id=target.username or None,
+        aws_secret_access_key=password or None,
+    )
+
+
+def _s3_object_bytes(
+    target: DataSourceTarget,
+    password: str,
+    table_name: str | None,
+) -> tuple[str, bytes, int | None]:
+    bucket, prefix, endpoint = _s3_config(target)
+    client = _s3_client(target, password, endpoint)
+    key = (table_name or prefix).strip()
+    if not key or key.endswith("/") or not Path(key).suffix:
+        listing = client.list_objects_v2(Bucket=bucket, Prefix=prefix or key, MaxKeys=50)
+        for item in listing.get("Contents", []):
+            candidate = str(item.get("Key") or "")
+            if candidate.lower().endswith(
+                (".csv", ".json", ".jsonl", ".ndjson", ".parquet", ".xlsx", ".xlsm")
+            ):
+                key = candidate
+                break
+        if not key:
+            raise ExplorerTableNotFoundError("S3_OBJECT_NOT_FOUND")
+    response = client.get_object(Bucket=bucket, Key=key)
+    body = response["Body"].read()
+    return key, body, response.get("ContentLength")
+
+
+def _rest_url(target: DataSourceTarget) -> str:
+    extra = target.extra_params or {}
+    host = target.host.strip()
+    if not host:
+        raise ExplorerConfigurationError("REST_HOST_REQUIRED")
+    if not host.startswith(("http://", "https://")):
+        scheme = str(extra.get("scheme") or "https").strip()
+        host = f"{scheme}://{host}"
+    if target.port and target.port not in (80, 443):
+        scheme_part, _, remainder = host.partition("://")
+        if ":" not in remainder:
+            host = f"{scheme_part}://{remainder}:{target.port}"
+    path = str(extra.get("path") or target.database_name or "").strip()
+    if path:
+        host = f"{host.rstrip('/')}/{path.lstrip('/')}"
+    return host
+
+
+async def _rest_fetch(
+    target: DataSourceTarget,
+    password: str,
+) -> tuple[list[dict[str, Any]], int | None, int]:
+    try:
+        import httpx
+    except ImportError:
+        raise ExplorerDependencyError("DRIVER_UNAVAILABLE httpx") from None
+
+    extra = target.extra_params or {}
+    headers = {str(key): str(value) for key, value in dict(extra.get("headers") or {}).items()}
+    if password:
+        headers.setdefault("Authorization", f"Bearer {password}")
+    timeout = float(extra.get("timeout_seconds") or 5.0)
+    url = _rest_url(target)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            response = await client.get(url, headers=headers)
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise ExplorerConnectionError(f"REST_REQUEST_FAILED {type(exc).__name__}") from None
+
+    records_path = str(extra.get("records_path") or "").strip()
+    if records_path:
+        current: Any = payload
+        for part in records_path.split("."):
+            current = current.get(part) if isinstance(current, Mapping) else None
+            if current is None:
+                break
+        payload = current
+    raw = json.dumps(payload, ensure_ascii=False, default=str)
+    records = _parse_json_records(raw, Path("rest-response.json"))
+    total = len(records) if len(records) < MAX_FILE_SCAN_ROWS else None
+    return records[:MAX_FILE_SCAN_ROWS], total, len(raw.encode("utf-8"))
+
+
 def _sanitize_error_message(error: BaseException, password: str) -> str:
     """把异常信息压成单行、去凭据、限长的可展示文本。"""
     message = str(error).strip() or error.__class__.__name__
@@ -1310,6 +1483,14 @@ class ReadOnlyMetadataExplorer:
         target = DataSourceTarget.from_datasource(datasource)
         if target.is_file_source:
             return await self._explore_file_target(target, table_name=table_name)
+        if target.is_s3_source:
+            return await self._explore_s3_target(
+                target, secret_uri=secret_uri, tenant_id=tenant_id, table_name=table_name
+            )
+        if target.is_rest_source:
+            return await self._explore_rest_target(
+                target, secret_uri=secret_uri, tenant_id=tenant_id, table_name=table_name
+            )
 
         schema, table = self._resolve_qualified_table(target, table_name)
         password = await self._resolve_password(secret_uri, tenant_id)
@@ -1376,6 +1557,14 @@ class ReadOnlyMetadataExplorer:
         target = DataSourceTarget.from_datasource(datasource)
         if target.is_file_source:
             return self._probe_file_target(target)
+        if target.is_s3_source:
+            return await self._probe_s3_target(
+                target, secret_uri=secret_uri, tenant_id=tenant_id
+            )
+        if target.is_rest_source:
+            return await self._probe_rest_target(
+                target, secret_uri=secret_uri, tenant_id=tenant_id
+            )
 
         started = time.perf_counter()
         password = ""
@@ -1548,6 +1737,136 @@ class ReadOnlyMetadataExplorer:
             inferred_sensitivity=self._masker.infer_table_sensitivity(pii_columns),
             masked_samples=masked_samples,
         )
+
+    # ----------------------------------------------------------- S3 / REST API
+    async def _explore_s3_target(
+        self,
+        target: DataSourceTarget,
+        *,
+        secret_uri: str | None,
+        tenant_id: Any,
+        table_name: str | None,
+    ) -> MetadataProfilePayload:
+        password = await self._resolve_password(secret_uri, tenant_id)
+        key, body, size_bytes = await asyncio.to_thread(
+            _s3_object_bytes, target, password, table_name
+        )
+        suffix = Path(key).suffix or ".json"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
+            handle.write(body)
+            temp_path = Path(handle.name)
+        try:
+            file_format = _resolve_file_format(target, temp_path)
+            samples, approx_row_count, approx_bytes, columns = await asyncio.to_thread(
+                _read_local_file,
+                temp_path,
+                file_format,
+                limit=self.sample_limit,
+                encoding=str(target.extra_params.get("encoding") or "utf-8-sig"),
+                delimiter=str(target.extra_params.get("delimiter") or ","),
+            )
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+        pii_columns = self._masker.detect_pii_columns(columns, samples)
+        masked_samples = self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        return MetadataProfilePayload(
+            table_name=key,
+            columns=columns,
+            primary_keys=[],
+            approx_row_count=approx_row_count,
+            approx_bytes=int(size_bytes or approx_bytes or 0),
+            detected_pii_columns=pii_columns,
+            inferred_sensitivity=self._masker.infer_table_sensitivity(pii_columns),
+            masked_samples=masked_samples,
+        )
+
+    async def _explore_rest_target(
+        self,
+        target: DataSourceTarget,
+        *,
+        secret_uri: str | None,
+        tenant_id: Any,
+        table_name: str | None,
+    ) -> MetadataProfilePayload:
+        password = await self._resolve_password(secret_uri, tenant_id)
+        records, total, size_bytes = await _rest_fetch(target, password)
+        samples = records[: self.sample_limit]
+        columns = _infer_columns(_collect_keys(samples), samples)
+        pii_columns = self._masker.detect_pii_columns(columns, samples)
+        masked_samples = self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        return MetadataProfilePayload(
+            table_name=table_name or target.database_name or "rest_response",
+            columns=columns,
+            primary_keys=[],
+            approx_row_count=total,
+            approx_bytes=size_bytes,
+            detected_pii_columns=pii_columns,
+            inferred_sensitivity=self._masker.infer_table_sensitivity(pii_columns),
+            masked_samples=masked_samples,
+        )
+
+    async def _probe_s3_target(
+        self,
+        target: DataSourceTarget,
+        *,
+        secret_uri: str | None,
+        tenant_id: Any,
+    ) -> ConnectionTestResponse:
+        started = time.perf_counter()
+        password = ""
+        try:
+            password = await self._resolve_password(secret_uri, tenant_id)
+            bucket, _prefix, endpoint = _s3_config(target)
+            client = _s3_client(target, password, endpoint)
+            await asyncio.to_thread(client.head_bucket, Bucket=bucket)
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return ConnectionTestResponse(
+                reachable=True,
+                latency_ms=round(latency_ms, 3),
+                readonly_enforced=True,
+                server_version=f"S3:{bucket}",
+                error_message=None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return ConnectionTestResponse(
+                reachable=False,
+                latency_ms=round(latency_ms, 3),
+                readonly_enforced=False,
+                server_version="",
+                error_message=_sanitize_error_message(exc, password),
+            )
+
+    async def _probe_rest_target(
+        self,
+        target: DataSourceTarget,
+        *,
+        secret_uri: str | None,
+        tenant_id: Any,
+    ) -> ConnectionTestResponse:
+        started = time.perf_counter()
+        password = ""
+        try:
+            password = await self._resolve_password(secret_uri, tenant_id)
+            records, _total, _size = await _rest_fetch(target, password)
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return ConnectionTestResponse(
+                reachable=True,
+                latency_ms=round(latency_ms, 3),
+                readonly_enforced=True,
+                server_version=f"REST:records={len(records)}",
+                error_message=None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = (time.perf_counter() - started) * 1000.0
+            return ConnectionTestResponse(
+                reachable=False,
+                latency_ms=round(latency_ms, 3),
+                readonly_enforced=False,
+                server_version="",
+                error_message=_sanitize_error_message(exc, password),
+            )
 
     # -------------------------------------------------------------- file path
     async def _explore_file_target(

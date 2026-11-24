@@ -16,7 +16,11 @@ from app.api.v1.datasources import router as datasources_router
 from app.api.v1.executions import router as executions_router
 from app.api.v1.harness_api import router as harness_router
 from app.api.v1.overview import router as overview_router
+from app.api.v1.projects import router as projects_router
+from app.api.v1.schedules import router as schedules_router
+from app.api.v1.pipelines import router as pipelines_router
 from app.api.v1.studio import router as studio_router
+from app.api.v1.users import router as users_router
 
 __all__ = ["api_router", "router"]
 
@@ -24,7 +28,11 @@ api_router = APIRouter()
 api_router.include_router(auth_router)
 api_router.include_router(datasources_router)
 api_router.include_router(overview_router)
+api_router.include_router(projects_router)
+api_router.include_router(schedules_router)
+api_router.include_router(pipelines_router)
 api_router.include_router(studio_router)
+api_router.include_router(users_router)
 api_router.include_router(harness_router)
 api_router.include_router(executions_router)
 api_router.include_router(benchmark_router)
