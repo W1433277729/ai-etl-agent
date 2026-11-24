@@ -42,6 +42,19 @@ class Preparation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """准备单：冻结影响范围、回滚方案与风险等级，等待四眼审批。"""
 
     __tablename__ = "preparations"
+    __table_args__ = (
+        Index(
+            "uq_preparations_active_fingerprint",
+            "preparation_fingerprint",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('FROZEN_PENDING_APPROVAL', 'PARTIALLY_APPROVED', 'FULLY_APPROVED')"
+            ),
+            sqlite_where=text(
+                "status IN ('FROZEN_PENDING_APPROVAL', 'PARTIALLY_APPROVED', 'FULLY_APPROVED')"
+            ),
+        ),
+    )
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),
@@ -76,7 +89,7 @@ class Preparation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ),
         nullable=False,
     )
-    preparation_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    preparation_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     resource_scope_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
     data_sensitivity_level: Mapped[SensitivityLevelEnum] = mapped_column(
         SAEnum(
@@ -170,9 +183,18 @@ class ApprovalSlot(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 
 class CapabilityToken(Base):
-    """Ed25519 单次能力令牌；``jti`` 为主键，``preparation_id`` 唯一。"""
+    """Ed25519 单次能力令牌；``jti`` 为主键，同一 ``preparation_id`` 仅允许一枚执行令牌。"""
 
     __tablename__ = "capability_tokens"
+    __table_args__ = (
+        Index(
+            "uq_capability_tokens_submit_preparation_id",
+            "preparation_id",
+            unique=True,
+            postgresql_where=text("tool_name = 'seatunnel.execute_pipeline'"),
+            sqlite_where=text("tool_name = 'seatunnel.execute_pipeline'"),
+        ),
+    )
 
     jti: Mapped[str] = mapped_column(String(128), primary_key=True)
     tenant_id: Mapped[uuid.UUID] = mapped_column(
@@ -185,7 +207,7 @@ class CapabilityToken(Base):
         PGUUID(as_uuid=True),
         ForeignKey("preparations.id", ondelete="RESTRICT"),
         nullable=False,
-        unique=True,
+        index=True,
     )
     issued_to_operator_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True),

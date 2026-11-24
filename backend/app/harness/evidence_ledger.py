@@ -53,6 +53,7 @@ __all__ = [
     "get_evidence_ledger_service",
     "get_ledger_key_manager",
     "ledger_entry_view",
+    "resolve_ledger_key_manager",
     "verify_tenant_chain",
 ]
 
@@ -450,7 +451,7 @@ class EvidenceLedgerService:
 # ---------------------------------------------------------------------------
 # 默认服务与 FastAPI 依赖
 # ---------------------------------------------------------------------------
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=64)
 def _cached_key_manager(
     private_key_pem: str | None,
     public_key_pem: str | None,
@@ -464,7 +465,7 @@ def _cached_key_manager(
     )
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=64)
 def _cached_service(
     private_key_pem: str | None,
     public_key_pem: str | None,
@@ -473,17 +474,25 @@ def _cached_service(
     return EvidenceLedgerService(_cached_key_manager(private_key_pem, public_key_pem, key_id))
 
 
-def get_ledger_key_manager(settings: Settings = Depends(get_settings)) -> Ed25519KeyManager:
-    """证据账本签名密钥；测试可覆盖为固定密钥对以验证签名。
+def resolve_ledger_key_manager(
+    settings: Settings | None = None,
+) -> Ed25519KeyManager:
+    """进程级共享的账本签名密钥解析器（供 API、Studio 与 Worker 统一复用）。
 
-    未配置 PEM 时进程内自动生成一对临时密钥（仅供开发/测试）；生产环境由
-    ``Settings`` 强制要求真实密钥，且此处按 PEM 缓存，保证同进程内恒定。
+    未配置 ``ED25519_PRIVATE_KEY_PEM`` 时进程内仅生成一对临时密钥并缓存，
+    避免控制面冻结与 Harness 写入使用不同临时密钥导致验签失败。
     """
+    resolved = settings or get_settings()
     return _cached_key_manager(
-        settings.ed25519_private_key_pem,
-        settings.ed25519_public_key_pem,
-        settings.ed25519_key_id,
+        resolved.ed25519_private_key_pem,
+        resolved.ed25519_public_key_pem,
+        resolved.ed25519_key_id,
     )
+
+
+def get_ledger_key_manager(settings: Settings = Depends(get_settings)) -> Ed25519KeyManager:
+    """证据账本签名密钥；测试可覆盖为固定密钥对以验证签名。"""
+    return resolve_ledger_key_manager(settings)
 
 
 def get_evidence_ledger_service(
@@ -492,13 +501,15 @@ def get_evidence_ledger_service(
     return EvidenceLedgerService(key_manager)
 
 
-def get_default_evidence_ledger_service() -> EvidenceLedgerService:
-    """任务卡要求的模块级函数使用的进程级默认服务（读取配置/环境变量）。"""
-    settings = get_settings()
+def get_default_evidence_ledger_service(
+    settings: Settings | None = None,
+) -> EvidenceLedgerService:
+    """进程级默认证据账本服务（与 ``resolve_ledger_key_manager`` 共享同一缓存密钥）。"""
+    resolved = settings or get_settings()
     return _cached_service(
-        settings.ed25519_private_key_pem,
-        settings.ed25519_public_key_pem,
-        settings.ed25519_key_id,
+        resolved.ed25519_private_key_pem,
+        resolved.ed25519_public_key_pem,
+        resolved.ed25519_key_id,
     )
 
 

@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Numeric,
     String,
     Text,
@@ -103,9 +104,26 @@ class BenchmarkRunResult(UUIDPrimaryKeyMixin, Base):
 
 
 class SecurityPolicyRule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """可动态进化的安全策略规则。"""
+    """可动态进化的安全策略规则（按租户或全局作用域唯一）。"""
 
     __tablename__ = "security_policy_rules"
+    __table_args__ = (
+        Index(
+            "uq_security_policy_rules_tenant_rule_code",
+            "tenant_id",
+            "rule_code",
+            unique=True,
+            postgresql_where=text("tenant_id IS NOT NULL"),
+            sqlite_where=text("tenant_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_security_policy_rules_global_rule_code",
+            "rule_code",
+            unique=True,
+            postgresql_where=text("tenant_id IS NULL"),
+            sqlite_where=text("tenant_id IS NULL"),
+        ),
+    )
 
     tenant_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
@@ -113,7 +131,7 @@ class SecurityPolicyRule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
-    rule_code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    rule_code: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     pattern: Mapped[str] = mapped_column(Text, nullable=False)
     severity: Mapped[str] = mapped_column(String(32), nullable=False)

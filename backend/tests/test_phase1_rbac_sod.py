@@ -485,7 +485,15 @@ def test_models_and_immutability_triggers() -> None:
     assert frozenset({"preparation_id", "slot_type"}) in unique_column_sets("approval_slots")
     assert frozenset({"pipeline_id", "version_no"}) in unique_column_sets("pipeline_versions")
     assert frozenset({"tenant_id", "seq_no"}) in unique_column_sets("evidence_ledger")
-    assert frozenset({"preparation_id"}) in unique_column_sets("capability_tokens")
+    cap_indexes = {
+        index.name: index for index in Base.metadata.tables["capability_tokens"].indexes
+    }
+    cap_submit_idx = cap_indexes["uq_capability_tokens_submit_preparation_id"]
+    assert cap_submit_idx.unique is True
+    assert [col.name for col in cap_submit_idx.columns] == ["preparation_id"]
+    assert "seatunnel.execute_pipeline" in str(
+        cap_submit_idx.dialect_options["postgresql"]["where"]
+    )
     assert frozenset({"execution_run_id"}) in unique_column_sets("quality_reports")
 
     # 所有模型都能编译为 PostgreSQL DDL

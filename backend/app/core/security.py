@@ -259,12 +259,14 @@ async def get_current_user(
 
 
 def require_roles(*allowed_roles: RoleEnum) -> Callable[..., Awaitable[UserContext]]:
-    """角色守卫工厂：当前用户至少持有其中一个角色才放行。"""
+    """角色守卫工厂：使用项目级角色上下文校验当前用户至少持有其中一个角色。"""
     if not allowed_roles:
         raise ValueError("require_roles 至少需要一个角色")
     allowed = frozenset(allowed_roles)
 
-    async def _guard(user: UserContext = Depends(get_current_user)) -> UserContext:
+    from app.core.projects import get_project_user_context
+
+    async def _guard(user: UserContext = Depends(get_project_user_context)) -> UserContext:
         if not user.roles.intersection(allowed):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

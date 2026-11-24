@@ -102,6 +102,13 @@ class Settings(BaseSettings):
     # -------------------------------------------- metadata explorer (Phase 2)
     metadata_query_timeout_seconds: int = Field(default=5, ge=1, le=60)
     metadata_sample_limit: int = Field(default=10, ge=1, le=100)
+    metadata_file_allowed_root: str = ""
+    metadata_fetch_timeout_seconds: float = Field(default=10.0, gt=0, le=30.0)
+    metadata_max_file_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1024,
+        le=512 * 1024 * 1024,
+    )
 
     # -------------------------------------------------- data plane (Phase 5/6)
     #: SeaTunnel Zeta REST API 根地址；为空时 Worker 直接落到内置 Embedded Runner。
@@ -194,8 +201,28 @@ class Settings(BaseSettings):
             raise ValueError("CAPABILITY_TOKEN_TTL_SECONDS 必须严格等于 300 秒")
         return value
 
+    @field_validator("metadata_file_allowed_root", mode="before")
+    @classmethod
+    def _normalize_metadata_file_allowed_root(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise TypeError("METADATA_FILE_ALLOWED_ROOT 必须是字符串")
+        return value.strip()
+
     @model_validator(mode="after")
     def _validate_cross_field_constraints(self) -> Settings:
+        if self.metadata_file_allowed_root:
+            self.metadata_file_allowed_root = str(
+                Path(self.metadata_file_allowed_root).expanduser().resolve()
+            )
+        elif self.app_env == "test":
+            self.metadata_file_allowed_root = str((_BACKEND_DIR / ".pytest-artifacts").resolve())
+        else:
+            self.metadata_file_allowed_root = str(
+                (_BACKEND_DIR / "data" / "metadata_files").resolve()
+            )
+
         if self.capability_replay_ttl_seconds < self.capability_token_ttl_seconds:
             raise ValueError("CAPABILITY_REPLAY_TTL_SECONDS 不得小于 Capability Token TTL")
 
