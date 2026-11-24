@@ -89,6 +89,42 @@ def _load_profiles(state: EtlGraphState) -> tuple[tuple[ProfileTable, ...], Prof
     return source_profiles, target_profile
 
 
+def _filter_recalled_source_profiles(
+    source_profiles: Sequence[ProfileTable],
+    state: EtlGraphState,
+) -> tuple[ProfileTable, ...]:
+    """优先按 recalled_source_tables 过滤源表快照（为空或无匹配时回退全量）。"""
+    raw_recalled = state.get("recalled_source_tables")
+    if not isinstance(raw_recalled, Sequence) or isinstance(raw_recalled, (str, bytes)):
+        return tuple(source_profiles)
+
+    recalled_names = [
+        item.strip().lower() for item in raw_recalled if isinstance(item, str) and item.strip()
+    ]
+    if not recalled_names:
+        return tuple(source_profiles)
+
+    answers = state.get("clarification_answers")
+    confirmed_names: list[str] = []
+    if isinstance(answers, Mapping):
+        raw_confirmed = answers.get("source_tables")
+        if isinstance(raw_confirmed, Sequence) and not isinstance(raw_confirmed, (str, bytes)):
+            confirmed_names = [
+                item.strip().lower()
+                for item in raw_confirmed
+                if isinstance(item, str) and item.strip()
+            ]
+
+    allowed = set(recalled_names) | set(confirmed_names)
+    bare_allowed = {name for name in allowed if "." not in name}
+    filtered = tuple(
+        profile
+        for profile in source_profiles
+        if profile.table_name.lower() in allowed or profile.basename.lower() in bare_allowed
+    )
+    return filtered or tuple(source_profiles)
+
+
 def _resolved_slots(
     state: EtlGraphState, source_profiles: Sequence[ProfileTable]
 ) -> dict[str, Any]:
@@ -229,7 +265,8 @@ async def plan_generator_node(
     llm_client: StructuredLlmClient | None = None,
 ) -> dict[str, Any]:
     """LangGraph 节点：生成候选制品并编译 HOCON。"""
-    source_profiles, target_profile = _load_profiles(state)
+    all_source_profiles, target_profile = _load_profiles(state)
+    source_profiles = _filter_recalled_source_profiles(all_source_profiles, state)
     slots = _resolved_slots(state, source_profiles)
 
     source_datasource = _resolve_datasource(

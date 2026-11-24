@@ -64,6 +64,7 @@ from app.schemas.execution import (
     ExecutionMetricPoint,
     RollbackExecutionRequest,
     RollbackExecutionResponse,
+    RootCauseDiagnosisSchema,
     execution_metric_point_view,
     execution_run_view,
     quality_report_view,
@@ -420,9 +421,7 @@ async def get_execution_detail(
             version_sha256=getattr(version, "version_sha256", None),
         ),
         quality_report=quality_report_view(report),
-        root_cause_diagnosis=root_cause_diagnosis_view(
-            getattr(run, "root_cause_diagnosis_json", None)
-        ),
+        root_cause_diagnosis=_project_root_cause_diagnosis(run),
         target_table_row_count=counts.target_table_row_count,
         shadow_table_row_count=counts.shadow_table_row_count,
         error_table_row_count=counts.error_table_row_count,
@@ -482,9 +481,7 @@ async def abort_execution(
         ),
         ledger_hash=outcome.ledger_hash,
         quality_report=quality_report_view(report),
-        root_cause_diagnosis=root_cause_diagnosis_view(
-            getattr(refreshed, "root_cause_diagnosis_json", None)
-        ),
+        root_cause_diagnosis=_project_root_cause_diagnosis(refreshed),
         swap_executed=False,
     )
 
@@ -748,6 +745,18 @@ async def _load_target_datasource(store: ExecutionStore, pipeline: Any) -> Any |
     if pipeline is None:
         return None
     return await store.get_datasource(pipeline.target_ds_id)
+
+
+def _project_root_cause_diagnosis(run: Any) -> RootCauseDiagnosisSchema | None:
+    """透传根因诊断 JSON（含异步 AI 增强状态与可选修复草案字段）。"""
+    raw = getattr(run, "root_cause_diagnosis_json", None)
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+    payload = dict(raw)
+    payload.setdefault("ai_enhanced", False)
+    payload.setdefault("ai_analysis_status", "SKIPPED")
+    payload.setdefault("suggested_etl_plan_patch", None)
+    return root_cause_diagnosis_view(payload)
 
 
 def _status_of(run: Any) -> ExecutionStatusEnum:

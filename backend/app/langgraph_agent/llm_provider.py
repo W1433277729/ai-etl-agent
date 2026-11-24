@@ -21,6 +21,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Final, Literal, Protocol
 from urllib.parse import urlsplit
 
@@ -34,10 +35,12 @@ __all__ = [
     "LlmOutputError",
     "LlmProviderConfig",
     "LlmProviderError",
+    "LlmRouter",
     "OpenAICompatibleClient",
     "PII_TRANSFORM_BY_TYPE",
     "ProfileColumn",
     "ProfileTable",
+    "SpecialistRole",
     "StructuredLlmClient",
     "SynthesisError",
     "SynthesisRequest",
@@ -45,6 +48,7 @@ __all__ = [
     "build_profile_table",
     "build_profile_tables",
     "create_llm_client_from_settings",
+    "create_llm_router_from_settings",
     "create_structured_llm_client",
     "derive_quality_rules_from_request",
     "detect_dedup_intent",
@@ -692,6 +696,133 @@ def create_llm_client_from_settings(
     return create_structured_llm_client(
         LlmProviderConfig.from_settings(settings),
         client=client,
+    )
+
+
+class SpecialistRole(StrEnum):
+    """专职子智能体角色标识（用于模型分层路由与轨迹审计）。"""
+
+    INTENT_RECALL = "intent_recall"
+    PLAN_SYNTHESIS = "plan_synthesis"
+    SQL_REPAIR = "sql_repair"
+    RCA_DIAGNOSIS = "rca_diagnosis"
+
+
+_ROLE_SETTINGS_MODEL_ATTR: Final[dict[SpecialistRole, str]] = {
+    SpecialistRole.INTENT_RECALL: "etl_llm_model_intent_recall",
+    SpecialistRole.PLAN_SYNTHESIS: "etl_llm_model",
+    SpecialistRole.SQL_REPAIR: "etl_llm_model_sql_repair",
+    SpecialistRole.RCA_DIAGNOSIS: "etl_llm_model_rca_diagnosis",
+}
+
+
+class LlmRouter:
+    """按 Specialist 角色分发的受管 LLM 客户端路由表。
+
+    相同模型名复用同一个 ``StructuredLlmClient`` 实例，关闭时按对象标识去重释放。
+    """
+
+    def __init__(
+        self,
+        clients: Mapping[SpecialistRole | str, StructuredLlmClient | None] | None = None,
+        *,
+        default_client: StructuredLlmClient | None = None,
+    ) -> None:
+        normalized: dict[SpecialistRole, StructuredLlmClient] = {}
+        for role, client in (clients or {}).items():
+            if client is None:
+                continue
+            resolved_role = role if isinstance(role, SpecialistRole) else SpecialistRole(str(role))
+            normalized[resolved_role] = client
+        self._clients = normalized
+        self._default_client = default_client
+
+    @classmethod
+    def from_single_client(
+        cls,
+        client: StructuredLlmClient | None,
+    ) -> LlmRouter:
+        """从单个客户端构造兼容路由（``None`` 时返回空路由）。"""
+        if client is None:
+            return cls()
+        return cls(default_client=client)
+
+    def client_for(self, role: SpecialistRole | str) -> StructuredLlmClient | None:
+        """返回指定角色绑定的客户端；未启用或空路由返回 ``None``。"""
+        resolved_role = role if isinstance(role, SpecialistRole) else SpecialistRole(str(role))
+        if resolved_role in self._clients:
+            return self._clients[resolved_role]
+        return self._default_client
+
+    async def aclose(self) -> None:
+        """去重关闭内部全部客户端实例。"""
+        seen: set[int] = set()
+        unique_clients: list[Any] = []
+        for client in [*self._clients.values(), self._default_client]:
+            if client is None:
+                continue
+            client_id = id(client)
+            if client_id in seen:
+                continue
+            seen.add(client_id)
+            unique_clients.append(client)
+
+        first_exc: Exception | None = None
+        for client in unique_clients:
+            close_fn = getattr(client, "aclose", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception as exc:  # noqa: BLE001
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+
+def create_llm_router_from_settings(
+    settings: Any,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> LlmRouter:
+    """从 ``Settings`` 构造按角色复用的 ``LlmRouter``。
+
+    - ``DETERMINISTIC`` 模式返回空路由（全部角色返回 ``None``）；
+    - 非 ``DETERMINISTIC`` 模式配置非法或缺 Key 抛 ``LlmConfigurationError``；
+    - 多个角色解析到同一模型名时复用同一 ``StructuredLlmClient`` 实例。
+    """
+    base_config = LlmProviderConfig.from_settings(settings)
+    if base_config.provider == "DETERMINISTIC":
+        return LlmRouter()
+
+    clients_by_model: dict[str, StructuredLlmClient] = {}
+    role_clients: dict[SpecialistRole, StructuredLlmClient] = {}
+    for role in SpecialistRole:
+        attr_name = _ROLE_SETTINGS_MODEL_ATTR[role]
+        raw_override = getattr(settings, attr_name, None)
+        override = str(raw_override).strip() if isinstance(raw_override, str) else ""
+        model_name = override or base_config.model
+        shared_client = clients_by_model.get(model_name)
+        if shared_client is None:
+            role_config = LlmProviderConfig(
+                provider=base_config.provider,
+                api_key=base_config.api_key,
+                base_url=base_config.base_url,
+                model=model_name,
+                timeout_seconds=base_config.timeout_seconds,
+                max_output_tokens=base_config.max_output_tokens,
+                temperature=base_config.temperature,
+            )
+            created = create_structured_llm_client(role_config, client=client)
+            if created is not None:
+                clients_by_model[model_name] = created
+                shared_client = created
+        if shared_client is not None:
+            role_clients[role] = shared_client
+
+    return LlmRouter(
+        role_clients,
+        default_client=role_clients.get(SpecialistRole.PLAN_SYNTHESIS),
     )
 
 

@@ -298,6 +298,8 @@ class ChatResponse(BaseModel):
     candidate_hocon: str | None = None
     dag: DagGraph | None = None
     gate_report: GateReportView | None = None
+    #: 各专职子智能体（Specialist）的调用轨迹，向后兼容默认空列表。
+    specialist_trace: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

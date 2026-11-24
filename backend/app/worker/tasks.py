@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -42,7 +43,7 @@ from decimal import Decimal
 from typing import Any, Final, Protocol
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app import models as _models  # noqa: F401  # 注册全部模型，保证外键可解析
 from app.core.config import Settings, get_settings
@@ -74,11 +75,23 @@ from app.harness.outbox_service import (
     OutboxService,
 )
 from app.harness.preparation_service import HarnessStore, SqlAlchemyHarnessStore
+from app.langgraph_agent.llm_provider import (
+    LlmConfigurationError,
+    LlmProviderConfig,
+    LlmRouter,
+    SpecialistRole,
+    create_llm_router_from_settings,
+)
 from app.models.enums import DataSourceTypeEnum, ExecutionStatusEnum
 from app.models.execution import ExecutionRun, QualityReport
 from app.schemas.etl_plan import EtlPlan, QualityContract, RuntimeSupervisionContract
 from app.supervision.monitor import HardAbortSignal, RuntimeSupervisor
-from app.supervision.root_cause_diagnoser import RootCauseDiagnoser
+from app.supervision.rca_specialist import (
+    DEFAULT_RCA_TIMEOUT_SECONDS,
+    RcaDiagnosisSpecialist,
+    mark_rca_failed,
+)
+from app.supervision.root_cause_diagnoser import RootCauseDiagnoser, RootCauseDiagnosis
 from app.worker.atomic_swap import AtomicSwapExecutor, AtomicSwapReport, ManagedRollbackReport
 from app.worker.seatunnel_client import (
     DEFAULT_MICRO_BATCH_SIZE,
@@ -91,7 +104,10 @@ from app.worker.seatunnel_client import (
 )
 
 __all__ = [
+    "AI_TASK_QUEUE",
     "ATOMIC_SWAP_PUBLISHED",
+    "CELERY_TASK_REGISTRY",
+    "ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME",
     "EXECUTION_ABORTED_BY_SUPERVISOR",
     "EXECUTION_FAILED_ENGINE",
     "EXECUTION_STARTED",
@@ -105,6 +121,8 @@ __all__ = [
     "abort_execution_task",
     "abort_execution_workflow",
     "build_default_context",
+    "enrich_root_cause_diagnosis_task",
+    "enrich_root_cause_diagnosis_workflow",
     "execute_pipeline_task",
     "execute_pipeline_workflow",
     "issue_rollback_capability",
@@ -115,6 +133,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+#: 独立低优先级 AI 队列与任务名（与 etl_agent / etl_agent_data_plane 隔离）。
+AI_TASK_QUEUE: Final[str] = "etl_agent_ai"
+ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: Final[str] = (
+    "app.worker.tasks.enrich_root_cause_diagnosis_task"
+)
 
 # ---------------------------------------------------------------------------
 # 账本事件类型（与 execution_runs 状态机一一对应）
@@ -257,6 +281,34 @@ class SqlAlchemyExecutionStore(SqlAlchemyHarnessStore):
         await self.session.flush()
         return report
 
+    async def update_root_cause_diagnosis(
+        self,
+        run_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        diagnosis_json: dict[str, Any],
+        *,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        """列级 SQL UPDATE：仅更新 ``root_cause_diagnosis_json`` 与 ``updated_at``。
+
+        绝不触碰 ``status`` / ``finished_at``，防止与并发受管回滚发生写覆盖冲突。
+        """
+        resolved_updated_at = updated_at or datetime.now(UTC)
+        stmt = (
+            update(ExecutionRun)
+            .where(
+                ExecutionRun.id == run_id,
+                ExecutionRun.tenant_id == tenant_id,
+            )
+            .values(
+                root_cause_diagnosis_json=diagnosis_json,
+                updated_at=resolved_updated_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        result = await self.session.execute(stmt)
+        return bool(getattr(result, "rowcount", 0))
+
 
 # ---------------------------------------------------------------------------
 # 依赖注入容器
@@ -274,6 +326,7 @@ class WorkerContext:
     batch_size: int = DEFAULT_MICRO_BATCH_SIZE
     metrics_sink: Callable[[uuid.UUID, BatchMetricsSnapshot], Awaitable[None]] | None = None
     control_redis: Any | None = None
+    rca_dispatcher: Callable[[uuid.UUID, uuid.UUID], Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.batch_size, int) or self.batch_size <= 0:
@@ -784,6 +837,9 @@ async def _finalize_hard_abort(
         signal=signal,
         metrics=signal.snapshot,
     )
+    should_enrich = diagnosis is not None and _has_rca_diagnosis_model()
+    if should_enrich and diagnosis is not None:
+        diagnosis = diagnosis.model_copy(update={"ai_analysis_status": "PENDING"})
     run.root_cause_diagnosis_json = diagnosis.to_json_dict() if diagnosis is not None else None
 
     report = _build_quality_report(
@@ -794,9 +850,10 @@ async def _finalize_hard_abort(
     )
     await context.store.add_quality_report(report)
 
+    tenant_id = _as_uuid(_attr(run, "tenant_id"))
     ledger_entry = await _append_ledger(
         context,
-        tenant_id=_as_uuid(_attr(run, "tenant_id")),
+        tenant_id=tenant_id,
         actor_id=operator_id,
         event_type=EXECUTION_ABORTED_BY_SUPERVISOR,
         artifact_hash=artifact_sha256,
@@ -818,6 +875,12 @@ async def _finalize_hard_abort(
         },
     )
     await context.store.commit()
+    if should_enrich:
+        await _dispatch_rca_enrichment(
+            context,
+            run_id=run_id,
+            tenant_id=tenant_id,
+        )
     logger.warning(
         "execution_aborted_by_supervisor run_id=%s breach=%s",
         run_id,
@@ -863,11 +926,15 @@ async def _finalize_engine_failure(
         metrics=None,
         engine_error=error,
     )
+    should_enrich = diagnosis is not None and _has_rca_diagnosis_model()
+    if should_enrich and diagnosis is not None:
+        diagnosis = diagnosis.model_copy(update={"ai_analysis_status": "PENDING"})
     run.root_cause_diagnosis_json = diagnosis.to_json_dict() if diagnosis is not None else None
 
+    tenant_id = _as_uuid(_attr(run, "tenant_id"))
     ledger_entry = await _append_ledger(
         context,
-        tenant_id=_as_uuid(_attr(run, "tenant_id")),
+        tenant_id=tenant_id,
         actor_id=operator_id,
         event_type=EXECUTION_FAILED_ENGINE,
         artifact_hash=artifact_sha256,
@@ -879,6 +946,12 @@ async def _finalize_engine_failure(
         },
     )
     await context.store.commit()
+    if should_enrich:
+        await _dispatch_rca_enrichment(
+            context,
+            run_id=run_id,
+            tenant_id=tenant_id,
+        )
     logger.error("execution_failed_engine run_id=%s", run_id)
     return _outcome(
         run_id=run_id,
@@ -1105,6 +1178,239 @@ async def abort_execution_workflow(
         engine_job_id=engine_job_id,
         error="MANUAL_ABORT_BY_OPERATOR",
     )
+
+
+def _has_rca_diagnosis_model(settings: Settings | None = None) -> bool:
+    """检查是否配置了可用的 ``RCA_DIAGNOSIS`` LLM 模型（``DETERMINISTIC`` 返回 ``False``）。"""
+    resolved = settings or get_settings()
+    try:
+        config = LlmProviderConfig.from_settings(resolved)
+    except LlmConfigurationError as exc:
+        logger.warning("rca_llm_configuration_invalid error=%s", exc.code)
+        return False
+    return config.provider != "DETERMINISTIC"
+
+
+async def _dispatch_rca_enrichment(
+    context: WorkerContext,
+    *,
+    run_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+) -> bool:
+    """在事务提交之后派发异步 RCA 任务；派发异常绝不阻断或回滚主状态落库。"""
+    if context.rca_dispatcher is not None:
+        try:
+            outcome = context.rca_dispatcher(run_id, tenant_id)
+            if inspect.isawaitable(outcome):
+                await outcome
+            return True
+        except Exception as exc:  # noqa: BLE001 - 异步增强派发失败不得影响已提交收尾
+            logger.warning(
+                "rca_enrichment_dispatch_failed run_id=%s error=%s",
+                run_id,
+                type(exc).__name__,
+            )
+            return False
+
+    try:
+        from app.worker.celery_app import celery_app
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "rca_enrichment_celery_import_failed run_id=%s error=%s",
+            run_id,
+            type(exc).__name__,
+        )
+        return False
+
+    if celery_app is None:
+        logger.warning(
+            "rca_enrichment_dispatch_skipped reason=celery_unavailable run_id=%s",
+            run_id,
+        )
+        return False
+
+    try:
+        send_task = celery_app.send_task
+        is_patched = "send_task" in vars(celery_app) or (
+            getattr(send_task, "__qualname__", "") != "Celery.send_task"
+        )
+        if is_patched:
+            send_task(
+                ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+                args=[str(run_id), str(tenant_id)],
+                queue=AI_TASK_QUEUE,
+            )
+            return True
+
+        with celery_app.connection_for_write(connect_timeout=1) as conn:
+            conn.ensure_connection(max_retries=0)
+            send_task(
+                ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+                args=[str(run_id), str(tenant_id)],
+                queue=AI_TASK_QUEUE,
+                connection=conn,
+                retry=False,
+                ignore_result=True,
+            )
+        return True
+    except Exception as exc:  # noqa: BLE001 - Broker 不可用时仅告警，不回滚状态
+        logger.warning(
+            "rca_enrichment_dispatch_failed run_id=%s error=%s",
+            run_id,
+            type(exc).__name__,
+        )
+        return False
+
+
+async def _write_diagnosis_columns(
+    store: ExecutionStore,
+    *,
+    run_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    diagnosis: RootCauseDiagnosis,
+) -> bool:
+    """列级回写诊断 JSON（仅更新 ``root_cause_diagnosis_json`` 与 ``updated_at``）。"""
+    payload = diagnosis.to_json_dict()
+    now = datetime.now(UTC)
+    updater = getattr(store, "update_root_cause_diagnosis", None)
+    if callable(updater):
+        return bool(await updater(run_id, tenant_id, payload, updated_at=now))
+
+    run = await store.get_execution_run(run_id)
+    if run is None or _as_uuid(_attr(run, "tenant_id")) != tenant_id:
+        return False
+    run.root_cause_diagnosis_json = payload
+    run.updated_at = now
+    return True
+
+
+async def enrich_root_cause_diagnosis_workflow(
+    run_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    *,
+    store: ExecutionStore,
+    llm_router: LlmRouter | None = None,
+    settings: Settings | None = None,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """异步只读根因诊断工作流：校验状态 -> 只读 Plan -> 专家推理 -> 列级回写。"""
+    run = await store.get_execution_run(run_id)
+    if run is None:
+        return {
+            "run_id": str(run_id),
+            "ai_analysis_status": "SKIPPED",
+            "ai_enhanced": False,
+            "reason": "EXECUTION_RUN_NOT_FOUND",
+            "updated": False,
+        }
+    if _as_uuid(_attr(run, "tenant_id")) != tenant_id:
+        return {
+            "run_id": str(run_id),
+            "ai_analysis_status": "SKIPPED",
+            "ai_enhanced": False,
+            "reason": "TENANT_MISMATCH",
+            "updated": False,
+        }
+    raw_diagnosis = _attr(run, "root_cause_diagnosis_json")
+    if not isinstance(raw_diagnosis, Mapping) or not raw_diagnosis:
+        return {
+            "run_id": str(run_id),
+            "ai_analysis_status": "SKIPPED",
+            "ai_enhanced": False,
+            "reason": "DIAGNOSIS_EMPTY",
+            "updated": False,
+        }
+    try:
+        diagnosis = RootCauseDiagnosis.model_validate(dict(raw_diagnosis))
+    except (ValidationError, TypeError, ValueError):
+        return {
+            "run_id": str(run_id),
+            "ai_analysis_status": "SKIPPED",
+            "ai_enhanced": False,
+            "reason": "DIAGNOSIS_INVALID",
+            "updated": False,
+        }
+
+    resolved_settings = settings or get_settings()
+    owns_router = llm_router is None
+    router = llm_router
+    if router is None:
+        try:
+            router = create_llm_router_from_settings(resolved_settings)
+        except LlmConfigurationError as exc:
+            logger.warning(
+                "rca_enrichment_router_unavailable run_id=%s error=%s",
+                run_id,
+                exc.code,
+            )
+            router = LlmRouter()
+
+    try:
+        client = router.client_for(SpecialistRole.RCA_DIAGNOSIS)
+        if client is None:
+            updated = False
+            if diagnosis.ai_analysis_status == "PENDING":
+                skipped = diagnosis.model_copy(
+                    update={"ai_analysis_status": "SKIPPED", "ai_enhanced": False}
+                )
+                updated = await _write_diagnosis_columns(
+                    store,
+                    run_id=run_id,
+                    tenant_id=tenant_id,
+                    diagnosis=skipped,
+                )
+                if updated:
+                    await store.commit()
+            return {
+                "run_id": str(run_id),
+                "ai_analysis_status": "SKIPPED",
+                "ai_enhanced": False,
+                "reason": "LLM_UNAVAILABLE",
+                "updated": updated,
+            }
+
+        version = await store.get_pipeline_version(_as_uuid(_attr(run, "pipeline_version_id")))
+        etl_plan_json = dict(_attr(version, "etl_plan_json") or {}) if version is not None else {}
+
+        effective_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else min(float(resolved_settings.etl_llm_timeout_seconds), DEFAULT_RCA_TIMEOUT_SECONDS)
+        )
+        specialist = RcaDiagnosisSpecialist(
+            llm_client=client,
+            timeout_seconds=effective_timeout,
+        )
+        try:
+            updated_diagnosis = await specialist.enrich(
+                diagnosis,
+                etl_plan_json=etl_plan_json,
+            )
+        except Exception as exc:  # noqa: BLE001 - 超时/格式错误静默降级为 FAILED
+            logger.warning(
+                "rca_enrichment_failed run_id=%s error=%s",
+                run_id,
+                type(exc).__name__,
+            )
+            updated_diagnosis = mark_rca_failed(diagnosis)
+
+        updated = await _write_diagnosis_columns(
+            store,
+            run_id=run_id,
+            tenant_id=tenant_id,
+            diagnosis=updated_diagnosis,
+        )
+        if updated:
+            await store.commit()
+        return {
+            "run_id": str(run_id),
+            "ai_analysis_status": updated_diagnosis.ai_analysis_status,
+            "ai_enhanced": updated_diagnosis.ai_enhanced,
+            "updated": updated,
+        }
+    finally:
+        if owns_router and router is not None:
+            await router.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -1667,10 +1973,28 @@ def abort_execution_task(
     return _run_celery_async(_runner()).to_dict()
 
 
+def enrich_root_cause_diagnosis_task(run_id: str, tenant_id: str) -> dict[str, Any]:
+    """Celery 任务：在独立 ``etl_agent_ai`` 队列异步执行只读根因诊断增强。"""
+
+    async def _runner() -> dict[str, Any]:
+        resolved = get_settings()
+        factory = get_session_factory()
+        async with factory() as session:
+            return await enrich_root_cause_diagnosis_workflow(
+                uuid.UUID(str(run_id)),
+                uuid.UUID(str(tenant_id)),
+                store=SqlAlchemyExecutionStore(session),
+                settings=resolved,
+            )
+
+    return _run_celery_async(_runner())
+
+
 #: 供 ``celery_app`` 注册的任务清单（名称 -> 可调用对象）。
 CELERY_TASK_REGISTRY: Final[dict[str, Callable[..., Any]]] = {
     "app.worker.tasks.outbox_relay_task": outbox_relay_task,
     "app.worker.tasks.execute_pipeline_task": execute_pipeline_task,
     "app.worker.tasks.rollback_execution_task": rollback_execution_task,
     "app.worker.tasks.abort_execution_task": abort_execution_task,
+    ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: enrich_root_cause_diagnosis_task,
 }

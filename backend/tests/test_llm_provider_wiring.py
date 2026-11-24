@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from app.api.v1.studio import LangGraphRunner, get_graph_runner
@@ -25,10 +27,22 @@ from app.langgraph_agent.llm_provider import (
     AnthropicClient,
     LlmConfigurationError,
     LlmProviderConfig,
+    LlmRouter,
     OpenAICompatibleClient,
+    SpecialistRole,
     create_llm_client_from_settings,
+    create_llm_router_from_settings,
+)
+from app.langgraph_agent.state import (
+    GraphNodeName,
+    build_initial_state,
+    state_to_checkpoint_payload,
 )
 from app.main import create_app
+from app.schemas.execution import RootCauseDiagnosisSchema
+from app.schemas.studio import ChatResponse
+from app.services.studio_events import service_stage_for_node
+from app.supervision.root_cause_diagnoser import RootCauseDiagnosis
 
 _DETERMINISTIC_SETTINGS: dict[str, Any] = {
     "_env_file": None,
@@ -253,4 +267,209 @@ def test_graph_runner_without_client_stays_deterministic() -> None:
     runner = LangGraphRunner("postgresql://user:pass@localhost:5432/control_db")
     runtime = runner._runtime({})
     assert runtime.llm_client is None
+    assert runtime.llm_router is not None
+    assert runtime.llm_router.client_for(SpecialistRole.INTENT_RECALL) is None
     assert runtime.datasource_resolver("missing") is None
+
+
+# ===========================================================================
+# Wave 0：LlmRouter 分层路由、去重关闭、SSE/Schema 兼容与 msgpack 往返
+# ===========================================================================
+async def test_llm_router_role_overrides_and_instance_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deterministic_router = create_llm_router_from_settings(Settings(**_DETERMINISTIC_SETTINGS))
+    for role in SpecialistRole:
+        assert deterministic_router.client_for(role) is None
+    await deterministic_router.aclose()
+
+    with pytest.raises(LlmConfigurationError) as missing_key:
+        create_llm_router_from_settings(
+            Settings(**_DETERMINISTIC_SETTINGS, etl_llm_provider="OPENAI")
+        )
+    assert missing_key.value.code == "LLM_API_KEY_MISSING"
+
+    settings = _openai_settings(
+        etl_llm_model="gpt-4o-mini",
+        etl_llm_model_intent_recall="",
+        etl_llm_model_sql_repair="gpt-4o",
+        etl_llm_model_rca_diagnosis="  gpt-4o-mini  ",
+    )
+    router = create_llm_router_from_settings(settings)
+
+    plan_client = router.client_for(SpecialistRole.PLAN_SYNTHESIS)
+    intent_client = router.client_for(SpecialistRole.INTENT_RECALL)
+    rca_client = router.client_for(SpecialistRole.RCA_DIAGNOSIS)
+    repair_client = router.client_for(SpecialistRole.SQL_REPAIR)
+
+    assert isinstance(plan_client, OpenAICompatibleClient)
+    assert isinstance(repair_client, OpenAICompatibleClient)
+    assert intent_client is plan_client
+    assert rca_client is plan_client
+    assert repair_client is not plan_client
+    assert plan_client._model == "gpt-4o-mini"
+    assert repair_client._model == "gpt-4o"
+
+    closed_models: list[str] = []
+    original_aclose = OpenAICompatibleClient.aclose
+
+    async def spy_aclose(self: OpenAICompatibleClient) -> None:
+        closed_models.append(self._model)
+        await original_aclose(self)
+
+    monkeypatch.setattr(OpenAICompatibleClient, "aclose", spy_aclose)
+    await router.aclose()
+    assert sorted(closed_models) == ["gpt-4o", "gpt-4o-mini"]
+
+
+async def test_llm_router_from_single_client_compat() -> None:
+    empty = LlmRouter.from_single_client(None)
+    assert empty.client_for(SpecialistRole.PLAN_SYNTHESIS) is None
+    await empty.aclose()
+
+    closed = 0
+
+    class _FakeClient:
+        async def complete_json(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    fake = _FakeClient()
+    single = LlmRouter.from_single_client(fake)
+    for role in SpecialistRole:
+        assert single.client_for(role) is fake
+    await single.aclose()
+    assert closed == 1
+
+
+def test_lifespan_builds_and_closes_multi_model_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed_models: list[str] = []
+    original_aclose = OpenAICompatibleClient.aclose
+
+    async def spy_aclose(self: OpenAICompatibleClient) -> None:
+        closed_models.append(self._model)
+        await original_aclose(self)
+
+    monkeypatch.setattr(OpenAICompatibleClient, "aclose", spy_aclose)
+    settings = _openai_settings(
+        etl_llm_model="gpt-4o-mini",
+        etl_llm_model_intent_recall="gpt-4o-mini",
+        etl_llm_model_sql_repair="gpt-4o",
+        etl_llm_model_rca_diagnosis="gpt-4.1-mini",
+    )
+    application = create_app(settings)
+
+    with TestClient(application) as client:
+        router = application.state.llm_router
+        assert isinstance(router, LlmRouter)
+        assert application.state.llm_client is router.client_for(SpecialistRole.PLAN_SYNTHESIS)
+        assert router.client_for(SpecialistRole.INTENT_RECALL) is application.state.llm_client
+        assert router.client_for(SpecialistRole.SQL_REPAIR) is not application.state.llm_client
+        assert router.client_for(SpecialistRole.RCA_DIAGNOSIS) is not application.state.llm_client
+        assert client.get("/healthz").status_code == 200
+
+    assert sorted(closed_models) == ["gpt-4.1-mini", "gpt-4o", "gpt-4o-mini"]
+
+
+def test_get_graph_runner_prefers_app_state_llm_router() -> None:
+    plan_client = object()
+    recall_client = object()
+    router = LlmRouter(
+        {
+            SpecialistRole.PLAN_SYNTHESIS: plan_client,  # type: ignore[dict-item]
+            SpecialistRole.INTENT_RECALL: recall_client,  # type: ignore[dict-item]
+        }
+    )
+    settings = Settings(**_DETERMINISTIC_SETTINGS)
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(llm_router=router, llm_client=None),
+        )
+    )
+    runner = get_graph_runner(request, settings=settings)  # type: ignore[arg-type]
+    assert isinstance(runner, LangGraphRunner)
+    assert runner._llm_router is router
+    assert runner._llm_client is plan_client
+    runtime = runner._runtime({})
+    assert runtime.llm_router is router
+    assert runtime.llm_client is plan_client
+
+
+def _assert_no_enum_instances(value: Any) -> None:
+    assert not isinstance(value, Enum), f"发现未转换的 Enum 实例: {value!r}"
+    if isinstance(value, dict):
+        for key, item in value.items():
+            assert not isinstance(key, Enum), f"发现 Enum 字典键: {key!r}"
+            _assert_no_enum_instances(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _assert_no_enum_instances(item)
+
+
+def test_graph_state_msgpack_json_roundtrip_and_compat_schemas() -> None:
+    assert GraphNodeName.INTENT_RECALL.value == "intent_recall"
+    assert service_stage_for_node("intent_recall") == "intent"
+    assert service_stage_for_node("intent_recall_node") == "intent"
+
+    state = build_initial_state(
+        thread_id="thread-wave0",
+        pipeline_id="pipe-wave0",
+        tenant_id="tenant-wave0",
+        maker_id="maker-wave0",
+        user_request="同步订单表",
+        source_datasource_id="src-1",
+        target_datasource_id="tgt-1",
+    )
+    state["recalled_source_tables"] = ["shop.orders"]
+    state["recalled_slot_hints"] = {"dedup_partition_keys": ["order_id"]}
+    state["specialist_trace"] = [
+        {
+            "role": SpecialistRole.INTENT_RECALL.value,
+            "invoked": False,
+            "provider": "DETERMINISTIC",
+            "fallback_used": True,
+            "summary": "wave0 stub",
+        }
+    ]
+
+    _assert_no_enum_instances(state)
+    json_payload = state_to_checkpoint_payload(state)
+    assert json_payload == state
+
+    saver = InMemorySaver()
+    dumped = saver.serde.dumps_typed(state)
+    loaded = saver.serde.loads_typed(dumped)
+    assert loaded == state
+    _assert_no_enum_instances(loaded)
+
+    import uuid
+    from datetime import UTC, datetime
+
+    chat = ChatResponse(
+        status="RUNNING",
+        pipeline_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        thread_id="thread-wave0",
+        workflow_status="RUNNING",
+    )
+    assert chat.specialist_trace == []
+
+    diagnosis = RootCauseDiagnosis(
+        breach_type="ENGINE_ERROR",
+        summary_zh="引擎异常",
+        threshold_limit=0.1,
+        error_table="dw.orders_err",
+        generated_at=datetime.now(UTC),
+    )
+    assert diagnosis.ai_enhanced is False
+    assert diagnosis.ai_analysis_status == "SKIPPED"
+    assert diagnosis.suggested_etl_plan_patch is None
+    schema_view = RootCauseDiagnosisSchema.model_validate(diagnosis.to_json_dict())
+    assert schema_view.ai_enhanced is False
+    assert schema_view.ai_analysis_status == "SKIPPED"
+    assert schema_view.suggested_etl_plan_patch is None

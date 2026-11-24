@@ -1,8 +1,8 @@
-"""LangGraph 编排状态机：意图解析、计划生成、确定性门禁与有限自动修复。
+"""LangGraph 编排状态机：意图召回、意图解析、计划生成、确定性门禁与有限自动修复。
 
 图结构::
 
-    START -> intent_parser -> plan_generator -> deterministic_gate
+    START -> intent_recall -> intent_parser -> plan_generator -> deterministic_gate
       deterministic_gate: 通过 -> END；可修复 -> auto_repair -> 门禁；否则 -> human_review
       human_review: 重新生成 -> plan_generator；放弃 -> END
 
@@ -26,7 +26,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from app.langgraph_agent.llm_provider import StructuredLlmClient
+from app.langgraph_agent.llm_provider import LlmRouter, SpecialistRole, StructuredLlmClient
 from app.langgraph_agent.nodes.auto_repair import auto_repair_node
 from app.langgraph_agent.nodes.deterministic_gate import (
     DeterministicStaticGate,
@@ -34,6 +34,7 @@ from app.langgraph_agent.nodes.deterministic_gate import (
     GateValidationResult,
 )
 from app.langgraph_agent.nodes.intent_parser import intent_parser_node
+from app.langgraph_agent.nodes.intent_recall import intent_recall_node
 from app.langgraph_agent.nodes.plan_generator import plan_generator_node
 from app.langgraph_agent.state import MAX_REPAIR_ITERATIONS, EtlGraphState, GraphNodeName
 from app.models.enums import ConversationWorkflowStatusEnum
@@ -70,10 +71,11 @@ class GraphConfigurationError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class GraphRuntime:
-    """图运行时依赖：数据源解析器、可选 LLM 客户端与自动修复上限。"""
+    """图运行时依赖：数据源解析器、可选 LLM 客户端/路由与自动修复上限。"""
 
     datasource_resolver: DatasourceResolver
     llm_client: StructuredLlmClient | None = None
+    llm_router: LlmRouter | None = None
     max_repair_iterations: int = MAX_REPAIR_ITERATIONS
 
     def __post_init__(self) -> None:
@@ -86,6 +88,18 @@ class GraphRuntime:
             raise GraphConfigurationError(
                 "MAX_REPAIR_ITERATIONS_INVALID",
                 "max_repair_iterations 不得为负数",
+            )
+        if self.llm_router is None:
+            object.__setattr__(
+                self,
+                "llm_router",
+                LlmRouter.from_single_client(self.llm_client),
+            )
+        elif self.llm_client is None:
+            object.__setattr__(
+                self,
+                "llm_client",
+                self.llm_router.client_for(SpecialistRole.PLAN_SYNTHESIS),
             )
 
 
@@ -236,14 +250,26 @@ def build_etl_graph(
     if not isinstance(runtime, GraphRuntime):
         raise TypeError("runtime 必须是 GraphRuntime 实例")
 
+    llm_router = (
+        runtime.llm_router
+        if runtime.llm_router is not None
+        else LlmRouter.from_single_client(runtime.llm_client)
+    )
     builder = StateGraph(EtlGraphState)
+    builder.add_node(
+        GraphNodeName.INTENT_RECALL.value,
+        partial(
+            intent_recall_node,
+            llm_router=llm_router,
+        ),
+    )
     builder.add_node(GraphNodeName.INTENT_PARSER.value, intent_parser_node)
     builder.add_node(
         GraphNodeName.PLAN_GENERATOR.value,
         partial(
             plan_generator_node,
             datasource_resolver=runtime.datasource_resolver,
-            llm_client=runtime.llm_client,
+            llm_client=llm_router.client_for(SpecialistRole.PLAN_SYNTHESIS),
         ),
     )
     builder.add_node(GraphNodeName.DETERMINISTIC_GATE.value, deterministic_gate_node)
@@ -252,11 +278,13 @@ def build_etl_graph(
         partial(
             auto_repair_node,
             datasource_resolver=runtime.datasource_resolver,
+            llm_router=llm_router,
         ),
     )
     builder.add_node(HUMAN_REVIEW_NODE, human_review_node)
 
-    builder.add_edge(START, GraphNodeName.INTENT_PARSER.value)
+    builder.add_edge(START, GraphNodeName.INTENT_RECALL.value)
+    builder.add_edge(GraphNodeName.INTENT_RECALL.value, GraphNodeName.INTENT_PARSER.value)
     builder.add_edge(GraphNodeName.INTENT_PARSER.value, GraphNodeName.PLAN_GENERATOR.value)
     builder.add_edge(GraphNodeName.PLAN_GENERATOR.value, GraphNodeName.DETERMINISTIC_GATE.value)
     builder.add_conditional_edges(

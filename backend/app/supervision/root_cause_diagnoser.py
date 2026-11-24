@@ -22,7 +22,7 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -88,6 +88,9 @@ class RootCauseDiagnosis(BaseModel):
     error_table: str = Field(min_length=1, max_length=255)
     pii_masked: bool = True
     generated_at: datetime
+    ai_enhanced: bool = False
+    ai_analysis_status: Literal["SKIPPED", "PENDING", "COMPLETED", "FAILED"] = "SKIPPED"
+    suggested_etl_plan_patch: dict[str, Any] | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
         """返回 JSON 安全字典（供 ``execution_runs.root_cause_diagnosis_json``）。"""

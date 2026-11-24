@@ -55,6 +55,8 @@ STUDIO_EVENT_TYPES: Final[frozenset[str]] = frozenset(
 
 #: LangGraph 节点名 -> 前端 stage key（``studioStore.stageStates``）。
 _NODE_STAGE: Final[dict[str, str]] = {
+    "intent_recall": "intent",
+    "intent_recall_node": "intent",
     "intent_parser": "intent",
     "intent_parser_node": "intent",
     "plan_generator": "generate",

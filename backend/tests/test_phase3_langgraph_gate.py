@@ -976,6 +976,7 @@ def test_etl_graph_state_contract() -> None:
     assert set(STATE_REQUIRED_KEYS) <= set(annotations)
     assert MAX_REPAIR_ITERATIONS == 3
     assert [node.value for node in GraphNodeName] == [
+        "intent_recall",
         "intent_parser",
         "plan_generator",
         "deterministic_gate",

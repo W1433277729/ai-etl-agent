@@ -22,12 +22,20 @@ from typing import Any, Final
 from pydantic import ValidationError
 
 from app.langgraph_agent.llm_provider import (
+    LlmProviderError,
+    LlmRouter,
     ProfileTable,
+    SpecialistRole,
     build_profile_table,
     select_order_column,
 )
-from app.langgraph_agent.nodes.deterministic_gate import GateIssueCode
-from app.langgraph_agent.state import EtlGraphState
+from app.langgraph_agent.nodes.deterministic_gate import GateIssueCode, GateSeverity
+from app.langgraph_agent.specialists.repair_specialist import (
+    SPECIALIST_REPAIRABLE_CODES,
+    SqlRepairError,
+    SqlRepairSpecialist,
+)
+from app.langgraph_agent.state import MAX_REPAIR_ITERATIONS, EtlGraphState, SpecialistTraceEntry
 from app.models.enums import ConversationWorkflowStatusEnum
 from app.schemas.etl_plan import (
     EtlPlan,
@@ -74,6 +82,8 @@ _RECOMPILE_CODES: Final[frozenset[str]] = frozenset(
         GateIssueCode.ERR_DEDUP_FILTER_MISSING.value,
     }
 )
+#: 仅靠重编译即可确定性修复的纯结构错误码；严禁掩盖白名单内的语义修复错误。
+_PURE_RECOMPILE_CODES: Final[frozenset[str]] = _RECOMPILE_CODES - SPECIALIST_REPAIRABLE_CODES
 
 
 def _error_codes(state: EtlGraphState) -> set[str]:
@@ -228,72 +238,263 @@ def _compile(
     )
 
 
+def _compute_remaining_errors(
+    errors: Sequence[Mapping[str, Any]],
+    changes: Sequence[Mapping[str, Any]],
+    *,
+    dedup_repaired: bool,
+) -> list[dict[str, Any]]:
+    """计算确定性规则与纯结构重编译未覆盖的剩余门禁错误。"""
+    repaired_type_pairs = {
+        (str(change.get("code") or ""), f"field_mappings.{change['target_column']}")
+        for change in changes
+        if change.get("target_column") and str(change.get("code") or "") in _TYPE_REPAIR_CODES
+    }
+    remaining: list[dict[str, Any]] = []
+    for error in errors:
+        code = str(error.get("code") or "")
+        location = str(error.get("location") or "")
+        if (code, location) in repaired_type_pairs:
+            continue
+        if dedup_repaired and code in _DEDUP_CODES:
+            continue
+        if code in _PURE_RECOMPILE_CODES:
+            continue
+        remaining.append(dict(error))
+    return remaining
+
+
+def _make_trace_entry(
+    *,
+    invoked: bool,
+    provider: str,
+    fallback_used: bool,
+    summary: str,
+) -> SpecialistTraceEntry:
+    # 严格写入纯内置基础类型（str/bool），禁止把 StrEnum 实例写入 Checkpoint。
+    return {
+        "role": str(SpecialistRole.SQL_REPAIR.value),
+        "invoked": bool(invoked),
+        "provider": str(provider),
+        "fallback_used": bool(fallback_used),
+        "summary": str(summary),
+    }
+
+
+def _no_progress_response(
+    *,
+    next_count: int,
+    codes: set[str],
+    changes: list[dict[str, Any]],
+    repair_mode: str,
+    trace_entry: SpecialistTraceEntry,
+) -> dict[str, Any]:
+    history_entry = {
+        "iteration": next_count,
+        "applied": False,
+        "gate_error_codes": sorted(codes),
+        "changes": changes,
+        "reason": "AUTO_REPAIR_NO_PROGRESS",
+        "repair_mode": repair_mode,
+    }
+    return {
+        "repair_iteration_count": max(next_count, MAX_REPAIR_ITERATIONS),
+        "repair_history": [history_entry],
+        "specialist_trace": [trace_entry],
+        "last_error": "AUTO_REPAIR_NO_PROGRESS",
+        "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
+        "messages": [
+            {
+                "role": "SYSTEM",
+                "content": (
+                    f"自动修复第 {next_count} 次未取得可验证进展，剩余错误：{sorted(codes)}"
+                ),
+            }
+        ],
+    }
+
+
 async def auto_repair_node(
     state: EtlGraphState,
     *,
     datasource_resolver: DatasourceResolver,
+    llm_router: LlmRouter | None = None,
 ) -> dict[str, Any]:
-    """LangGraph 节点：针对可修复门禁错误产出新的候选制品。"""
+    """LangGraph 节点：确定性优先 + 局部 SQL 专家定向修复，并重新编译 HOCON。"""
     current_count = int(state.get("repair_iteration_count") or 0)
     next_count = current_count + 1
     codes = _error_codes(state)
     errors = [
         error for error in (state.get("gate_validation_errors") or []) if isinstance(error, Mapping)
     ]
-    target = _target_profile(state)
+    has_p0 = any(error.get("severity") == GateSeverity.P0_BLOCKED.value for error in errors)
 
+    if has_p0:
+        return _no_progress_response(
+            next_count=next_count,
+            codes=codes,
+            changes=[],
+            repair_mode="DETERMINISTIC",
+            trace_entry=_make_trace_entry(
+                invoked=False,
+                provider="DETERMINISTIC",
+                fallback_used=False,
+                summary="检测到 P0 阻断错误，禁止自动修复与调用 SQL 修复专家",
+            ),
+        )
+
+    if current_count >= MAX_REPAIR_ITERATIONS:
+        return _no_progress_response(
+            next_count=next_count,
+            codes=codes,
+            changes=[],
+            repair_mode="DETERMINISTIC",
+            trace_entry=_make_trace_entry(
+                invoked=False,
+                provider="DETERMINISTIC",
+                fallback_used=False,
+                summary=f"已达到最大自动修复轮数 {MAX_REPAIR_ITERATIONS}，转人工确认",
+            ),
+        )
+
+    target = _target_profile(state)
     plan_dict = _plan_dict(state)
     quality_dict = _quality_dict(state)
     changes: list[dict[str, Any]] = []
-    plan_changed = False
+
+    type_repaired = False
+    dedup_repaired = False
     if target is not None:
-        plan_changed |= _repair_field_types(plan_dict, target, errors, changes)
-        plan_changed |= _repair_dedup(plan_dict, target, codes, changes)
+        type_repaired = _repair_field_types(plan_dict, target, errors, changes)
+        dedup_repaired = _repair_dedup(plan_dict, target, codes, changes)
+    deterministic_changed = type_repaired or dedup_repaired
+
+    remaining_errors = _compute_remaining_errors(
+        errors,
+        changes,
+        dedup_repaired=dedup_repaired,
+    )
+    remaining_codes = {str(error.get("code") or "") for error in remaining_errors}
+
+    repair_mode = "DETERMINISTIC"
+    specialist_changed = False
+    client = llm_router.client_for(SpecialistRole.SQL_REPAIR) if llm_router is not None else None
+
+    if not remaining_errors:
+        trace_entry = _make_trace_entry(
+            invoked=False,
+            provider="DETERMINISTIC",
+            fallback_used=False,
+            summary=f"确定性修复第 {next_count} 轮已覆盖全部错误，未触发 SQL 修复专家",
+        )
+    elif not remaining_codes.issubset(SPECIALIST_REPAIRABLE_CODES):
+        trace_entry = _make_trace_entry(
+            invoked=False,
+            provider="DETERMINISTIC",
+            fallback_used=False,
+            summary="剩余错误包含非白名单错误码，未触发 SQL 修复专家",
+        )
+    elif client is None:
+        trace_entry = _make_trace_entry(
+            invoked=False,
+            provider="DETERMINISTIC",
+            fallback_used=True,
+            summary="未配置 SQL 修复专家模型，回退确定性修复路径",
+        )
+    else:
+        specialist = SqlRepairSpecialist(client)
+        try:
+            specialist_result = await specialist.repair(
+                plan_dict=plan_dict,
+                quality_dict=quality_dict,
+                errors=remaining_errors,
+                source_profiles_snapshot=state.get("source_profile_snapshot") or [],
+                target_profile_snapshot=state.get("target_profile_snapshot") or {},
+                user_request=str(state.get("user_request") or ""),
+            )
+        except (SqlRepairError, LlmProviderError, ValidationError, TypeError, ValueError) as exc:
+            repair_mode = "LLM_SPECIALIST"
+            trace_entry = _make_trace_entry(
+                invoked=True,
+                provider=type(client).__name__,
+                fallback_used=True,
+                summary=f"SQL 修复专家输出未通过校验，已安全降级：{type(exc).__name__}",
+            )
+        else:
+            if specialist_result.changed:
+                plan_dict = specialist_result.patched_plan_dict
+                quality_dict = specialist_result.patched_quality_dict
+                changes.extend(specialist_result.changes)
+                specialist_changed = True
+                repair_mode = "LLM_SPECIALIST"
+                trace_entry = _make_trace_entry(
+                    invoked=True,
+                    provider=specialist_result.provider,
+                    fallback_used=False,
+                    summary=specialist_result.summary,
+                )
+            else:
+                repair_mode = "LLM_SPECIALIST"
+                trace_entry = _make_trace_entry(
+                    invoked=True,
+                    provider=specialist_result.provider,
+                    fallback_used=True,
+                    summary=specialist_result.summary,
+                )
+
+    should_compile = (
+        deterministic_changed
+        or specialist_changed
+        or (not remaining_errors and bool(codes & _PURE_RECOMPILE_CODES))
+        or (bool(remaining_codes) and remaining_codes.issubset(_RECOMPILE_CODES))
+    )
 
     hocon_rebuilt = False
     plan: EtlPlan | None = None
     quality: QualityContract | None = None
     hocon: str | None = None
-    if plan_changed or codes & _RECOMPILE_CODES:
+    if should_compile:
         try:
             plan = EtlPlan.model_validate(plan_dict)
             quality = QualityContract.model_validate(quality_dict)
             hocon = _compile(plan, quality, state, datasource_resolver)
-            hocon_rebuilt = True
+            previous_hocon = state.get("candidate_hocon")
+            made_progress = (
+                deterministic_changed
+                or specialist_changed
+                or not isinstance(previous_hocon, str)
+                or hocon != previous_hocon
+            )
+            hocon_rebuilt = made_progress
         except (ValidationError, HoconCompilationError, ValueError, TypeError):
             plan = None
             quality = None
             hocon = None
+            if specialist_changed:
+                trace_entry = _make_trace_entry(
+                    invoked=True,
+                    provider=trace_entry.get("provider", "DETERMINISTIC"),
+                    fallback_used=True,
+                    summary="SQL 修复专家补丁未通过编译校验，已安全退回",
+                )
 
     if not hocon_rebuilt or plan is None or quality is None or hocon is None:
-        history_entry = {
-            "iteration": next_count,
-            "applied": False,
-            "gate_error_codes": sorted(codes),
-            "changes": changes,
-            "reason": "AUTO_REPAIR_NO_PROGRESS",
-        }
-        return {
-            "repair_iteration_count": max(next_count, 3),
-            "repair_history": [history_entry],
-            "last_error": "AUTO_REPAIR_NO_PROGRESS",
-            "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
-            "messages": [
-                {
-                    "role": "SYSTEM",
-                    "content": (
-                        f"自动修复第 {next_count} 次未取得可验证进展，剩余错误：{sorted(codes)}"
-                    ),
-                }
-            ],
-        }
+        return _no_progress_response(
+            next_count=next_count,
+            codes=codes,
+            changes=changes,
+            repair_mode=repair_mode,
+            trace_entry=trace_entry,
+        )
 
+    effective_mode = "LLM_SPECIALIST" if specialist_changed else "DETERMINISTIC"
     history_entry = {
         "iteration": next_count,
         "applied": True,
         "gate_error_codes": sorted(codes),
         "changes": changes,
         "reason": "AUTO_REPAIR_APPLIED",
+        "repair_mode": effective_mode,
     }
     return {
         "candidate_etl_plan": plan.model_dump(mode="json"),
@@ -305,13 +506,15 @@ async def auto_repair_node(
         "gate_ast_digest": "",
         "repair_iteration_count": next_count,
         "repair_history": [history_entry],
+        "specialist_trace": [trace_entry],
         "last_error": None,
         "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,
         "messages": [
             {
                 "role": "SYSTEM",
                 "content": (
-                    f"自动修复第 {next_count} 次完成：{len(changes)} 处变更，HOCON 已重新编译"
+                    f"自动修复第 {next_count} 次完成（{effective_mode}）："
+                    f"{len(changes)} 处变更，HOCON 已重新编译"
                 ),
             }
         ],

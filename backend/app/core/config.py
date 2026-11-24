@@ -91,6 +91,10 @@ class Settings(BaseSettings):
     etl_llm_api_key: SecretStr | None = None
     etl_llm_base_url: str | None = None
     etl_llm_model: str | None = None
+    #: 按 Specialist 角色覆盖模型名；留空时回退 ``etl_llm_model`` / Provider 默认模型。
+    etl_llm_model_intent_recall: str | None = None
+    etl_llm_model_sql_repair: str | None = None
+    etl_llm_model_rca_diagnosis: str | None = None
     etl_llm_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     etl_llm_max_output_tokens: int = Field(default=4096, gt=0, le=131_072)
     etl_llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -151,7 +155,14 @@ class Settings(BaseSettings):
             return value.strip().upper()
         return value
 
-    @field_validator("etl_llm_base_url", "etl_llm_model", mode="before")
+    @field_validator(
+        "etl_llm_base_url",
+        "etl_llm_model",
+        "etl_llm_model_intent_recall",
+        "etl_llm_model_sql_repair",
+        "etl_llm_model_rca_diagnosis",
+        mode="before",
+    )
     @classmethod
     def _normalize_llm_text(cls, value: object) -> str | None:
         """空串归一为 None；非字符串直接报错（避免把数字误当模型名）。"""

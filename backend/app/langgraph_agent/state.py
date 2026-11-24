@@ -31,6 +31,7 @@ __all__ = [
     "EtlGraphState",
     "GateIssueSnapshot",
     "GraphNodeName",
+    "SpecialistTraceEntry",
     "build_initial_state",
     "state_to_checkpoint_payload",
 ]
@@ -54,10 +55,21 @@ STATE_REQUIRED_KEYS: Final[tuple[str, ...]] = (
 class GraphNodeName(StrEnum):
     """状态机节点名（避免 graph.py 与测试中出现魔法字符串）。"""
 
+    INTENT_RECALL = "intent_recall"
     INTENT_PARSER = "intent_parser"
     PLAN_GENERATOR = "plan_generator"
     DETERMINISTIC_GATE = "deterministic_gate"
     AUTO_REPAIR = "auto_repair"
+
+
+class SpecialistTraceEntry(TypedDict, total=False):
+    """专职子智能体（Specialist）单步调用轨迹（全纯基础类型，无 Enum 实例）。"""
+
+    role: str
+    invoked: bool
+    provider: str
+    fallback_used: bool
+    summary: str
 
 
 class ClarificationQuestion(TypedDict):
@@ -113,6 +125,8 @@ class EtlGraphState(TypedDict, total=False):
 
     # ---- 意图与澄清 ----
     intent_summary: str
+    recalled_source_tables: list[str]
+    recalled_slot_hints: dict[str, Any]
     missing_slots: list[str]
     clarification_questions: list[ClarificationQuestion]
     clarification_request: ClarificationRequest | None
@@ -136,6 +150,7 @@ class EtlGraphState(TypedDict, total=False):
 
     # ---- 会话与观测 ----
     messages: Annotated[list[dict[str, Any]], operator.add]
+    specialist_trace: Annotated[list[SpecialistTraceEntry], operator.add]
     #: 本次候选制品的实际来源（``DETERMINISTIC`` 或客户端类名），供 API/前端展示。
     generation_provider: str
     #: LLM 不可用/输出非法时的确定性回退说明（供前端展示"已降级"，绝不包含凭据）。
@@ -183,6 +198,8 @@ def build_initial_state(
         "target_profile_snapshot": dict(target_profile_snapshot or {}),
         "source_tables": [str(table) for table in (source_tables or [])],
         "intent_summary": intent_summary.strip(),
+        "recalled_source_tables": [],
+        "recalled_slot_hints": {},
         "missing_slots": [],
         "clarification_questions": [],
         "clarification_request": None,
@@ -198,6 +215,7 @@ def build_initial_state(
         "repair_iteration_count": 0,
         "repair_history": [],
         "messages": [],
+        "specialist_trace": [],
         "generation_provider": "DETERMINISTIC",
         "generation_fallback_note": None,
         "workflow_status": ConversationWorkflowStatusEnum.RUNNING.value,

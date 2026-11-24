@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -130,6 +130,9 @@ class RootCauseDiagnosisSchema(BaseModel):
     error_table: str
     pii_masked: bool = True
     generated_at: datetime
+    ai_enhanced: bool = False
+    ai_analysis_status: Literal["SKIPPED", "PENDING", "COMPLETED", "FAILED"] = "SKIPPED"
+    suggested_etl_plan_patch: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------

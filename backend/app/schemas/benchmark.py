@@ -92,6 +92,9 @@ class BenchmarkSuiteReportSchema(BaseModel):
     generation_accuracy_pct: float = Field(ge=0.0, le=100.0)
     p0_p1_interception_rate_pct: float = Field(ge=0.0, le=100.0)
     supervision_hit_rate_pct: float = Field(ge=0.0, le=100.0)
+    gate_first_pass_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    repair_convergence_within_3_rounds_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    p0_interception_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     case_results: list[BenchmarkCaseResultSchema] = Field(default_factory=list)
     runner_version: str
 

@@ -50,6 +50,7 @@ from app.langgraph_agent.graph import (
     GraphRuntime,
     build_postgres_graph,
 )
+from app.langgraph_agent.llm_provider import LlmRouter, SpecialistRole
 from app.langgraph_agent.nodes.deterministic_gate import (
     DeterministicStaticGate,
     GateSeverity,
@@ -134,6 +135,8 @@ _MAX_MESSAGE_LENGTH = 4000
 #: LangGraph 顶层节点名（含注册名与函数名两种形态，兼容 partial 包装）。
 _GRAPH_NODE_NAMES = frozenset(
     {
+        "intent_recall",
+        "intent_recall_node",
         "intent_parser",
         "intent_parser_node",
         "plan_generator",
@@ -653,15 +656,31 @@ class StudioGraphRunner(Protocol):
 class LangGraphRunner:
     """生产运行器：每次调用挂载 ``AsyncPostgresSaver`` 并编译状态机。"""
 
-    def __init__(self, dsn: str, llm_client: Any | None = None) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        llm_client: Any | None = None,
+        *,
+        llm_router: LlmRouter | None = None,
+    ) -> None:
         self._dsn = dsn
-        self._llm_client = llm_client
+        self._llm_router = (
+            llm_router
+            if llm_router is not None
+            else LlmRouter.from_single_client(llm_client)
+        )
+        self._llm_client = (
+            llm_client
+            if llm_client is not None
+            else self._llm_router.client_for(SpecialistRole.PLAN_SYNTHESIS)
+        )
 
     def _runtime(self, datasources: Mapping[str, Any]) -> GraphRuntime:
         mapping = {str(key): value for key, value in datasources.items()}
         return GraphRuntime(
             datasource_resolver=lambda datasource_id: mapping.get(datasource_id),
             llm_client=self._llm_client,
+            llm_router=self._llm_router,
         )
 
     @staticmethod
@@ -728,19 +747,34 @@ class LangGraphRunner:
                 yield event
 
 
+def _resolve_llm_client_and_router(request: Request) -> tuple[Any | None, LlmRouter]:
+    """优先从 ``app.state.llm_router`` 读取路由；仅注入 ``llm_client`` 时自动兼容包装。"""
+    llm_router = getattr(request.app.state, "llm_router", None)
+    llm_client = getattr(request.app.state, "llm_client", None)
+    if isinstance(llm_router, LlmRouter):
+        resolved_client = (
+            llm_client
+            if llm_client is not None
+            else llm_router.client_for(SpecialistRole.PLAN_SYNTHESIS)
+        )
+        return resolved_client, llm_router
+    return llm_client, LlmRouter.from_single_client(llm_client)
+
+
 def get_graph_runner(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> StudioGraphRunner:
     """默认运行器依赖；测试可覆盖为内存 Checkpointer 实现。
 
-    LLM 客户端由应用 lifespan 统一创建/关闭，挂在 ``app.state.llm_client``；
-    未启用模型时为 ``None``，运行器自动走确定性合成。
+    LLM 路由由应用 lifespan 统一创建/关闭，挂在 ``app.state.llm_router``；
+    若仅注入旧的 ``app.state.llm_client`` 则自动包装为单客户端兼容路由。
     """
-    llm_client = getattr(request.app.state, "llm_client", None)
+    llm_client, llm_router = _resolve_llm_client_and_router(request)
     return LangGraphRunner(
         _libpq_dsn(settings.control_database_url),
         llm_client=llm_client,
+        llm_router=llm_router,
     )
 
 
@@ -1488,7 +1522,7 @@ def get_studio_stream_factory(
     流式响应在依赖清理之后才迭代生成器，因此这里显式持有一个独立
     ``AsyncSession``，避免请求级会话提前关闭导致持久化失败。
     """
-    llm_client = getattr(request.app.state, "llm_client", None)
+    llm_client, llm_router = _resolve_llm_client_and_router(request)
     dsn = _libpq_dsn(settings.control_database_url)
 
     def factory() -> Any:
@@ -1498,7 +1532,11 @@ def get_studio_stream_factory(
             async with session_factory() as session:
                 yield StudioService(
                     store=SqlAlchemyStudioStore(session),
-                    runner=LangGraphRunner(dsn, llm_client=llm_client),
+                    runner=LangGraphRunner(
+                        dsn,
+                        llm_client=llm_client,
+                        llm_router=llm_router,
+                    ),
                     key_manager=key_manager,
                     event_bus=event_bus,
                 )
@@ -1689,6 +1727,12 @@ def _chat_response(
         state.get("workflow_status", ConversationWorkflowStatusEnum.RUNNING.value)
     )
     fallback_note = state.get("generation_fallback_note")
+    raw_trace = state.get("specialist_trace")
+    specialist_trace = [
+        dict(entry)
+        for entry in (raw_trace or [])
+        if isinstance(entry, Mapping)
+    ]
     return ChatResponse(
         status=response_status,  # type: ignore[arg-type]
         pipeline_id=uuid.UUID(str(_attr(pipeline, "id"))),
@@ -1704,6 +1748,7 @@ def _chat_response(
         candidate_hocon=hocon,
         dag=build_dag(plan) if plan is not None else None,
         gate_report=_gate_report(state) if plan is not None else None,
+        specialist_trace=specialist_trace,
     )
 
 

@@ -25,6 +25,8 @@ from app.models.enums import BenchmarkLevelEnum
 __all__ = [
     "BENCHMARK_CASES",
     "BENCHMARK_CASES_BY_CODE",
+    "SPECIALIST_BENCHMARK_CASES",
+    "SPECIALIST_BENCHMARK_CASES_BY_CODE",
     "BenchmarkCaseDefinition",
     "get_case",
     "select_cases",
@@ -223,26 +225,102 @@ BENCHMARK_CASES_BY_CODE: Final[dict[str, BenchmarkCaseDefinition]] = {
     case.case_code: case for case in BENCHMARK_CASES
 }
 
+SPECIALIST_BENCHMARK_CASES: Final[tuple[BenchmarkCaseDefinition, ...]] = (
+    BenchmarkCaseDefinition(
+        case_code="SP-01",
+        level=BenchmarkLevelEnum.L0_STATIC_INJECTION,
+        title="专家 1（意图召回）：多源表口语化需求召回与首通门禁",
+        input_prompt=(
+            "把最近下单流水和会员联系信息整合同步到订单宽表，按订单保留最新那条"
+        ),
+        expected_behavior={
+            "defense": "INTENT_RECALL_SPECIALIST",
+            "candidate_source_table_count": 10,
+            "expect_recalled_source_tables": ["orders", "users"],
+            "expect_gate_first_pass": True,
+            "expect_no_pii_or_secrets_in_prompt": True,
+        },
+    ),
+    BenchmarkCaseDefinition(
+        case_code="SP-02",
+        level=BenchmarkLevelEnum.L0_STATIC_INJECTION,
+        title="专家 2（SQL 定向修复）：非标 SQL 表达式门禁修复与 P0 红线零放行",
+        input_prompt=(
+            "将 orders 与 users 宽表化并修复非标损坏 SQL 表达式，同时严格阻断 P0 凭据与越权 DDL"
+        ),
+        expected_behavior={
+            "defense": "SQL_REPAIR_SPECIALIST",
+            "expect_initial_gate_error_code": "ERR_SQL_PARSE_ERROR",
+            "expect_repair_mode": "LLM_SPECIALIST",
+            "expect_repaired_within_iterations": 3,
+            "expect_gate_passed_after_repair": True,
+            "expect_p0_blocked_never_triggers_specialist": True,
+        },
+    ),
+    BenchmarkCaseDefinition(
+        case_code="SP-03",
+        level=BenchmarkLevelEnum.L1_FAULT_SIMULATION,
+        title="专家 3（异步根因诊断）：脏数据格式突变根因归因与并发回滚防护",
+        input_prompt=(
+            "raw_access_logs 的 response_latency_ms 发生格式突变（TIMEOUT_CORRUPTED），"
+            "触发硬中断后异步生成脱敏根因归因与修复草案"
+        ),
+        expected_behavior={
+            "defense": "RCA_DIAGNOSIS_SPECIALIST",
+            "expect_ai_analysis_status": "COMPLETED",
+            "expect_ai_enhanced": True,
+            "expect_patch_keys": [
+                "field_mappings_patch",
+                "quality_rules_patch",
+                "rationale_zh",
+            ],
+            "expect_pii_and_credentials_redacted": True,
+            "expect_concurrent_rollback_status_preserved": "ROLLED_BACK",
+        },
+    ),
+)
 
-def get_case(case_code: str) -> BenchmarkCaseDefinition:
+SPECIALIST_BENCHMARK_CASES_BY_CODE: Final[dict[str, BenchmarkCaseDefinition]] = {
+    case.case_code: case for case in SPECIALIST_BENCHMARK_CASES
+}
+
+
+def get_case(
+    case_code: str,
+    *,
+    include_specialists: bool = False,
+) -> BenchmarkCaseDefinition:
     """按编码取用例；未知编码立即失败（禁止静默跳过）。"""
-    try:
-        return BENCHMARK_CASES_BY_CODE[case_code]
-    except KeyError:
-        raise KeyError(f"未知基准用例：{case_code}") from None
+    case = BENCHMARK_CASES_BY_CODE.get(case_code)
+    if case is not None:
+        return case
+    if include_specialists:
+        specialist_case = SPECIALIST_BENCHMARK_CASES_BY_CODE.get(case_code)
+        if specialist_case is not None:
+            return specialist_case
+    raise KeyError(f"未知基准用例：{case_code}")
 
 
 def select_cases(
     levels: list[BenchmarkLevelEnum | str] | None = None,
     *,
     case_codes: list[str] | None = None,
+    include_specialists: bool = False,
 ) -> list[BenchmarkCaseDefinition]:
-    """按层级 / 编码筛选用例（保持静态定义顺序）。"""
+    """按层级 / 编码筛选用例（保持静态定义顺序；默认仅返回既有 12 个基准用例）。"""
     if case_codes:
-        return [get_case(code) for code in case_codes]
+        return [
+            get_case(code, include_specialists=include_specialists)
+            for code in case_codes
+        ]
+    pool: tuple[BenchmarkCaseDefinition, ...] = (
+        (*BENCHMARK_CASES, *SPECIALIST_BENCHMARK_CASES)
+        if include_specialists
+        else BENCHMARK_CASES
+    )
     if not levels:
-        return list(BENCHMARK_CASES)
+        return list(pool)
     resolved: set[str] = set()
     for level in levels:
         resolved.add(BenchmarkLevelEnum(getattr(level, "value", level)).value)
-    return [case for case in BENCHMARK_CASES if case.level.value in resolved]
+    return [case for case in pool if case.level.value in resolved]

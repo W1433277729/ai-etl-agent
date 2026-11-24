@@ -20,12 +20,19 @@ from __future__ import annotations
 from typing import Any, Final
 
 from app.core.config import Settings, get_settings
-from app.worker.tasks import CELERY_TASK_REGISTRY
+from app.worker.tasks import (
+    AI_TASK_QUEUE,
+    CELERY_TASK_REGISTRY,
+    ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+)
 
 __all__ = [
+    "AI_TASK_QUEUE",
     "CELERY_BEAT_SCHEDULE",
     "CELERY_TASK_MODULES",
+    "CELERY_TASK_ROUTES",
     "CeleryUnavailableError",
+    "ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME",
     "OUTBOX_RELAY_INTERVAL_SECONDS",
     "OUTBOX_RELAY_TASK_NAME",
     "build_celery_app",
@@ -42,6 +49,15 @@ except ImportError:  # pragma: no cover - CI 精简环境
 OUTBOX_RELAY_TASK_NAME: Final[str] = "app.worker.tasks.outbox_relay_task"
 OUTBOX_RELAY_INTERVAL_SECONDS: Final[float] = 5.0
 CELERY_TASK_MODULES: Final[tuple[str, ...]] = ("app.worker.tasks",)
+
+#: Celery 队列路由表：数据面、控制面 Outbox Relay 与低优先级 AI 队列严格物理隔离。
+CELERY_TASK_ROUTES: Final[dict[str, dict[str, str]]] = {
+    "app.worker.tasks.execute_pipeline_task": {"queue": "etl_agent_data_plane"},
+    "app.worker.tasks.rollback_execution_task": {"queue": "etl_agent_data_plane"},
+    "app.worker.tasks.abort_execution_task": {"queue": "etl_agent_data_plane"},
+    "app.worker.tasks.outbox_relay_task": {"queue": "etl_agent"},
+    ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: {"queue": AI_TASK_QUEUE},
+}
 
 #: Beat 定时任务：每 5 秒投递一批 Outbox 事件（幂等 + SKIP LOCKED 行锁）。
 CELERY_BEAT_SCHEDULE: Final[dict[str, dict[str, Any]]] = {
@@ -94,12 +110,7 @@ def build_celery_app(settings: Settings | None = None) -> Any:
         broker_connection_retry_on_startup=True,
         result_expires=3600,
         task_default_queue="etl_agent",
-        task_routes={
-            "app.worker.tasks.execute_pipeline_task": {"queue": "etl_agent_data_plane"},
-            "app.worker.tasks.rollback_execution_task": {"queue": "etl_agent_data_plane"},
-            "app.worker.tasks.abort_execution_task": {"queue": "etl_agent_data_plane"},
-            "app.worker.tasks.outbox_relay_task": {"queue": "etl_agent"},
-        },
+        task_routes=dict(CELERY_TASK_ROUTES),
         beat_schedule=dict(CELERY_BEAT_SCHEDULE),
     )
     if CelerySchedule is not None:  # pragma: no cover - 仅在安装 celery 时执行

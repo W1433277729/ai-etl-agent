@@ -498,6 +498,191 @@ def _coerce_resume_answers(value: Any) -> dict[str, Any]:
     return coerced
 
 
+def _resolve_recalled_source_tables(
+    source_profiles: Sequence[ProfileTable],
+    recalled_tables: Any,
+) -> list[str]:
+    """对 state.recalled_source_tables 做二次元数据白名单校验。"""
+    if not isinstance(recalled_tables, Sequence) or isinstance(recalled_tables, (str, bytes)):
+        return []
+    resolved: list[str] = []
+    for item in recalled_tables:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        candidate = item.strip().lower()
+        exact = [p.table_name for p in source_profiles if p.table_name.lower() == candidate]
+        if exact:
+            if exact[0] not in resolved:
+                resolved.append(exact[0])
+            continue
+        if "." not in candidate:
+            by_base = [p.table_name for p in source_profiles if p.basename.lower() == candidate]
+            if len(by_base) == 1 and by_base[0] not in resolved:
+                resolved.append(by_base[0])
+    return resolved
+
+
+def _filter_join_hint(
+    raw_joins: Any,
+    selected_profiles: Sequence[ProfileTable],
+) -> list[dict[str, Any]]:
+    profile_by_name = {profile.table_name: profile for profile in selected_profiles}
+    clauses = _coerce_join_conditions(raw_joins)
+    valid: list[dict[str, Any]] = []
+    for clause in clauses:
+        left_candidates = [
+            p.table_name
+            for p in selected_profiles
+            if _table_matches(p.table_name, clause["left_table"])
+        ]
+        right_candidates = [
+            p.table_name
+            for p in selected_profiles
+            if _table_matches(p.table_name, clause["right_table"])
+        ]
+        if len(left_candidates) != 1 or len(right_candidates) != 1:
+            continue
+        left_table = left_candidates[0]
+        right_table = right_candidates[0]
+        if left_table == right_table:
+            continue
+        left_col = profile_by_name[left_table].column(clause["left_column"])
+        right_col = profile_by_name[right_table].column(clause["right_column"])
+        if left_col is None or right_col is None:
+            continue
+        valid.append(
+            {
+                "left_table": left_table,
+                "left_column": left_col.name,
+                "right_table": right_table,
+                "right_column": right_col.name,
+                "join_type": clause["join_type"]
+                if clause["join_type"] in {"INNER", "LEFT", "RIGHT", "FULL"}
+                else "INNER",
+                "extra_predicates": [],
+            }
+        )
+    return valid
+
+
+def _merge_recalled_context(
+    *,
+    user_request: str,
+    source_profiles: Sequence[ProfileTable],
+    target_profile: ProfileTable | None,
+    base_answers: Mapping[str, Any],
+    recalled_source_tables: Any,
+    recalled_slot_hints: Any,
+) -> dict[str, Any]:
+    """按“显式回答 > 确定性正则 > 召回建议（白名单校验）”合并前置召回结果。"""
+    merged = dict(base_answers)
+
+    if "source_tables" not in merged:
+        recalled_valid = _resolve_recalled_source_tables(source_profiles, recalled_source_tables)
+        if recalled_valid:
+            regex_mentioned = [
+                profile.table_name
+                for profile in source_profiles
+                if _mentioned(user_request, profile.table_name)
+            ]
+            combined = list(regex_mentioned)
+            for table_name in recalled_valid:
+                if table_name not in combined:
+                    combined.append(table_name)
+            if combined:
+                merged["source_tables"] = combined
+
+    if not isinstance(recalled_slot_hints, Mapping) or not recalled_slot_hints:
+        return merged
+
+    selected_names = _as_list(merged.get("source_tables"))
+    selected_profiles = (
+        [
+            profile
+            for profile in source_profiles
+            if any(_table_matches(profile.table_name, name) for name in selected_names)
+        ]
+        if selected_names
+        else [
+            profile
+            for profile in source_profiles
+            if _mentioned(user_request, profile.table_name)
+        ]
+    )
+
+    if (
+        "dedup_required" not in merged
+        and not detect_dedup_intent(user_request)
+        and isinstance(recalled_slot_hints.get("dedup_required"), bool)
+        and recalled_slot_hints["dedup_required"]
+    ):
+        merged["dedup_required"] = True
+
+    if (
+        "dedup_partition_keys" not in merged
+        and not _parse_partition_keys(user_request)
+        and (target_profile is None or not target_profile.primary_keys)
+    ):
+        raw_keys = _as_list(recalled_slot_hints.get("dedup_partition_keys"))
+        if target_profile is not None:
+            valid_keys = _resolve_target_columns(target_profile, raw_keys)
+        else:
+            valid_keys = []
+            for key in raw_keys:
+                for profile in selected_profiles or source_profiles:
+                    col = profile.column(key)
+                    if col is not None and col.name not in valid_keys:
+                        valid_keys.append(col.name)
+                        break
+        if valid_keys:
+            merged["dedup_partition_keys"] = valid_keys
+
+    if "dedup_order_by_column" not in merged and _parse_order_column(user_request) is None:
+        raw_order = _text(recalled_slot_hints.get("dedup_order_by_column"))
+        if raw_order:
+            resolved_order: str | None = None
+            if target_profile is not None:
+                col = target_profile.column(raw_order)
+                if col is not None:
+                    resolved_order = col.name
+            else:
+                for profile in selected_profiles or source_profiles:
+                    col = profile.column(raw_order)
+                    if col is not None:
+                        resolved_order = col.name
+                        break
+            if resolved_order is not None:
+                merged["dedup_order_by_column"] = resolved_order
+
+    if (
+        "dedup_order_direction" not in merged
+        and not _DESC_DIRECTION.search(user_request)
+        and not _ASC_DIRECTION.search(user_request)
+    ):
+        direction = _text(recalled_slot_hints.get("dedup_order_direction")).upper()
+        if direction in {"ASC", "DESC"}:
+            merged["dedup_order_direction"] = direction
+
+    if "write_mode" not in merged and not re.search(r"(追加|append)", user_request, re.IGNORECASE):
+        mode = _text(recalled_slot_hints.get("write_mode")).upper()
+        if mode in {"SHADOW_ATOMIC_SWAP", "APPEND"}:
+            merged["write_mode"] = mode
+
+    if (
+        "join_conditions" not in merged
+        and len(selected_profiles) > 1
+        and not infer_join_clauses(selected_profiles)
+    ):
+        valid_joins = _filter_join_hint(
+            recalled_slot_hints.get("join_conditions"),
+            selected_profiles,
+        )
+        if len(valid_joins) == len(selected_profiles) - 1:
+            merged["join_conditions"] = valid_joins
+
+    return merged
+
+
 async def intent_parser_node(state: EtlGraphState) -> dict[str, Any]:
     """LangGraph 节点：解析意图，缺参时 ``interrupt`` 并以回答从断点继续。"""
     user_request = _text(state.get("user_request"))
@@ -511,7 +696,14 @@ async def intent_parser_node(state: EtlGraphState) -> dict[str, Any]:
         if isinstance(target_snapshot, Mapping) and target_snapshot
         else None
     )
-    answers = dict(state.get("clarification_answers") or {})
+    answers = _merge_recalled_context(
+        user_request=user_request,
+        source_profiles=source_profiles,
+        target_profile=target_profile,
+        base_answers=dict(state.get("clarification_answers") or {}),
+        recalled_source_tables=state.get("recalled_source_tables"),
+        recalled_slot_hints=state.get("recalled_slot_hints"),
+    )
 
     while True:
         extraction = extract_intent(

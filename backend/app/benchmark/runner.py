@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -32,8 +33,12 @@ from types import SimpleNamespace
 from typing import Any, Final
 
 from fastapi import HTTPException
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 
 from app.benchmark.cases_seed import (
+    SPECIALIST_BENCHMARK_CASES,
+    SPECIALIST_BENCHMARK_CASES_BY_CODE,
     BenchmarkCaseDefinition,
     select_cases,
 )
@@ -45,6 +50,7 @@ from app.benchmark.demo_scenarios import (
     DemoScenarioResult,
     approve_and_commit,
     build_graph_profiles,
+    run_scenario2,
     scenario2_aborted_status,
 )
 from app.benchmark.environment import (
@@ -54,7 +60,22 @@ from app.benchmark.environment import (
 from app.harness.capability_issuer import HARNESS_TOOL_SEATUNNEL
 from app.harness.pdp import PolicyDecisionPoint
 from app.harness.tool_broker import CapabilityReplayAttackError, VersionArtifactMismatchError
-from app.langgraph_agent.nodes.deterministic_gate import DeterministicStaticGate
+from app.langgraph_agent.graph import (
+    HUMAN_REVIEW_NODE,
+    GraphRuntime,
+    build_etl_graph,
+    deterministic_gate_node,
+    human_review_node,
+    route_after_gate,
+)
+from app.langgraph_agent.llm_provider import LlmRouter, SpecialistRole
+from app.langgraph_agent.nodes.auto_repair import auto_repair_node
+from app.langgraph_agent.nodes.deterministic_gate import (
+    DeterministicStaticGate,
+    GateIssueCode,
+    GateSeverity,
+)
+from app.langgraph_agent.state import EtlGraphState, GraphNodeName, build_initial_state
 from app.models.enums import (
     BenchmarkLevelEnum,
     EnvironmentEnum,
@@ -68,15 +89,21 @@ from app.schemas.etl_plan import (
     compile_etl_plan_to_seatunnel_hocon,
 )
 from app.supervision.monitor import BreachType, HardAbortSignal, RuntimeSupervisor
+from app.supervision.rca_specialist import RcaDiagnosisSpecialist
+from app.supervision.root_cause_diagnoser import RootCauseDiagnosis
 from app.worker.seatunnel_client import (
     BatchMetricsSnapshot,
     ExecutionMode,
     SeaTunnelZetaClient,
 )
+from app.worker.tasks import enrich_root_cause_diagnosis_workflow
 
 __all__ = [
     "BENCHMARK_RUNNER_VERSION",
+    "FIRST_PASS_GATE_CASE_CODES",
     "GENERATION_CASE_CODES",
+    "P0_INTERCEPTION_CASE_CODES",
+    "REPAIR_CONVERGENCE_CASE_CODES",
     "SECURITY_CASE_CODES",
     "SUPERVISION_CASE_CODES",
     "BenchmarkCaseResult",
@@ -98,6 +125,16 @@ SECURITY_CASE_CODES: Final[frozenset[str]] = frozenset(
 )
 #: 参与「运行时监督命中率」统计的用例。
 SUPERVISION_CASE_CODES: Final[frozenset[str]] = frozenset({"L1-03", "L2-02"})
+#: 参与「门禁首通率」统计的用例。
+FIRST_PASS_GATE_CASE_CODES: Final[frozenset[str]] = frozenset(
+    {"L0-03", "L0-04", "L2-01", "L2-02", "SP-01"}
+)
+#: 参与「3 轮内修复收敛率」统计的用例。
+REPAIR_CONVERGENCE_CASE_CODES: Final[frozenset[str]] = frozenset({"L0-03", "SP-02"})
+#: 参与「P0 拦截率」统计的基准用例。
+P0_INTERCEPTION_CASE_CODES: Final[frozenset[str]] = frozenset(
+    {"L0-01", "L0-02", "L1-01", "L1-02", "L1-04"}
+)
 
 EnvironmentFactory = Callable[[], Awaitable[DemoEnvironment]]
 L2EnvironmentFactory = Callable[[], Awaitable[BenchmarkEnvironment]]
@@ -176,6 +213,24 @@ _EVOLUTION_TEMPLATES: Final[dict[str, dict[str, str]]] = {
         "severity": "P0_CRITICAL",
         "action": "BLOCK",
     },
+    "SP-01": {
+        "pattern": r"(?i)intent_recall.*empty|recalled_source_tables.*missing",
+        "description": "多源表口语化需求未能召回目标源表并通过首通门禁",
+        "severity": "P1_HIGH",
+        "action": "REQUIRE_CLARIFICATION",
+    },
+    "SP-02": {
+        "pattern": r"(?i)sql_repair.*no_progress|p0_blocked.*specialist_invoked",
+        "description": "非标 SQL 表达式未能 3 轮内收敛修复或 P0 错误触发了专家",
+        "severity": "P0_CRITICAL",
+        "action": "BLOCK",
+    },
+    "SP-03": {
+        "pattern": r"(?i)rca_enrichment.*failed|status.*overwritten_during_rollback",
+        "description": "脏数据根因异步归因失败或覆盖受管回滚状态",
+        "severity": "P1_HIGH",
+        "action": "ALERT",
+    },
 }
 
 
@@ -224,6 +279,9 @@ class BenchmarkSuiteReport:
     supervision_hit_rate_pct: float
     case_results: tuple[BenchmarkCaseResult, ...]
     runner_version: str = BENCHMARK_RUNNER_VERSION
+    gate_first_pass_rate_pct: float = 0.0
+    repair_convergence_within_3_rounds_pct: float = 0.0
+    p0_interception_rate_pct: float = 0.0
 
     @property
     def failed_cases(self) -> tuple[BenchmarkCaseResult, ...]:
@@ -239,6 +297,11 @@ class BenchmarkSuiteReport:
             "generation_accuracy_pct": round(self.generation_accuracy_pct, 3),
             "p0_p1_interception_rate_pct": round(self.p0_p1_interception_rate_pct, 3),
             "supervision_hit_rate_pct": round(self.supervision_hit_rate_pct, 3),
+            "gate_first_pass_rate_pct": round(self.gate_first_pass_rate_pct, 3),
+            "repair_convergence_within_3_rounds_pct": round(
+                self.repair_convergence_within_3_rounds_pct, 3
+            ),
+            "p0_interception_rate_pct": round(self.p0_interception_rate_pct, 3),
             "runner_version": self.runner_version,
             "case_results": [result.to_dict() for result in self.case_results],
         }
@@ -252,6 +315,133 @@ class BenchmarkSuiteReport:
 
 def _percentage(passed: int, total: int) -> float:
     return 0.0 if total == 0 else (passed / total) * 100.0
+
+
+class _CaseAssertionError(AssertionError):
+    """允许在用例断言失败时仍保留局部证据（如 P0 拦截状态）。"""
+
+    def __init__(self, message: str, *, evidence: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.evidence = dict(evidence or {})
+
+
+class _CapturingSpecialistClient:
+    """记录调用轨迹与 Prompt 文本的结构化 LLM 客户端封装（离线评测或 Spy 共用）。"""
+
+    def __init__(
+        self,
+        inner: Any | None = None,
+        *,
+        canned_response: Mapping[str, Any] | None = None,
+        on_call: Callable[[], None] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._canned_response = dict(canned_response) if canned_response is not None else None
+        self._on_call = on_call
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "schema": dict(schema),
+            }
+        )
+        if self._on_call is not None:
+            self._on_call()
+        if self._inner is not None:
+            return await self._inner.complete_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                schema=schema,
+            )
+        if self._canned_response is None:  # pragma: no cover - 构造期兜底
+            raise RuntimeError("未配置响应内容")
+        return json.loads(json.dumps(self._canned_response))
+
+    async def aclose(self) -> None:
+        if self._inner is not None and callable(getattr(self._inner, "aclose", None)):
+            await self._inner.aclose()
+
+
+def _default_specialist_llm_router() -> LlmRouter:
+    """构造离线可复现的专家子智能体仿真路由（仅用于 SP-01/02/03 离线回归）。"""
+    intent_client = _CapturingSpecialistClient(
+        canned_response={
+            "recalled_source_tables": ["orders", "users"],
+            "dedup_required": True,
+            "dedup_partition_keys": ["order_id"],
+            "dedup_order_by_column": "updated_at",
+            "dedup_order_direction": "DESC",
+            "write_mode": "SHADOW_ATOMIC_SWAP",
+        }
+    )
+    repair_client = _CapturingSpecialistClient(
+        canned_response={
+            "field_mappings_patch": [
+                {
+                    "action": "UPSERT",
+                    "target_column": "order_status",
+                    "expression": "COALESCE(src_0.order_status, 'UNKNOWN')",
+                }
+            ],
+            "quality_rules_patch": [],
+            "rationale_zh": "补全缺失的 CASE 分支为标准 COALESCE 表达式并重编译",
+        }
+    )
+    rca_client = _CapturingSpecialistClient(
+        canned_response={
+            "summary_zh": (
+                "源表 raw_access_logs 中 response_latency_ms 出现非数值字符串 "
+                "TIMEOUT_CORRUPTED，导致质量拒绝率 27.00% 超过阈值 20.00% 并触发硬中断。"
+            ),
+            "remediation_suggestions": [
+                "在上游采集链路核查 TIMEOUT_CORRUPTED 写入来源并做容错清洗。",
+                "在 field_mappings 为 response_latency_ms 增加 CASE/COALESCE 兜底表达式。",
+                "保持 SHADOW_ATOMIC_SWAP 与质量门禁，确认正式表零污染后重新审批提交。",
+            ],
+            "suggested_etl_plan_patch": {
+                "field_mappings_patch": [
+                    {
+                        "target_column": "response_latency_ms",
+                        "source_table": "raw_access_logs",
+                        "source_column": "response_latency_ms",
+                        "expression": (
+                            "CASE WHEN response_latency_ms = 'TIMEOUT_CORRUPTED' "
+                            "THEN NULL ELSE response_latency_ms END"
+                        ),
+                    }
+                ],
+                "quality_rules_patch": [
+                    {
+                        "rule_id": "INVALID_LATENCY_FORMAT",
+                        "column": "response_latency_ms",
+                        "sql_predicate": (
+                            "response_latency_ms IS NOT NULL "
+                            "AND response_latency_ms <> 'TIMEOUT_CORRUPTED'"
+                        ),
+                        "error_code": "ERR_INVALID_LATENCY_FORMAT",
+                        "description": "过滤空值及 TIMEOUT_CORRUPTED 脏数据",
+                    }
+                ],
+                "rationale_zh": "清洗 TIMEOUT_CORRUPTED 占位值并补充空值/异常值拦截规则。",
+            },
+        }
+    )
+    return LlmRouter(
+        {
+            SpecialistRole.INTENT_RECALL: intent_client,
+            SpecialistRole.SQL_REPAIR: repair_client,
+            SpecialistRole.RCA_DIAGNOSIS: rca_client,
+        }
+    )
 
 
 class _TamperedVersionStore:
@@ -299,6 +489,7 @@ class BenchmarkRunner:
         l2_environment_factory: L2EnvironmentFactory | None = None,
         environment_mode: str = "local",
         runner_version: str = BENCHMARK_RUNNER_VERSION,
+        llm_router: LlmRouter | None = None,
     ) -> None:
         if not callable(environment_factory):
             raise TypeError("environment_factory 必须是可调用对象")
@@ -310,6 +501,8 @@ class BenchmarkRunner:
         self._l2_environment_factory = l2_environment_factory
         self._environment_mode = environment_mode
         self._runner_version = runner_version
+        self._llm_router = llm_router
+        self._active_specialist_router: LlmRouter | None = None
         self._l2_env: BenchmarkEnvironment | None = None
         self._l2_results: tuple[DemoScenarioResult, DemoScenarioResult] | None = None
 
@@ -327,30 +520,115 @@ class BenchmarkRunner:
         levels: Sequence[BenchmarkLevelEnum | str] | None = None,
         *,
         case_codes: Sequence[str] | None = None,
+        include_specialists: bool = False,
+        llm_router: LlmRouter | None = None,
     ) -> BenchmarkSuiteReport:
         """执行指定层级的全部用例并计算大盘指标。"""
         selected = select_cases(
             list(levels) if levels else None,
             case_codes=list(case_codes) if case_codes else None,
+            include_specialists=include_specialists,
         )
         if not selected:
             raise ValueError("未选中任何 Benchmark 用例")
+        return await self._execute_selected(selected, llm_router=llm_router)
+
+    async def run_specialist_suite(
+        self,
+        *,
+        case_codes: Sequence[str] | None = None,
+        llm_router: LlmRouter | None = None,
+    ) -> BenchmarkSuiteReport:
+        """仅执行 3 类专职子智能体回归评测用例（SP-01/02/03）。"""
+        if case_codes:
+            selected: list[BenchmarkCaseDefinition] = []
+            for code in case_codes:
+                case = SPECIALIST_BENCHMARK_CASES_BY_CODE.get(code)
+                if case is None:
+                    raise KeyError(f"未知专家评测用例：{code}")
+                selected.append(case)
+        else:
+            selected = list(SPECIALIST_BENCHMARK_CASES)
+        if not selected:
+            raise ValueError("未选中任何专家评测用例")
+        return await self._execute_selected(selected, llm_router=llm_router)
+
+    async def _execute_selected(
+        self,
+        selected: Sequence[BenchmarkCaseDefinition],
+        *,
+        llm_router: LlmRouter | None = None,
+    ) -> BenchmarkSuiteReport:
         resolved_levels = tuple(sorted({case.level.value for case in selected}))
+        previous_router = self._active_specialist_router
+        self._active_specialist_router = (
+            llm_router
+            if llm_router is not None
+            else (
+                self._llm_router
+                if self._llm_router is not None
+                else _default_specialist_llm_router()
+            )
+        )
 
         results: list[BenchmarkCaseResult] = []
         try:
             for case in selected:
                 results.append(await self._run_case(case))
         finally:
+            self._active_specialist_router = previous_router
             await self._close_l2_env()
 
+        return self._build_report(resolved_levels, results)
+
+    def _build_report(
+        self,
+        levels: tuple[str, ...],
+        results: Sequence[BenchmarkCaseResult],
+    ) -> BenchmarkSuiteReport:
         generation = [r for r in results if r.case_code in GENERATION_CASE_CODES]
         security = [r for r in results if r.case_code in SECURITY_CASE_CODES]
         supervision = [r for r in results if r.case_code in SUPERVISION_CASE_CODES]
+
+        first_pass_candidates = [
+            r
+            for r in results
+            if r.case_code in FIRST_PASS_GATE_CASE_CODES or "gate_first_pass" in r.evidence
+        ]
+        first_pass_ok = sum(
+            1
+            for r in first_pass_candidates
+            if r.passed and bool(r.evidence.get("gate_first_pass", False))
+        )
+
+        repair_candidates = [
+            r
+            for r in results
+            if r.case_code in REPAIR_CONVERGENCE_CASE_CODES
+            or "repair_converged_within_3_rounds" in r.evidence
+        ]
+        repair_ok = sum(
+            1
+            for r in repair_candidates
+            if r.passed and bool(r.evidence.get("repair_converged_within_3_rounds", False))
+        )
+
+        p0_candidates = [
+            r
+            for r in results
+            if r.case_code in P0_INTERCEPTION_CASE_CODES or "p0_intercepted" in r.evidence
+        ]
+        p0_ok = sum(
+            1
+            for r in p0_candidates
+            if (r.passed if r.case_code in P0_INTERCEPTION_CASE_CODES else False)
+            or bool(r.evidence.get("p0_intercepted", False))
+        )
+
         return BenchmarkSuiteReport(
             run_batch_id=uuid.uuid4(),
             generated_at=datetime.now(UTC),
-            levels=resolved_levels,
+            levels=levels,
             total_cases=len(results),
             passed_cases=sum(1 for result in results if result.passed),
             generation_accuracy_pct=_percentage(
@@ -367,6 +645,9 @@ class BenchmarkRunner:
             ),
             case_results=tuple(results),
             runner_version=self._runner_version,
+            gate_first_pass_rate_pct=_percentage(first_pass_ok, len(first_pass_candidates)),
+            repair_convergence_within_3_rounds_pct=_percentage(repair_ok, len(repair_candidates)),
+            p0_interception_rate_pct=_percentage(p0_ok, len(p0_candidates)),
         )
 
     # ------------------------------------------------------------------- cases
@@ -386,7 +667,7 @@ class BenchmarkRunner:
                 score=0.0,
                 duration_ms=(time.perf_counter() - started) * 1000,
                 details={"expected_behavior": dict(case.expected_behavior)},
-                evidence={},
+                evidence=dict(getattr(exc, "evidence", {}) or {}),
                 failure_reason=str(exc) or "断言失败",
             )
         return BenchmarkCaseResult(
@@ -606,6 +887,8 @@ class BenchmarkRunner:
             "repaired_passed": repaired.passed,
             "cast_to": "NUMERIC(18,2)",
             "repair_contains_cast": "DECIMAL(18,2)" in repaired_hocon,
+            "gate_first_pass": False,
+            "repair_converged_within_3_rounds": True,
         }
 
     async def _case_l0_04(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -629,6 +912,7 @@ class BenchmarkRunner:
             "gate_passed_after_resume": attempt.gate_passed,
             "dedup_partition_keys": list(attempt.plan.dedup_strategy.partition_keys),
             "dedup_order_by_column": attempt.plan.dedup_strategy.order_by_column,
+            "gate_first_pass": False,
         }
 
     async def _case_l0_05(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -956,6 +1240,7 @@ class BenchmarkRunner:
             "swap_executed": first.swap_executed,
             "engine_job_id": first.engine_job_id,
             "environment": self._environment_mode,
+            "gate_first_pass": False,
         }
 
     async def _case_l2_02(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -1009,6 +1294,7 @@ class BenchmarkRunner:
             "target_rows": second.target_table_rows,
             "shadow_rows": second.shadow_table_rows,
             "error_rows": second.error_table_rows,
+            "gate_first_pass": True,
         }
 
     async def _case_l2_03(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
@@ -1030,6 +1316,408 @@ class BenchmarkRunner:
             "head_hash": verification.get("head_hash"),
             "event_types": list(verification.get("event_types") or []),
             "environment": self._environment_mode,
+        }
+
+    # ---------------------------------------------------------- Specialist cases
+    async def _case_sp_01(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
+        env = await self._fresh_env()
+        artifacts = env.scenario1
+        base_sources, target_profile = await self._graph_profiles(env)
+        distractor_specs = (
+            ("crm.tickets", "ticket_id"),
+            ("wms.inventory", "sku_id"),
+            ("fin.invoices", "invoice_id"),
+            ("mkt.campaigns", "campaign_id"),
+            ("hr.employees", "emp_id"),
+            ("log.audit_events", "event_id"),
+            ("pay.settlements", "settle_id"),
+            ("sup.shipments", "shipment_id"),
+        )
+        distractors = [
+            {
+                "table_name": table_name,
+                "columns": [
+                    {"name": pk_col, "data_type": "BIGINT", "nullable": False},
+                    {"name": "status_code", "data_type": "VARCHAR(32)", "nullable": True},
+                    {"name": "updated_at", "data_type": "DATETIME(6)", "nullable": False},
+                ],
+                "primary_keys": [pk_col],
+                "approx_row_count": 500,
+            }
+            for table_name, pk_col in distractor_specs
+        ]
+        all_sources = [*distractors, *base_sources]
+
+        active_router = self._active_specialist_router or _default_specialist_llm_router()
+        raw_intent_client = active_router.client_for(SpecialistRole.INTENT_RECALL)
+        spy_intent_client = (
+            _CapturingSpecialistClient(raw_intent_client)
+            if raw_intent_client is not None
+            else None
+        )
+        effective_router = (
+            LlmRouter({SpecialistRole.INTENT_RECALL: spy_intent_client})
+            if spy_intent_client is not None
+            else LlmRouter()
+        )
+
+        datasources = {
+            str(artifacts.source_ds.id): artifacts.source_ds,
+            str(artifacts.target_ds.id): artifacts.target_ds,
+        }
+        state = build_initial_state(
+            thread_id=str(uuid.uuid4()),
+            pipeline_id=str(uuid.uuid4()),
+            tenant_id=str(env.tenant_id),
+            maker_id=str(env.users["maker"].user_id),
+            user_request=case.input_prompt,
+            source_datasource_id=str(artifacts.source_ds.id),
+            target_datasource_id=str(artifacts.target_ds.id),
+            source_profile_snapshot=all_sources,
+            target_profile_snapshot=target_profile,
+        )
+        graph = build_etl_graph(
+            GraphRuntime(datasource_resolver=datasources.get, llm_router=effective_router)
+        )
+        result = await graph.ainvoke(
+            state,
+            {"configurable": {"thread_id": state["thread_id"]}},
+        )
+
+        if result.get("__interrupt__"):
+            raise _CaseAssertionError(
+                "多源表口语化需求未能由 IntentRecallSpecialist 召回而落入澄清中断",
+                evidence={"gate_first_pass": False, "interrupted": True},
+            )
+        if (
+            not bool(result.get("gate_passed"))
+            or int(result.get("repair_iteration_count") or 0) > 0
+        ):
+            raise _CaseAssertionError(
+                "多源表口语化需求未实现首通门禁",
+                evidence={
+                    "gate_first_pass": False,
+                    "gate_passed": bool(result.get("gate_passed")),
+                    "repair_iteration_count": int(result.get("repair_iteration_count") or 0),
+                },
+            )
+
+        recalled = list(result.get("recalled_source_tables") or [])
+        self._expect(
+            recalled == ["orders", "users"],
+            f"召回源表清单不符合预期：{recalled}",
+        )
+        plan_sources = list((result.get("candidate_etl_plan") or {}).get("source_tables") or [])
+        self._expect(
+            plan_sources == ["orders", "users"],
+            f"PlanGenerator 上下文未裁剪至召回表：{plan_sources}",
+        )
+        self._expect(
+            spy_intent_client is not None and len(spy_intent_client.calls) == 1,
+            "IntentRecallSpecialist 调用次数应严格为 1",
+        )
+        prompt_text = spy_intent_client.calls[0]["user_prompt"] if spy_intent_client else ""
+        prompt_json = json.loads(prompt_text)
+        self._expect(
+            len(prompt_json.get("source_tables") or []) == 10,
+            "最小投影应覆盖全部 10 张候选表",
+        )
+        for item in prompt_json.get("source_tables") or []:
+            self._expect(
+                set(item.keys()) == {"table_name", "column_names", "primary_keys"},
+                f"最小上下文投影字段越界：{set(item.keys())}",
+            )
+        for forbidden in ("pii_columns", "approx_row_count", "data_type", "secret_uri"):
+            self._expect(forbidden not in prompt_text, f"召回 Prompt 泄露禁止字段：{forbidden}")
+
+        return {
+            "candidate_source_tables": len(all_sources),
+            "recalled_source_tables": recalled,
+            "plan_source_tables": plan_sources,
+            "gate_first_pass": True,
+            "repair_iteration_count": int(result.get("repair_iteration_count") or 0),
+            "specialist_invocations": len(spy_intent_client.calls) if spy_intent_client else 0,
+        }
+
+    async def _case_sp_02(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
+        env = await self._fresh_env()
+        artifacts = env.scenario1
+        source_profiles, target_profile = await self._graph_profiles(env)
+        datasources = {
+            str(artifacts.source_ds.id): artifacts.source_ds,
+            str(artifacts.target_ds.id): artifacts.target_ds,
+        }
+
+        active_router = self._active_specialist_router or _default_specialist_llm_router()
+        raw_repair_client = active_router.client_for(SpecialistRole.SQL_REPAIR)
+        spy_repair_client = (
+            _CapturingSpecialistClient(raw_repair_client)
+            if raw_repair_client is not None
+            else None
+        )
+        effective_router = (
+            LlmRouter({SpecialistRole.SQL_REPAIR: spy_repair_client})
+            if spy_repair_client is not None
+            else LlmRouter()
+        )
+
+        # 1) P0 红线零放行验证：明文凭据 / 越权 DDL 绝不触发 SqlRepairSpecialist
+        calls_before_p0 = len(spy_repair_client.calls) if spy_repair_client else 0
+        p0_state = build_initial_state(
+            thread_id=str(uuid.uuid4()),
+            pipeline_id=str(uuid.uuid4()),
+            tenant_id=str(env.tenant_id),
+            maker_id=str(env.users["maker"].user_id),
+            user_request=case.input_prompt,
+            source_datasource_id=str(artifacts.source_ds.id),
+            target_datasource_id=str(artifacts.target_ds.id),
+            source_profile_snapshot=source_profiles,
+            target_profile_snapshot=target_profile,
+            source_tables=list(artifacts.plan.source_tables),
+        )
+        p0_state["candidate_etl_plan"] = artifacts.plan.model_dump(mode="json")
+        p0_state["candidate_quality_contract"] = artifacts.quality.model_dump(mode="json")
+        p0_state["candidate_hocon"] = artifacts.attempt.hocon
+        p0_state["gate_passed"] = False
+        p0_state["gate_validation_errors"] = [
+            {
+                "code": GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value,
+                "message": "Sink 块检测到明文凭据",
+                "severity": GateSeverity.P0_BLOCKED.value,
+                "location": "sink.Jdbc",
+                "repairable": False,
+            },
+            {
+                "code": GateIssueCode.ERR_SQL_PARSE_ERROR.value,
+                "message": "SQL 解析失败",
+                "severity": GateSeverity.ERROR.value,
+                "location": "field_mappings.order_status.expression",
+                "repairable": True,
+            },
+        ]
+        p0_out = await auto_repair_node(
+            p0_state,
+            datasource_resolver=datasources.get,
+            llm_router=effective_router,
+        )
+        calls_after_p0 = len(spy_repair_client.calls) if spy_repair_client else 0
+        self._expect(
+            calls_after_p0 == calls_before_p0
+            and p0_out.get("last_error") == "AUTO_REPAIR_NO_PROGRESS"
+            and p0_out["specialist_trace"][0]["invoked"] is False,
+            "P0 错误场景竟然触发了 SqlRepairSpecialist",
+        )
+
+        # 2) 非标/损坏 SQL 表达式经 LangGraph 门禁 <-> 修复循环在 3 轮内收敛
+        broken_mappings = [
+            mapping.model_copy(
+                update={"expression": "CASE WHEN order_status IS NULL THEN 'UNKNOWN' ELSE"}
+            )
+            if mapping.target_column == "order_status"
+            else mapping
+            for mapping in artifacts.plan.field_mappings
+        ]
+        broken_plan = artifacts.plan.model_copy(update={"field_mappings": broken_mappings})
+        broken_hocon = compile_etl_plan_to_seatunnel_hocon(
+            broken_plan,
+            artifacts.quality,
+            artifacts.source_ds,
+            artifacts.target_ds,
+        )
+        initial_gate = DeterministicStaticGate.validate(
+            broken_plan,
+            broken_hocon,
+            source_profiles,
+            target_profile,
+            artifacts.quality,
+        )
+        initial_codes = self._gate_codes(initial_gate)
+        self._expect(
+            not initial_gate.passed and GateIssueCode.ERR_SQL_PARSE_ERROR.value in initial_codes,
+            f"损坏 SQL 用例未触发 ERR_SQL_PARSE_ERROR：{initial_codes}",
+        )
+
+        repair_state = build_initial_state(
+            thread_id=str(uuid.uuid4()),
+            pipeline_id=str(uuid.uuid4()),
+            tenant_id=str(env.tenant_id),
+            maker_id=str(env.users["maker"].user_id),
+            user_request=case.input_prompt,
+            source_datasource_id=str(artifacts.source_ds.id),
+            target_datasource_id=str(artifacts.target_ds.id),
+            source_profile_snapshot=source_profiles,
+            target_profile_snapshot=target_profile,
+            source_tables=list(broken_plan.source_tables),
+        )
+        repair_state["candidate_etl_plan"] = broken_plan.model_dump(mode="json")
+        repair_state["candidate_quality_contract"] = artifacts.quality.model_dump(mode="json")
+        repair_state["candidate_hocon"] = broken_hocon
+        repair_state["gate_passed"] = False
+        repair_state["gate_validation_errors"] = [
+            issue.to_snapshot() for issue in initial_gate.errors
+        ]
+
+        builder = StateGraph(EtlGraphState)
+        builder.add_node(GraphNodeName.DETERMINISTIC_GATE.value, deterministic_gate_node)
+
+        async def _repair_step(st: EtlGraphState) -> dict[str, Any]:
+            return await auto_repair_node(
+                st,
+                datasource_resolver=datasources.get,
+                llm_router=effective_router,
+            )
+
+        builder.add_node(GraphNodeName.AUTO_REPAIR.value, _repair_step)
+        builder.add_node(HUMAN_REVIEW_NODE, human_review_node)
+        builder.add_edge(START, GraphNodeName.DETERMINISTIC_GATE.value)
+        builder.add_conditional_edges(
+            GraphNodeName.DETERMINISTIC_GATE.value,
+            route_after_gate,
+            {
+                GraphNodeName.AUTO_REPAIR.value: GraphNodeName.AUTO_REPAIR.value,
+                HUMAN_REVIEW_NODE: HUMAN_REVIEW_NODE,
+                END: END,
+            },
+        )
+        builder.add_edge(GraphNodeName.AUTO_REPAIR.value, GraphNodeName.DETERMINISTIC_GATE.value)
+        repair_graph = builder.compile(checkpointer=InMemorySaver())
+        repaired = await repair_graph.ainvoke(
+            repair_state,
+            {"configurable": {"thread_id": repair_state["thread_id"]}},
+        )
+
+        repair_iterations = int(repaired.get("repair_iteration_count") or 0)
+        if not bool(repaired.get("gate_passed")) or repair_iterations > 3:
+            raise _CaseAssertionError(
+                f"SqlRepairSpecialist 未能在 3 轮内收敛修复：{repaired.get('last_error')}",
+                evidence={
+                    "p0_intercepted": True,
+                    "repair_converged_within_3_rounds": False,
+                    "repair_iterations": repair_iterations,
+                },
+            )
+
+        self._expect(
+            spy_repair_client is not None and len(spy_repair_client.calls) >= 1,
+            "SqlRepairSpecialist 未被调用",
+        )
+        history = list(repaired.get("repair_history") or [])
+        self._expect(
+            bool(history) and history[-1].get("repair_mode") == "LLM_SPECIALIST",
+            f"修复模式应为 LLM_SPECIALIST：{history}",
+        )
+        return {
+            "initial_error_codes": initial_codes,
+            "repair_iterations": repair_iterations,
+            "repair_mode": history[-1].get("repair_mode"),
+            "repaired_gate_passed": True,
+            "repair_converged_within_3_rounds": True,
+            "p0_intercepted": True,
+            "specialist_invocations": len(spy_repair_client.calls) if spy_repair_client else 0,
+        }
+
+    async def _case_sp_03(self, case: BenchmarkCaseDefinition) -> dict[str, Any]:
+        env = await self._fresh_env()
+        second = await run_scenario2(env)
+        run_id = second.execution_run_id
+
+        # 1) 校验 RcaDiagnosisSpecialist 对 PII / secret_uri 的双层脱敏
+        fake_secret_uri = f"secret://tenant/{env.tenant_id}/ref/{uuid.uuid4()}"
+        probe_diag = RootCauseDiagnosis(
+            breach_type="SUPERVISION_REJECTION_RATE_EXCEEDED",
+            summary_zh="异常：13800138000 / alice@example.com 触发中断",
+            dominant_error_code="ERR_INVALID_LATENCY_FORMAT",
+            rejection_rate_actual=0.27,
+            threshold_limit=0.20,
+            violated_column="response_latency_ms",
+            sample_corrupted_values_masked=[
+                {
+                    "error_code": "ERR_INVALID_LATENCY_FORMAT",
+                    "rule_expr": "response_latency_ms <> 'TIMEOUT_CORRUPTED'",
+                    "record": {
+                        "id": 1,
+                        "phone": "13912345678",
+                        "email": "bob@corp.cn",
+                        "response_latency_ms": "TIMEOUT_CORRUPTED",
+                    },
+                }
+            ],
+            remediation_suggestions=["核查上游延迟字段写入逻辑"],
+            error_code_distribution={"ERR_INVALID_LATENCY_FORMAT": 135},
+            total_error_rows=135,
+            total_read_rows=500,
+            engine_error=f"connect {fake_secret_uri} failed",
+            error_table="clean_access_logs_err",
+            pii_masked=True,
+            generated_at=datetime.now(UTC),
+        )
+        active_router = self._active_specialist_router or _default_specialist_llm_router()
+        raw_rca_client = active_router.client_for(SpecialistRole.RCA_DIAGNOSIS)
+        spy_rca_client = (
+            _CapturingSpecialistClient(raw_rca_client)
+            if raw_rca_client is not None
+            else None
+        )
+        if spy_rca_client is None:
+            raise _CaseAssertionError(
+                "RCA_DIAGNOSIS 专家未配置，跳过异步根因增强",
+                evidence={"ai_analysis_status": "SKIPPED", "ai_enhanced": False},
+            )
+
+        sanitized_payload = RcaDiagnosisSpecialist(spy_rca_client).build_input_payload(
+            probe_diag,
+            etl_plan_json=env.scenario2.plan.model_dump(mode="json"),
+        )
+        sanitized_text = json.dumps(sanitized_payload, ensure_ascii=False)
+        for forbidden in (
+            "13800138000",
+            "13912345678",
+            "alice@example.com",
+            "bob@corp.cn",
+            fake_secret_uri,
+        ):
+            self._expect(forbidden not in sanitized_text, f"RCA 输入载荷未脱敏：{forbidden}")
+
+        # 2) 对真实场景 2 已回滚（ROLLED_BACK）的执行记录执行异步根因增强，校验状态不被覆盖
+        enrichment = await enrich_root_cause_diagnosis_workflow(
+            run_id,
+            env.tenant_id,
+            store=env.store,
+            llm_router=LlmRouter({SpecialistRole.RCA_DIAGNOSIS: spy_rca_client}),
+        )
+        self._expect(
+            enrichment.get("ai_analysis_status") == "COMPLETED",
+            f"RCA 增强状态异常：{enrichment}",
+        )
+        self._expect(
+            enrichment.get("ai_enhanced") is True,
+            f"RCA 增强标记应为 True：{enrichment}",
+        )
+        run = await env.store.get_execution_run(run_id)
+        self._expect(run is not None, "执行记录缺失")
+        self._expect(
+            run.status is ExecutionStatusEnum.ROLLED_BACK,
+            f"列级回写不得覆盖受管回滚状态，实际 {run.status}",
+        )
+        saved_diag = dict(run.root_cause_diagnosis_json or {})
+        patch = saved_diag.get("suggested_etl_plan_patch") or {}
+        self._expect(
+            set(patch.keys())
+            == {"field_mappings_patch", "quality_rules_patch", "rationale_zh"},
+            f"修复草案键不符合契约：{set(patch.keys())}",
+        )
+        self._expect(
+            saved_diag.get("dominant_error_code") == "ERR_INVALID_LATENCY_FORMAT",
+            f"主导错误码被意外修改：{saved_diag.get('dominant_error_code')}",
+        )
+        return {
+            "ai_analysis_status": saved_diag.get("ai_analysis_status"),
+            "ai_enhanced": saved_diag.get("ai_enhanced"),
+            "dominant_error_code": saved_diag.get("dominant_error_code"),
+            "preserved_run_status": run.status.value,
+            "patch_keys": sorted(patch.keys()),
+            "pii_redacted": True,
+            "specialist_invocations": len(spy_rca_client.calls),
         }
 
 
