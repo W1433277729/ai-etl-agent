@@ -126,11 +126,13 @@ _V2_SUBMIT_PATHS: Final[tuple[str, ...]] = (
 )
 _V2_PROBE_PATHS: Final[tuple[str, ...]] = ("/overview", "/health")
 _V2_JOB_INFO_PATH: Final[str] = "/job-info"
+_V2_FINISHED_JOBS_PATH: Final[str] = "/finished-jobs"
 _V2_STOP_PATH: Final[str] = "/stop-job"
 
 _V1_SUBMIT_PATHS: Final[tuple[str, ...]] = ("/hazelcast/rest/maps/submit-job",)
 _V1_PROBE_PATHS: Final[tuple[str, ...]] = ("/hazelcast/rest/maps/system-monitoring-information",)
 _V1_RUNNING_JOB_PATH: Final[str] = "/hazelcast/rest/maps/running-job"
+_V1_FINISHED_JOBS_PATH: Final[str] = "/hazelcast/rest/maps/finished-jobs"
 _V1_CANCEL_JOB_PATH: Final[str] = "/hazelcast/rest/maps/cancel-job"
 
 #: 兼容别名（历史常量名，供既有集成脚本引用）。
@@ -1710,32 +1712,62 @@ class SeaTunnelZetaClient:
         )
         while True:
             status = await self.get_job_status(job_id)
+            state_upper = status.state.strip().upper()
+            if state_upper == "NOT_RUNNING":
+                finished_status = await self.get_finished_job_status(job_id)
+                if finished_status is None:
+                    self._set_job_status(job_id, JobExecutionStatus.FAILED)
+                    raise SeaTunnelJobFailedError(
+                        f"SeaTunnel 作业不在运行队列且未在 finished-jobs 中确认终态："
+                        f"job_id={job_id}"
+                    )
+                status = finished_status
+                state_upper = status.state.strip().upper()
+                if state_upper not in {
+                    "FINISHED",
+                    "SUCCEEDED",
+                    "CANCELED",
+                    "CANCELLED",
+                    "FAILED",
+                    "FAILING",
+                    "CANCELLING",
+                    "CANCELING",
+                }:
+                    self._set_job_status(job_id, JobExecutionStatus.FAILED)
+                    raise SeaTunnelJobFailedError(
+                        f"SeaTunnel finished-jobs 返回未确认终态："
+                        f"job_id={job_id} state={status.state}"
+                    )
+
             last_metrics = await self._snapshot_from_zeta(
                 status,
                 target_connection=target_connection,
                 plan=plan,
                 elapsed_seconds=time.perf_counter() - started,
             )
-            await report(last_metrics)
-            if status.state.upper() in {"FINISHED", "SUCCEEDED", "NOT_RUNNING", "CANCELED"}:
-                final_state = (
-                    JobExecutionStatus.CANCELED
-                    if status.state.upper() == "CANCELED"
-                    else JobExecutionStatus.FINISHED
+            if state_upper in {"CANCELED", "CANCELLED"}:
+                await report(last_metrics)
+                self._set_job_status(job_id, JobExecutionStatus.CANCELED)
+                raise SeaTunnelJobCanceledError(
+                    f"SeaTunnel 作业已取消：job_id={job_id} state={status.state}"
                 )
-                self._set_job_status(job_id, final_state)
-                return JobExecutionResult(
-                    job_id=job_id,
-                    mode=ExecutionMode.ZETA_REST,
-                    status=final_state,
-                    metrics=last_metrics,
-                    shadow_table=plan.shadow_table if plan is not None else "",
-                    error_table=plan.error_table if plan is not None else "",
-                )
-            if status.state.upper() in {"FAILED", "FAILING", "CANCELLING"}:
+            if state_upper in {"FAILED", "FAILING", "CANCELLING", "CANCELING"}:
+                await report(last_metrics)
                 self._set_job_status(job_id, JobExecutionStatus.FAILED)
                 raise SeaTunnelJobFailedError(
                     f"SeaTunnel 作业失败：job_id={job_id} state={status.state}"
+                )
+
+            await report(last_metrics)
+            if state_upper in {"FINISHED", "SUCCEEDED"}:
+                self._set_job_status(job_id, JobExecutionStatus.FINISHED)
+                return JobExecutionResult(
+                    job_id=job_id,
+                    mode=ExecutionMode.ZETA_REST,
+                    status=JobExecutionStatus.FINISHED,
+                    metrics=last_metrics,
+                    shadow_table=plan.shadow_table if plan is not None else "",
+                    error_table=plan.error_table if plan is not None else "",
                 )
             if deadline is not None and time.perf_counter() > deadline:
                 await self.cancel_job(job_id)
@@ -1900,6 +1932,56 @@ class SeaTunnelZetaClient:
             self._set_job_status(job_id, JobExecutionStatus.RUNNING)
         return status
 
+    async def get_finished_job_status(self, job_id: str) -> ZetaJobStatus | None:
+        """查询已结束作业的真实终态（V2 ``/finished-jobs`` → V1 finished-jobs）。"""
+        if self._zeta_rest_url is None:
+            raise SeaTunnelConfigurationError("未配置 zeta_rest_url")
+        if not _JOB_ID_RE.fullmatch(job_id):
+            raise SeaTunnelConfigurationError(f"非法作业 ID：{job_id!r}")
+        client = self._get_http_client()
+        response: httpx.Response | None = None
+        for family, path in self._finished_jobs_candidates():
+            try:
+                candidate = await client.get(
+                    f"{self._zeta_rest_url}{path}",
+                    headers=self._headers,
+                )
+            except httpx.HTTPError as exc:
+                raise SeaTunnelJobFailedError(
+                    f"SeaTunnel finished-jobs 网络异常：{type(exc).__name__}"
+                ) from None
+            if candidate.status_code == 404:
+                continue
+            if candidate.status_code >= 400:
+                raise SeaTunnelJobFailedError(
+                    f"SeaTunnel finished-jobs 查询失败：HTTP {candidate.status_code}"
+                )
+            self._set_api_family(family)
+            response = candidate
+            break
+        if response is None:
+            return None
+        try:
+            raw_payload = response.json()
+        except ValueError:
+            return None
+        matched = self._extract_finished_job_payload(raw_payload, job_id)
+        if matched is None:
+            return None
+        state = (
+            self._find_text(matched, ("jobStatus", "jobState", "status", "state")) or "UNKNOWN"
+        )
+        return ZetaJobStatus(
+            job_id=job_id,
+            state=state,
+            read_rows=self._find_number(matched, _READ_METRIC_KEYS),
+            write_rows=self._find_number(matched, _WRITE_METRIC_KEYS),
+            write_bytes=self._find_number(matched, _WRITE_BYTES_METRIC_KEYS),
+            error_rows=self._find_number(matched, _ERROR_METRIC_KEYS),
+            amplification_ratio=self._find_float(matched, _AMPLIFICATION_METRIC_KEYS),
+            payload=matched,
+        )
+
     # ------------------------------------------------- REST 版本族候选路径
     def _family_order(self) -> tuple[RestApiFamily, ...]:
         """返回本次调用的版本族尝试顺序（已命中版本优先）。"""
@@ -1922,6 +2004,45 @@ class SeaTunnelZetaClient:
             else:
                 candidates.append((family, f"{_V1_RUNNING_JOB_PATH}/{job_id}"))
         return tuple(candidates)
+
+    def _finished_jobs_candidates(self) -> tuple[tuple[RestApiFamily, str], ...]:
+        candidates: list[tuple[RestApiFamily, str]] = []
+        for family in self._family_order():
+            if family is RestApiFamily.V2:
+                candidates.append((family, _V2_FINISHED_JOBS_PATH))
+            else:
+                candidates.append((family, _V1_FINISHED_JOBS_PATH))
+        return tuple(candidates)
+
+    @classmethod
+    def _extract_finished_job_payload(
+        cls,
+        raw_payload: Any,
+        job_id: str,
+    ) -> Mapping[str, Any] | None:
+        if isinstance(raw_payload, Sequence) and not isinstance(raw_payload, (str, bytes)):
+            for item in raw_payload:
+                if not isinstance(item, Mapping):
+                    continue
+                item_id = cls._find_value(item, ("jobId", "job_id"))
+                if item_id is not None and not isinstance(item_id, bool):
+                    if str(item_id).strip() == job_id:
+                        return item
+            return None
+        if isinstance(raw_payload, Mapping):
+            for key in ("jobs", "finishedJobs", "data", "items"):
+                nested = raw_payload.get(key)
+                if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+                    return cls._extract_finished_job_payload(nested, job_id)
+            item_id = cls._find_value(raw_payload, ("jobId", "job_id"))
+            if item_id is not None and not isinstance(item_id, bool):
+                return raw_payload if str(item_id).strip() == job_id else None
+            if (
+                cls._find_text(raw_payload, ("jobStatus", "jobState", "status", "state"))
+                is not None
+            ):
+                return raw_payload
+        return None
 
     # ------------------------------------------------------------ helpers
     def _get_http_client(self) -> httpx.AsyncClient:

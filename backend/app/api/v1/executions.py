@@ -21,7 +21,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -47,6 +47,7 @@ from app.harness.evidence_ledger import (
     get_evidence_ledger_service,
 )
 from app.harness.tool_broker import (
+    ReplayGuard,
     ToolBroker,
     get_redis_client,
     get_tool_broker,
@@ -82,7 +83,6 @@ from app.worker.tasks import (
     abort_execution_workflow,
     build_datasource_connection_factory,
     build_redis_metrics_sink,
-    issue_rollback_capability,
     rollback_execution_workflow,
 )
 
@@ -120,6 +120,8 @@ _ERROR_MESSAGES: Mapping[str, str] = {
     "EXECUTION_NOT_QUEUED": "运行实例已被 Worker 认领，禁止重复执行。",
     "RBAC_OPERATOR_ROLE_REQUIRED": "仅系统操作员（Operator）可以中断或回滚运行。",
     "ROLLBACK_CAPABILITY_REQUIRED": "受管回滚必须持有 seatunnel.rollback_pipeline 单次令牌。",
+    "CAPABILITY_TOKEN_CLAIM_MISMATCH": "Capability Token 声明或运行实例绑定不匹配。",
+    "CAPABILITY_TOKEN_EXPIRED": "Capability Token 已过期。",
     "SECURITY_REPLAY_ATTACK_BLOCKED": "检测到 Capability Token 重放攻击，已被拦截。",
     "REPLAY_GUARD_UNAVAILABLE": "Replay Guard 依赖不可用，服务端已失败关闭。",
     "EXECUTION_SECRET_RESOLUTION_FAILED": "受管凭据解析失败，操作已中止。",
@@ -275,6 +277,10 @@ async def get_worker_context(
             client=client,
             batch_size=settings.worker_batch_size,
             metrics_sink=(build_redis_metrics_sink(redis) if redis is not None else None),
+            control_redis=redis,
+            replay_guard=ReplayGuard(
+                redis_ttl_seconds=settings.capability_replay_ttl_seconds,
+            ),
         )
     finally:
         await client.aclose()
@@ -656,20 +662,38 @@ async def rollback_execution(
             detail="PREPARATION_NOT_FOUND",
         )
 
-    token, claims = await _issue_rollback_capability(
-        broker,
-        redis,
+    plan_payload = dict(getattr(version, "etl_plan_json", {}) or {})
+    prep_scope = dict(getattr(preparation, "resource_scope_json", {}) or {})
+    rollback_scope = {
+        "target_table": prep_scope.get("target_table") or plan_payload.get("target_table"),
+        "shadow_table": prep_scope.get("shadow_table") or plan_payload.get("shadow_table"),
+        "error_table": prep_scope.get("error_table") or plan_payload.get("error_table"),
+        "execution_run_id": str(run_id),
+    }
+    token_str, jti = await broker.issue_rollback_capability(
         store,
-        run=run,
-        version=version,
-        preparation=preparation,
-        user=user,
+        preparation_id=run.preparation_id,
+        execution_run_id=run_id,
+        operator_context=user,
+        artifact_sha256=str(version.version_sha256),
+        scope=rollback_scope,
     )
+    effective_context = context
+    if context.control_redis is None or context.replay_guard is None:
+        effective_context = replace(
+            context,
+            control_redis=(context.control_redis if context.control_redis is not None else redis),
+            replay_guard=(
+                context.replay_guard
+                if context.replay_guard is not None
+                else getattr(broker, "replay_guard", None)
+            ),
+        )
     outcome = await rollback_execution_workflow(
         run_id,
         user.user_id,
-        token,
-        context=context,
+        token_str,
+        context=effective_context,
     )
     refreshed = await store.get_execution_run(run_id)
     details = dict(outcome.details or {})
@@ -681,7 +705,7 @@ async def rollback_execution(
             version_sha256=getattr(version, "version_sha256", None),
         ),
         ledger_hash=outcome.ledger_hash,
-        capability_jti=claims["jti"],
+        capability_jti=jti,
         cleaned_shadow_rows=int(details.get("cleaned_shadow_rows", 0)),
         shadow_rows_before=int(details.get("shadow_rows_before", 0)),
         shadow_rows_after=int(details.get("shadow_rows_after", 0)),
@@ -695,26 +719,6 @@ async def rollback_execution(
 # ---------------------------------------------------------------------------
 # 内部工具
 # ---------------------------------------------------------------------------
-async def _issue_rollback_capability(
-    broker: ToolBroker,
-    redis: Any,
-    store: ExecutionStore,
-    *,
-    run: Any,
-    version: Any,
-    preparation: Any,
-    user: UserContext,
-) -> tuple[str, dict[str, Any]]:
-    """签发并核销 ``seatunnel.rollback_pipeline`` 单次令牌（实现见 worker.tasks）。"""
-    return await issue_rollback_capability(
-        broker=broker,
-        redis=redis,
-        store=store,
-        run=run,
-        version=version,
-        preparation=preparation,
-        operator_id=user.user_id,
-    )
 
 
 async def _run_view(store: ExecutionStore, run: Any) -> Any:

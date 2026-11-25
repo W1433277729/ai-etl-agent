@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.harness.capability_issuer import CAPABILITY_TOKEN_TTL_SECONDS
 from app.harness.preparation_service import HarnessStore
 from app.models.enums import OutboxStatusEnum
 from app.models.harness import TransactionalOutbox
@@ -28,7 +29,9 @@ from app.models.harness import TransactionalOutbox
 __all__ = [
     "DISPATCH_SEATUNNEL_JOB",
     "OUTBOX_AGGREGATE_EXECUTION_RUN",
+    "OUTBOX_CAPABILITY_RETRY_HORIZON_SECONDS",
     "OUTBOX_MAX_RETRIES",
+    "OUTBOX_RETRY_BACKOFF_CAP_SECONDS",
     "OutboxRelayReport",
     "OutboxService",
     "compute_retry_backoff_seconds",
@@ -41,6 +44,10 @@ OUTBOX_AGGREGATE_EXECUTION_RUN = "EXECUTION_RUN"
 OUTBOX_MAX_RETRIES = 5
 _BACKOFF_BASE_SECONDS = 10
 _BACKOFF_MAX_SECONDS = 3600
+# T3-01：Capability Token 硬性 TTL 为 300s，Outbox 退避单次封顶与总窗口必须严守该期限，
+# 避免队列重试窗口长于令牌有效期导致重试必然以过期失败。
+OUTBOX_RETRY_BACKOFF_CAP_SECONDS = 60
+OUTBOX_CAPABILITY_RETRY_HORIZON_SECONDS = CAPABILITY_TOKEN_TTL_SECONDS
 
 OutboxDispatcher = Callable[[Any], Awaitable[None]]
 
@@ -50,6 +57,35 @@ def compute_retry_backoff_seconds(retry_count: int) -> int:
     if retry_count < 1:
         raise ValueError("retry_count 必须 >= 1")
     return int(min(_BACKOFF_BASE_SECONDS * (2 ** (retry_count - 1)), _BACKOFF_MAX_SECONDS))
+
+
+def _coerce_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return None
+
+
+def _resolve_capability_deadline(event: Any, retry_horizon_seconds: int | None) -> datetime | None:
+    payload = getattr(event, "payload_json", None)
+    if isinstance(payload, dict):
+        explicit_exp = _coerce_utc(payload.get("capability_expires_at"))
+        if explicit_exp is not None:
+            return explicit_exp
+    if retry_horizon_seconds is None:
+        return None
+    event_type = getattr(event, "event_type", None)
+    has_cap_token = isinstance(payload, dict) and bool(payload.get("capability_token_str"))
+    if event_type == DISPATCH_SEATUNNEL_JOB or has_cap_token:
+        created_at = _coerce_utc(getattr(event, "created_at", None))
+        if created_at is not None:
+            return created_at + timedelta(seconds=retry_horizon_seconds)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +103,8 @@ class OutboxService:
     """Outbox 写入与 Relay。"""
 
     max_retries: int = OUTBOX_MAX_RETRIES
+    max_backoff_seconds: int = OUTBOX_RETRY_BACKOFF_CAP_SECONDS
+    retry_horizon_seconds: int | None = OUTBOX_CAPABILITY_RETRY_HORIZON_SECONDS
 
     # ----------------------------------------------------------------- enqueue
     async def enqueue(
@@ -133,10 +171,17 @@ class OutboxService:
         now: datetime | None = None,
     ) -> bool:
         """记录失败；返回 ``True`` 表示已进入 ``FAILED_DEAD`` 死信。"""
-        moment = now or datetime.now(UTC)
+        moment = _coerce_utc(now) or datetime.now(UTC)
         retry_count = int(getattr(event, "retry_count", 0) or 0) + 1
         event.retry_count = retry_count
-        if retry_count >= self.max_retries:
+        backoff_cap = max(1, int(self.max_backoff_seconds))
+        backoff_seconds = min(compute_retry_backoff_seconds(retry_count), backoff_cap)
+        candidate_next_retry = moment + timedelta(seconds=backoff_seconds)
+        deadline = _resolve_capability_deadline(event, self.retry_horizon_seconds)
+
+        if retry_count >= self.max_retries or (
+            deadline is not None and candidate_next_retry >= deadline
+        ):
             event.status = OutboxStatusEnum.FAILED_DEAD
             event.processed_at = moment
             event.next_retry_at = None
@@ -148,12 +193,12 @@ class OutboxService:
             )
             return True
         event.status = OutboxStatusEnum.PENDING
-        event.next_retry_at = moment + timedelta(seconds=compute_retry_backoff_seconds(retry_count))
+        event.next_retry_at = candidate_next_retry
         logger.warning(
-            "outbox_event_dispatch_failed event_id=%s retry_count=%s error_type=%s",
+            "outbox_event_dispatch_failed event_id=%s retry_count=%s error=%s",
             getattr(event, "id", None),
             retry_count,
-            type(error).__name__ if error else "UNKNOWN",
+            error if error else "UNKNOWN",
         )
         return False
 

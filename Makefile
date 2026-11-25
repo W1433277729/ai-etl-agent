@@ -32,7 +32,7 @@ OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
 SECURITY_APPROVER_TOKEN ?= $(shell echo "$${SECURITY_APPROVER_TOKEN}")
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down logs ps migrate seed seed-demo e2e-real test test-phase5 test-phase6 benchmark benchmark-real lint fmt api worker beat dev frontend-build clean
+.PHONY: help install up down logs ps migrate seed seed-demo e2e-real test test-phase5 test-phase6 benchmark benchmark-real lint fmt api worker worker-ai beat dev frontend-build clean
 
 help: ## 显示所有可用命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -83,9 +83,13 @@ seed-demo: ## 通过 API 一键初始化两大演示业务场景（需 API 已�
 api: ## 启动控制面 API（Windows 必需的 SelectorEventLoop 启动器）
 	cd $(BACKEND) && $(PYTHON) -m app.serve
 
-worker: ## 启动 Celery Worker（数据面执行队列）
+worker: ## 启动 Celery Worker（控制面 + 数据面 + 异步 AI 诊断队列）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
-		--loglevel=INFO --concurrency=2 -Q etl_agent,etl_agent_data_plane
+		--loglevel=INFO --concurrency=2 -Q etl_agent,etl_agent_data_plane,etl_agent_ai
+
+worker-ai: ## 启动独立低优先级 AI Worker（仅消费 etl_agent_ai 异步 RCA 队列）
+	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
+		--loglevel=INFO --concurrency=1 -Q etl_agent_ai
 
 beat: ## 启动 Celery Beat（Outbox Relay 每 5 秒投递）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app beat --loglevel=INFO

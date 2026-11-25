@@ -49,7 +49,11 @@ from app.schemas.datasource import (
     ConnectionTestResponse,
     MetadataProfilePayload,
 )
-from app.services.metadata_explorer.masker import DataMasker
+from app.services.metadata_explorer.masker import (
+    DataMasker,
+    detect_pii_type_from_value,
+    mask_value_for_pii_type,
+)
 
 __all__ = [
     "DataSourceTarget",
@@ -67,6 +71,7 @@ __all__ = [
     "SqlDialect",
     "get_dialect_adapter",
     "open_read_only_session",
+    "resolve_managed_file_path",
 ]
 
 MAX_SAMPLE_ROWS: Final[int] = 10
@@ -86,6 +91,18 @@ _ISO_DATE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SECRET_ASSIGNMENT_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"(?i)\b(password|passwd|pwd|token|secret)\b\s*=\s*[^\s;&,]+"
 )
+_INLINE_CREDENTIAL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|pwd|token|secret|api_key|apikey|private_key|master_key))\b\s*([:=])\s*([^\s;&,]+)"
+)
+_INLINE_EMAIL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_INLINE_ID_CARD_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
+_INLINE_PHONE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)"
+)
+_INLINE_BANK_CARD_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?<!\d)\d{16,19}(?!\d)")
+_URI_SCHEME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{1,}:")
 
 
 # ---------------------------------------------------------------------------
@@ -987,26 +1004,229 @@ async def open_read_only_session(
 
 
 # ---------------------------------------------------------------------------
-# 本地文件读取
+# 本地文件读取与沙箱校验
 # ---------------------------------------------------------------------------
-def _resolve_file_path(target: DataSourceTarget) -> Path:
-    raw_path = target.extra_params.get("path") or target.extra_params.get("file_path")
-    if not raw_path:
+def _extract_raw_file_path(target: DataSourceTarget) -> str:
+    raw_path = target.extra_params.get("path")
+    if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
+        raw_path = target.extra_params.get("file_path")
+    if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
         if target.host and target.database_name:
-            raw_path = str(Path(target.host) / target.database_name)
+            raw_path = f"{target.host}/{target.database_name}"
         else:
             raw_path = target.database_name or target.host
-    if not raw_path:
+    if raw_path is None:
         raise ExplorerConfigurationError("FILE_PATH_MISSING")
+    if not isinstance(raw_path, (str, Path)):
+        raise ExplorerConfigurationError("FILE_PATH_INVALID")
+    raw_str = str(raw_path).strip()
+    if not raw_str:
+        raise ExplorerConfigurationError("FILE_PATH_MISSING")
+    return raw_str
 
-    path = Path(str(raw_path)).expanduser()
-    if not path.is_absolute():
-        path = (Path.cwd() / path).resolve()
-    if not path.exists():
-        raise ExplorerSourceError(f"FILE_NOT_FOUND {path.name}")
-    if not path.is_file():
-        raise ExplorerSourceError(f"FILE_NOT_REGULAR {path.name}")
-    return path
+
+def _resolve_sandbox_root(*, settings: Settings, tenant_id: Any = None) -> Path:
+    allowed_root_raw = getattr(settings, "metadata_file_allowed_root", "")
+    if not isinstance(allowed_root_raw, str) or not allowed_root_raw.strip():
+        raise ExplorerConfigurationError("FILE_ALLOWED_ROOT_MISSING")
+    if "\x00" in allowed_root_raw:
+        raise ExplorerConfigurationError("FILE_ALLOWED_ROOT_INVALID")
+    allowed_root = Path(allowed_root_raw).expanduser().resolve()
+
+    if tenant_id is None:
+        return allowed_root
+
+    tenant_str = str(tenant_id).strip()
+    if (
+        not tenant_str
+        or "\x00" in tenant_str
+        or tenant_str in {".", ".."}
+        or "/" in tenant_str
+        or "\\" in tenant_str
+    ):
+        raise ExplorerConfigurationError("TENANT_ID_INVALID")
+    tenant_root = (allowed_root / tenant_str).resolve()
+    if tenant_root == allowed_root or not tenant_root.is_relative_to(allowed_root):
+        raise ExplorerConfigurationError("TENANT_ROOT_INVALID")
+    return tenant_root
+
+
+def resolve_managed_file_path(
+    target: DataSourceTarget,
+    *,
+    settings: Settings,
+    tenant_id: Any = None,
+    require_exists: bool = True,
+) -> Path:
+    """将本地文件数据源路径严格限制在受管根目录（及租户隔离目录）内。"""
+    raw_str = _extract_raw_file_path(target)
+    if "\x00" in raw_str:
+        raise ExplorerConfigurationError("FILE_PATH_INVALID")
+    if raw_str.startswith("~") or raw_str.startswith(("\\\\", "//")):
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+    if _URI_SCHEME_PATTERN.match(raw_str):
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+    segments = [segment for segment in re.split(r"[/\\]+", raw_str) if segment]
+    if ".." in segments:
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+
+    candidate = Path(raw_str)
+    if (candidate.drive or candidate.root) and not candidate.is_absolute():
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+
+    sandbox_root = _resolve_sandbox_root(settings=settings, tenant_id=tenant_id)
+    target_path = candidate if candidate.is_absolute() else (sandbox_root / candidate)
+
+    try:
+        lexical_resolved = target_path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT") from None
+
+    if lexical_resolved == sandbox_root or not lexical_resolved.is_relative_to(sandbox_root):
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+
+    if not require_exists:
+        return lexical_resolved
+
+    try:
+        resolved = target_path.resolve(strict=True)
+    except FileNotFoundError:
+        raise ExplorerSourceError(f"FILE_NOT_FOUND {candidate.name or target_path.name}") from None
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ExplorerSourceError(
+            f"FILE_NOT_READABLE {candidate.name or target_path.name}"
+        ) from exc
+
+    if resolved == sandbox_root or not resolved.is_relative_to(sandbox_root):
+        raise ExplorerConfigurationError("FILE_PATH_OUTSIDE_ALLOWED_ROOT")
+    if not resolved.is_file():
+        raise ExplorerSourceError(f"FILE_NOT_REGULAR {resolved.name}")
+    return resolved
+
+
+def _resolve_file_path(
+    target: DataSourceTarget,
+    *,
+    settings: Settings | None = None,
+    tenant_id: Any = None,
+    require_exists: bool = True,
+) -> Path:
+    return resolve_managed_file_path(
+        target,
+        settings=settings or get_settings(),
+        tenant_id=tenant_id,
+        require_exists=require_exists,
+    )
+
+
+def _sanitize_text_for_pii(text: str) -> str:
+    """对单段文本中的直出 PII 与凭据赋值进行确定性脱敏。"""
+    if not text:
+        return text
+    direct_type = detect_pii_type_from_value(text)
+    if direct_type is not None:
+        return mask_value_for_pii_type(direct_type, text) or MASKED_SECRET
+
+    sanitized = _INLINE_CREDENTIAL_PATTERN.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{MASKED_SECRET}",
+        text,
+    )
+    sanitized = _INLINE_EMAIL_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("EMAIL", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_ID_CARD_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("ID_CARD", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_PHONE_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("PHONE", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_BANK_CARD_PATTERN.sub(
+        lambda match: (
+            mask_value_for_pii_type("BANK_CARD", match.group(0)) or MASKED_SECRET
+            if detect_pii_type_from_value(match.group(0)) == "BANK_CARD"
+            else match.group(0)
+        ),
+        sanitized,
+    )
+    return sanitized
+
+
+def _sanitize_header_names(raw_names: Sequence[str]) -> list[str]:
+    """脱敏并规范化文件列名，杜绝首行 PII 借 ColumnMeta.name 泄露。"""
+    used: set[str] = set()
+    result: list[str] = []
+    for index, raw in enumerate(raw_names):
+        cleaned = _sanitize_text_for_pii(str(raw)).strip()
+        if not cleaned:
+            cleaned = f"column_{index + 1}"
+        cleaned = cleaned[:255]
+        candidate = cleaned
+        if candidate in used:
+            suffix = f"_{index + 1}"
+            candidate = f"{cleaned[: 255 - len(suffix)]}{suffix}"
+        used.add(candidate)
+        result.append(candidate)
+    return result
+
+
+def _sanitize_columns_and_samples(
+    columns: list[ColumnMeta],
+    samples: list[dict[str, Any]],
+) -> tuple[list[ColumnMeta], list[dict[str, Any]]]:
+    """同步脱敏列名集合与样本字典键名，保持列契约一致。"""
+    if not columns:
+        return columns, samples
+    sanitized_names = _sanitize_header_names([column.name for column in columns])
+    rename_map = {
+        column.name: sanitized_names[index]
+        for index, column in enumerate(columns)
+    }
+    updated_columns = [
+        column.model_copy(update={"name": rename_map[column.name]})
+        for column in columns
+    ]
+    updated_samples = [
+        {
+            rename_map.get(str(key), _sanitize_text_for_pii(str(key))[:255] or "column"): value
+            for key, value in row.items()
+        }
+        for row in samples
+    ]
+    return updated_columns, updated_samples
+
+
+def _scrub_sample_value(value: Any) -> Any:
+    """对样本值做最终兜底脱敏，防止低于列级阈值的零星 PII 原文漏出。"""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Mapping):
+        return {
+            (
+                _sanitize_text_for_pii(str(k)) if isinstance(k, str) else str(k)
+            ): _scrub_sample_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_sample_value(item) for item in value]
+    direct_type = detect_pii_type_from_value(value)
+    if direct_type is not None:
+        return mask_value_for_pii_type(direct_type, value)
+    if isinstance(value, str):
+        return _sanitize_text_for_pii(value)
+    return value
+
+
+def _scrub_masked_samples(masked_samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            str(key): _scrub_sample_value(value)
+            for key, value in row.items()
+        }
+        for row in masked_samples
+    ]
 
 
 def _resolve_file_format(target: DataSourceTarget, path: Path) -> FileFormat:
@@ -1039,13 +1259,19 @@ def _resolve_file_format(target: DataSourceTarget, path: Path) -> FileFormat:
     raise ExplorerUnsupportedSourceError(f"FILE_FORMAT_UNSUPPORTED {suffix or 'unknown'}")
 
 
-def _ensure_readable(path: Path, file_format: FileFormat) -> int:
+def _ensure_readable(
+    path: Path,
+    file_format: FileFormat,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+) -> int:
     """校验文件可读并返回字节数；任何 OSError 都转为领域异常。"""
+    del file_format  # 所有本地文件格式统一受 max_file_bytes 约束
     try:
         size = path.stat().st_size
     except OSError as exc:
         raise ExplorerSourceError(f"FILE_NOT_READABLE {path.name}") from exc
-    if file_format is not FileFormat.PARQUET and size > MAX_FILE_BYTES:
+    if size > max_file_bytes:
         raise ExplorerSourceError(f"FILE_TOO_LARGE {path.name}")
     try:
         path.open("rb").close()
@@ -1063,21 +1289,30 @@ def _read_csv_rows(
 ) -> tuple[list[str], list[dict[str, Any]], int | None]:
     if not isinstance(delimiter, str) or len(delimiter) != 1:
         raise ExplorerConfigurationError("CSV_DELIMITER_INVALID")
-    with path.open("r", encoding=encoding, newline="") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        fieldnames = [str(name) for name in (reader.fieldnames or []) if name is not None]
-        if not fieldnames:
-            raise ExplorerSourceError(f"FILE_HEADER_MISSING {path.name}")
-        samples: list[dict[str, Any]] = []
-        total = 0
-        truncated = False
-        for row in reader:
-            total += 1
-            if len(samples) < limit:
-                samples.append({name: row.get(name) for name in fieldnames})
-            if total >= MAX_FILE_SCAN_ROWS:
-                truncated = True
-                break
+    try:
+        with path.open("r", encoding=encoding, newline="") as handle:
+            reader = csv.reader(handle, delimiter=delimiter)
+            header = next(reader, None)
+            if not header:
+                raise ExplorerSourceError(f"FILE_HEADER_MISSING {path.name}")
+            fieldnames = _sanitize_header_names([str(cell) for cell in header])
+            samples: list[dict[str, Any]] = []
+            total = 0
+            truncated = False
+            for row in reader:
+                total += 1
+                if len(samples) < limit:
+                    samples.append(
+                        {
+                            name: row[index] if index < len(row) else None
+                            for index, name in enumerate(fieldnames)
+                        }
+                    )
+                if total >= MAX_FILE_SCAN_ROWS:
+                    truncated = True
+                    break
+    except (LookupError, UnicodeDecodeError) as exc:
+        raise ExplorerSourceError(f"FILE_ENCODING_INVALID {path.name}") from exc
     return fieldnames, samples, None if truncated else total
 
 
@@ -1127,8 +1362,20 @@ def _read_json_rows(
     *,
     limit: int,
     encoding: str,
+    max_file_bytes: int = MAX_FILE_BYTES,
 ) -> tuple[list[dict[str, Any]], int | None]:
-    records = _parse_json_records(path.read_text(encoding=encoding), path)
+    try:
+        with path.open("rb") as handle:
+            raw_bytes = handle.read(max_file_bytes + 1)
+    except OSError as exc:
+        raise ExplorerSourceError(f"FILE_NOT_READABLE {path.name}") from exc
+    if len(raw_bytes) > max_file_bytes:
+        raise ExplorerSourceError(f"FILE_TOO_LARGE {path.name}")
+    try:
+        text = raw_bytes.decode(encoding)
+    except (LookupError, UnicodeDecodeError) as exc:
+        raise ExplorerSourceError(f"FILE_ENCODING_INVALID {path.name}") from exc
+    records = _parse_json_records(text, path)
     total = len(records) if len(records) <= MAX_FILE_SCAN_ROWS else None
     return records[:limit], total
 
@@ -1154,7 +1401,9 @@ def _read_excel_rows(
         header = next(rows, None)
         if header is None:
             raise ExplorerSourceError(f"FILE_HEADER_MISSING {path.name}")
-        names = [str(value) if value is not None else f"column_{index + 1}" for index, value in enumerate(header)]
+        names = _sanitize_header_names(
+            [str(value) if value is not None else "" for value in header]
+        )
         samples: list[dict[str, Any]] = []
         scanned = 0
         for row in rows:
@@ -1208,7 +1457,8 @@ def _read_parquet_rows(
             break
 
     total_rows = int(parquet_file.metadata.num_rows)
-    return samples[:limit], total_rows, size_bytes, columns
+    columns, samples = _sanitize_columns_and_samples(columns, samples[:limit])
+    return samples, total_rows, size_bytes, columns
 
 
 def _infer_data_type(values: Sequence[Any]) -> str:
@@ -1271,8 +1521,9 @@ def _read_local_file(
     limit: int,
     encoding: str = "utf-8-sig",
     delimiter: str = ",",
+    max_file_bytes: int = MAX_FILE_BYTES,
 ) -> tuple[list[dict[str, Any]], int | None, int, list[ColumnMeta]]:
-    size_bytes = _ensure_readable(path, file_format)
+    size_bytes = _ensure_readable(path, file_format, max_file_bytes=max_file_bytes)
 
     if file_format is FileFormat.PARQUET:
         return _read_parquet_rows(path, limit=limit, size_bytes=size_bytes)
@@ -1290,10 +1541,17 @@ def _read_local_file(
     if file_format is FileFormat.EXCEL:
         samples, total = _read_excel_rows(path, limit=limit)
         columns = _infer_columns(_collect_keys(samples), samples)
+        columns, samples = _sanitize_columns_and_samples(columns, samples)
         return samples, total, size_bytes, columns
 
-    samples, total = _read_json_rows(path, limit=limit, encoding=encoding)
+    samples, total = _read_json_rows(
+        path,
+        limit=limit,
+        encoding=encoding,
+        max_file_bytes=max_file_bytes,
+    )
     columns = _infer_columns(_collect_keys(samples), samples)
+    columns, samples = _sanitize_columns_and_samples(columns, samples)
     return samples, total, size_bytes, columns
 
 
@@ -1445,6 +1703,23 @@ class ReadOnlyMetadataExplorer:
         return self._masker
 
     @property
+    def settings(self) -> Settings:
+        return self._settings
+
+    @property
+    def max_file_bytes(self) -> int:
+        configured = getattr(
+            self._settings,
+            "metadata_max_file_bytes",
+            MAX_FILE_BYTES,
+        )
+        try:
+            resolved = int(configured)
+        except (TypeError, ValueError):
+            resolved = MAX_FILE_BYTES
+        return max(1, resolved)
+
+    @property
     def sample_limit(self) -> int:
         configured = getattr(
             self._settings,
@@ -1482,7 +1757,11 @@ class ReadOnlyMetadataExplorer:
         """探查单表并返回已脱敏的元数据快照。"""
         target = DataSourceTarget.from_datasource(datasource)
         if target.is_file_source:
-            return await self._explore_file_target(target, table_name=table_name)
+            return await self._explore_file_target(
+                target,
+                tenant_id=tenant_id,
+                table_name=table_name,
+            )
         if target.is_s3_source:
             return await self._explore_s3_target(
                 target, secret_uri=secret_uri, tenant_id=tenant_id, table_name=table_name
@@ -1516,7 +1795,13 @@ class ReadOnlyMetadataExplorer:
         """探查整库（或指定多个表），返回脱敏后的快照列表。"""
         target = DataSourceTarget.from_datasource(datasource)
         if target.is_file_source:
-            return [await self._explore_file_target(target, table_name=None)]
+            return [
+                await self._explore_file_target(
+                    target,
+                    tenant_id=tenant_id,
+                    table_name=None,
+                )
+            ]
 
         adapter = self._adapter(target)
         password = await self._resolve_password(secret_uri, tenant_id)
@@ -1556,7 +1841,7 @@ class ReadOnlyMetadataExplorer:
         """只读连通性探测；任何异常都被转换为已脱敏的诊断信息。"""
         target = DataSourceTarget.from_datasource(datasource)
         if target.is_file_source:
-            return self._probe_file_target(target)
+            return self._probe_file_target(target, tenant_id=tenant_id)
         if target.is_s3_source:
             return await self._probe_s3_target(
                 target, secret_uri=secret_uri, tenant_id=tenant_id
@@ -1722,10 +2007,12 @@ class ReadOnlyMetadataExplorer:
         samples = [dict(zip(column_names, row, strict=False)) for row in sample_rows]
 
         pii_columns = self._masker.detect_pii_columns(columns, samples)
-        masked_samples = self._masker.mask_rows(
-            samples,
-            columns=columns,
-            pii_columns=pii_columns,
+        masked_samples = _scrub_masked_samples(
+            self._masker.mask_rows(
+                samples,
+                columns=columns,
+                pii_columns=pii_columns,
+            )
         )
         return MetadataProfilePayload(
             table_name=f"{schema}.{table}",
@@ -1764,12 +2051,15 @@ class ReadOnlyMetadataExplorer:
                 limit=self.sample_limit,
                 encoding=str(target.extra_params.get("encoding") or "utf-8-sig"),
                 delimiter=str(target.extra_params.get("delimiter") or ","),
+                max_file_bytes=self.max_file_bytes,
             )
         finally:
-            temp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(temp_path.unlink, missing_ok=True)
 
         pii_columns = self._masker.detect_pii_columns(columns, samples)
-        masked_samples = self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        masked_samples = _scrub_masked_samples(
+            self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        )
         return MetadataProfilePayload(
             table_name=key,
             columns=columns,
@@ -1793,8 +2083,11 @@ class ReadOnlyMetadataExplorer:
         records, total, size_bytes = await _rest_fetch(target, password)
         samples = records[: self.sample_limit]
         columns = _infer_columns(_collect_keys(samples), samples)
+        columns, samples = _sanitize_columns_and_samples(columns, samples)
         pii_columns = self._masker.detect_pii_columns(columns, samples)
-        masked_samples = self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        masked_samples = _scrub_masked_samples(
+            self._masker.mask_rows(samples, columns=columns, pii_columns=pii_columns)
+        )
         return MetadataProfilePayload(
             table_name=table_name or target.database_name or "rest_response",
             columns=columns,
@@ -1873,9 +2166,15 @@ class ReadOnlyMetadataExplorer:
         self,
         target: DataSourceTarget,
         *,
+        tenant_id: Any = None,
         table_name: str | None,
     ) -> MetadataProfilePayload:
-        path = _resolve_file_path(target)
+        path = resolve_managed_file_path(
+            target,
+            settings=self._settings,
+            tenant_id=tenant_id,
+            require_exists=True,
+        )
         file_format = _resolve_file_format(target, path)
         encoding = str(target.extra_params.get("encoding") or "utf-8-sig")
         delimiter = str(target.extra_params.get("delimiter") or ",")
@@ -1887,13 +2186,17 @@ class ReadOnlyMetadataExplorer:
             limit=self.sample_limit,
             encoding=encoding,
             delimiter=delimiter,
+            max_file_bytes=self.max_file_bytes,
         )
 
+        columns, samples = _sanitize_columns_and_samples(columns, samples)
         pii_columns = self._masker.detect_pii_columns(columns, samples)
-        masked_samples = self._masker.mask_rows(
-            samples,
-            columns=columns,
-            pii_columns=pii_columns,
+        masked_samples = _scrub_masked_samples(
+            self._masker.mask_rows(
+                samples,
+                columns=columns,
+                pii_columns=pii_columns,
+            )
         )
         label = (
             table_name.strip() if isinstance(table_name, str) and table_name.strip() else path.name
@@ -1909,12 +2212,22 @@ class ReadOnlyMetadataExplorer:
             masked_samples=masked_samples,
         )
 
-    def _probe_file_target(self, target: DataSourceTarget) -> ConnectionTestResponse:
+    def _probe_file_target(
+        self,
+        target: DataSourceTarget,
+        *,
+        tenant_id: Any = None,
+    ) -> ConnectionTestResponse:
         started = time.perf_counter()
         try:
-            path = _resolve_file_path(target)
+            path = resolve_managed_file_path(
+                target,
+                settings=self._settings,
+                tenant_id=tenant_id,
+                require_exists=True,
+            )
             file_format = _resolve_file_format(target, path)
-            _ensure_readable(path, file_format)
+            _ensure_readable(path, file_format, max_file_bytes=self.max_file_bytes)
         except MetadataExplorerError as exc:
             latency_ms = (time.perf_counter() - started) * 1000.0
             return ConnectionTestResponse(

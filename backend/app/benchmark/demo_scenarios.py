@@ -81,7 +81,6 @@ from app.worker.tasks import (
     ExecutionStore,
     SqlAlchemyExecutionStore,
     WorkerContext,
-    issue_rollback_capability,
     outbox_relay_workflow,
     rollback_execution_workflow,
 )
@@ -1224,6 +1223,8 @@ async def seed_demo_environment(
         connection_factory=connection_factory or _demo_connection_factory(),
         client=resolved_client,
         batch_size=batch_size,
+        control_redis=redis,
+        replay_guard=tool_broker.replay_guard,
     )
     return DemoEnvironment(
         tenant_id=resolved_tenant,
@@ -1378,19 +1379,24 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
     aborted_status = ExecutionStatusEnum(_status_value(run))
 
     preparation = await env.store.get_preparation(run.preparation_id)
-    token, claims = await issue_rollback_capability(
-        broker=env.tool_broker,
-        redis=env.redis,
-        store=env.store,
-        run=run,
-        version=artifacts.version,
-        preparation=preparation,
-        operator_id=env.users["operator"].user_id,
+    prep_scope = dict(getattr(preparation, "resource_scope_json", {}) or {})
+    token_str, _jti = await env.tool_broker.issue_rollback_capability(
+        env.store,
+        preparation_id=run.preparation_id,
+        execution_run_id=run_id,
+        operator_context=env.users["operator"],
+        artifact_sha256=str(artifacts.version.version_sha256),
+        scope={
+            "target_table": prep_scope.get("target_table") or artifacts.plan.target_table,
+            "shadow_table": prep_scope.get("shadow_table") or artifacts.plan.shadow_table,
+            "error_table": prep_scope.get("error_table") or artifacts.plan.error_table,
+            "execution_run_id": str(run_id),
+        },
     )
     rollback_outcome = await rollback_execution_workflow(
         run_id,
         env.users["operator"].user_id,
-        token,
+        token_str,
         context=env.worker_context,
     )
     rolled_back = await env.store.get_execution_run(run_id)
