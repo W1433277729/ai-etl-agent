@@ -34,7 +34,7 @@ from typing import Any, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto_canonical import compute_sha256_hex
@@ -53,6 +53,7 @@ from app.models.enums import (
     RoleEnum,
     SensitivityLevelEnum,
 )
+from app.models.execution import ExecutionRun
 from app.models.harness import (
     ApprovalSlot,
     CapabilityToken,
@@ -94,6 +95,13 @@ SLOT_REQUIRED_ROLE: Mapping[ApprovalSlotTypeEnum, RoleEnum] = {
 }
 
 _PUBLIC_SCOPE_KEYS = ("source_tables", "target_table", "shadow_table", "error_table")
+_ACTIVE_PREPARATION_STATUSES: frozenset[PreparationStatusEnum] = frozenset(
+    {
+        PreparationStatusEnum.FROZEN_PENDING_APPROVAL,
+        PreparationStatusEnum.PARTIALLY_APPROVED,
+        PreparationStatusEnum.FULLY_APPROVED,
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -136,11 +144,13 @@ def build_preparation_fingerprint_payload(
     environment: EnvironmentEnum | str,
     data_sensitivity_level: SensitivityLevelEnum | str,
     resource_scope: Mapping[str, Any],
+    budget_quota: Mapping[str, Any] | None = None,
     rollback_plan: Mapping[str, Any],
     secret_refs: Sequence[str],
 ) -> dict[str, Any]:
     """构造 1.3.2 节准备单指纹载荷（字段名与顺序无关，Canonical JSON 排序）。"""
     return {
+        "budget_quota": dict(budget_quota or {}),
         "data_sensitivity_level": _enum_value(data_sensitivity_level),
         "environment": _enum_value(environment),
         "maker_id": str(maker_id),
@@ -162,6 +172,7 @@ def compute_preparation_fingerprint(
     environment: EnvironmentEnum | str,
     data_sensitivity_level: SensitivityLevelEnum | str,
     resource_scope: Mapping[str, Any],
+    budget_quota: Mapping[str, Any] | None = None,
     rollback_plan: Mapping[str, Any],
     secret_refs: Sequence[str],
 ) -> str:
@@ -175,6 +186,7 @@ def compute_preparation_fingerprint(
             environment=environment,
             data_sensitivity_level=data_sensitivity_level,
             resource_scope=resource_scope,
+            budget_quota=budget_quota,
             rollback_plan=rollback_plan,
             secret_refs=secret_refs,
         )
@@ -430,7 +442,14 @@ class SqlAlchemyHarnessStore:
 
     # ------------------------------------------------------------ preparation
     async def find_preparation_by_fingerprint(self, fingerprint: str) -> Any | None:
-        stmt = select(Preparation).where(Preparation.preparation_fingerprint == fingerprint)
+        stmt = (
+            select(Preparation)
+            .where(
+                Preparation.preparation_fingerprint == fingerprint,
+                Preparation.status.in_(_ACTIVE_PREPARATION_STATUSES),
+            )
+            .limit(1)
+        )
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     async def add_preparation(self, preparation: Any) -> Any:
@@ -537,6 +556,17 @@ class SqlAlchemyHarnessStore:
         return int(result.rowcount or 0)
 
     # -------------------------------------------------------------- execution
+    async def get_execution_run(
+        self,
+        run_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Any | None:
+        stmt = select(ExecutionRun).where(ExecutionRun.id == run_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     async def add_execution_run(self, run: Any) -> Any:
         self._session.add(run)
         await self._session.flush()
@@ -575,6 +605,16 @@ class SqlAlchemyHarnessStore:
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
     # ---------------------------------------------------------------- ledger
+    async def acquire_tenant_ledger_lock(self, tenant_id: uuid.UUID) -> None:
+        """在 PostgreSQL 事务内获取租户级咨询锁，串行化账本追加（SQLite 安全跳过）。"""
+        bind = self._session.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else ""
+        if dialect_name == "postgresql":
+            await self._session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:tenant_id))"),
+                {"tenant_id": str(tenant_id)},
+            )
+
     async def latest_ledger_entry(
         self,
         tenant_id: uuid.UUID,
@@ -745,6 +785,11 @@ class PreparationService:
         if pipeline is None or _as_uuid(_attr(pipeline, "tenant_id")) != user.tenant_id:
             # 跨租户一律 404，避免存在性探测。
             raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_VERSION_NOT_FOUND")
+        if user.project_id is not None and _attr(pipeline, "project_id", None) not in (
+            None,
+            user.project_id,
+        ):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PIPELINE_VERSION_NOT_FOUND")
 
         source_ds = await db.get_datasource(_as_uuid(_attr(pipeline, "source_ds_id")))
         target_ds = await db.get_datasource(_as_uuid(_attr(pipeline, "target_ds_id")))
@@ -763,7 +808,13 @@ class PreparationService:
             datasources=(source_ds, target_ds),
         )
 
-        decision = self.pdp.evaluate(version, source_ds, target_ds, profiles)
+        decision = self.pdp.evaluate(
+            version,
+            source_ds,
+            target_ds,
+            profiles,
+            expected_tenant_id=user.tenant_id,
+        )
         if decision.blocked:
             raise PdpBlockedError(decision.rationale)
 
@@ -782,13 +833,16 @@ class PreparationService:
             environment=decision.environment,
             data_sensitivity_level=decision.data_sensitivity_level,
             resource_scope=resource_scope,
+            budget_quota=budget_quota,
             rollback_plan=rollback_plan,
             secret_refs=secret_refs,
         )
 
         existing = await db.find_preparation_by_fingerprint(fingerprint)
         if existing is not None:
-            raise _http_error(status.HTTP_409_CONFLICT, "PREPARATION_ALREADY_FROZEN")
+            existing_status = PreparationStatusEnum(_enum_value(_attr(existing, "status")))
+            if existing_status in _ACTIVE_PREPARATION_STATUSES:
+                raise _http_error(status.HTTP_409_CONFLICT, "PREPARATION_ALREADY_FROZEN")
 
         now = datetime.now(UTC)
         preparation_id = uuid.uuid4()

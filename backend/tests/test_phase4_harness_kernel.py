@@ -1324,6 +1324,7 @@ async def test_pdp_and_prepare_freeze(harness_env: SimpleNamespace) -> None:
     # 2) 按 1.3.2 公式独立复算 preparation_fingerprint
     # ------------------------------------------------------------------
     payload = {
+        "budget_quota": view.budget_quota,
         "data_sensitivity_level": "L3_CONFIDENTIAL",
         "environment": "PROD",
         "maker_id": str(maker.user_id),
@@ -1343,6 +1344,7 @@ async def test_pdp_and_prepare_freeze(harness_env: SimpleNamespace) -> None:
         environment=EnvironmentEnum.PROD,
         data_sensitivity_level=SensitivityLevelEnum.L3_CONFIDENTIAL,
         resource_scope=view.resource_scope,
+        budget_quota=view.budget_quota,
         rollback_plan=view.rollback_plan,
         secret_refs=view.secret_refs,
     )

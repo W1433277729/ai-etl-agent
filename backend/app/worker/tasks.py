@@ -75,6 +75,7 @@ from app.harness.capability_issuer import (
 from app.harness.evidence_ledger import EvidenceLedgerService
 from app.harness.outbox_service import (
     DISPATCH_SEATUNNEL_JOB,
+    OutboxDispatcher,
     OutboxRelayReport,
     OutboxService,
 )
@@ -104,6 +105,7 @@ from app.supervision.rca_specialist import (
     DEFAULT_RCA_TIMEOUT_SECONDS,
     RcaDiagnosisSpecialist,
     mark_rca_failed,
+    redact_sensitive_text,
 )
 from app.supervision.root_cause_diagnoser import RootCauseDiagnoser, RootCauseDiagnosis
 from app.worker.atomic_swap import AtomicSwapExecutor, AtomicSwapReport, ManagedRollbackReport
@@ -112,6 +114,7 @@ from app.worker.seatunnel_client import (
     BatchMetricsSnapshot,
     ExecutionMode,
     JobExecutionStatus,
+    SeaTunnelJobCanceledError,
     SeaTunnelZetaClient,
     StreamingSqlConnection,
     materialize_hocon_secrets,
@@ -423,9 +426,9 @@ def _aware(value: Any, fallback: datetime | None = None) -> datetime:
 
 
 def _sanitize_error(exc: BaseException) -> str:
-    """把引擎异常转为可落库文本：擦除已登记明文与 ``password=`` 形态凭据。"""
+    """把引擎异常转为可落库文本：复用 ``rca_specialist.redact_sensitive_text`` 擦除全部凭据形态。"""
     raw = f"{type(exc).__name__}: {exc}"
-    redacted = SECRET_REDACTION.redact(raw)
+    redacted = redact_sensitive_text(SECRET_REDACTION.redact(raw))
     redacted = _ENGINE_SECRET_PATTERN.sub(lambda m: f"{m.group(1)}=***", redacted)
     return redacted[:2000]
 
@@ -530,10 +533,11 @@ async def outbox_relay_workflow(
     *,
     limit: int = 50,
     now: datetime | None = None,
+    dispatcher: OutboxDispatcher | None = None,
 ) -> OutboxRelayReport:
-    """把 ``PENDING`` 的 Outbox 事件真实投递给数据面执行工作流。"""
+    """把 ``PENDING`` 的 Outbox 事件投递给 Celery 数据面队列（测试可注入 ``dispatcher``）。"""
 
-    async def dispatcher(event: Any) -> None:
+    async def _default_celery_dispatcher(event: Any) -> None:
         event_type = _enum_value(_attr(event, "event_type"))
         if event_type != DISPATCH_SEATUNNEL_JOB:
             raise ExecutionWorkflowError(
@@ -548,13 +552,26 @@ async def outbox_relay_workflow(
                 "OUTBOX_PAYLOAD_INVALID",
                 "Outbox 事件缺少 run_id / capability_token_str",
             )
-        await execute_pipeline_workflow(
-            uuid.UUID(run_id_raw),
-            token_str,
-            context=context,
+        from app.worker.celery_app import celery_app
+
+        if celery_app is None:
+            raise ExecutionWorkflowError(
+                "CELERY_UNAVAILABLE",
+                "Celery 不可用，禁止降级为控制面内联执行数据面",
+            )
+        celery_app.send_task(
+            "app.worker.tasks.execute_pipeline_task",
+            args=[run_id_raw, token_str],
+            queue="etl_agent_data_plane",
         )
 
-    return await OutboxService().relay_once(context.store, dispatcher, limit=limit, now=now)
+    resolved_dispatcher = dispatcher or _default_celery_dispatcher
+    return await OutboxService(ledger=context.ledger).relay_once(
+        context.store,
+        resolved_dispatcher,
+        limit=limit,
+        now=now,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -672,30 +689,60 @@ async def execute_pipeline_workflow(
     _append_run_log(run, "Worker 已认领执行单，正在验签并物化凭据")
     await store.commit()
 
-    # ------------------------------- 2) 内存物化凭据（绝不打日志/落盘）
-    secrets = await _materialize_secrets(context, tenant_id, (source_ds, target_ds))
-    try:
-        materialized_hocon = materialize_hocon_secrets(
-            str(_attr(version, "hocon_content") or ""),
-            secrets,
-        )
-    finally:
-        # 物化文本只在本函数栈内可见；凭据字典立即从局部作用域擦除引用。
-        secrets = {}
-
-    mode = await context.client.detect_mode()
     source_connection: StreamingSqlConnection | None = None
-    target_connection = context.connection_factory(target_ds)
+    target_connection: StreamingSqlConnection | None = None
     close_source = False
     try:
-        if mode is ExecutionMode.EMBEDDED:
-            source_connection = context.connection_factory(source_ds)
-            close_source = True
+        # ------------------------------- 2) 内存物化凭据（绝不打日志/落盘）
+        secrets = await _materialize_secrets(context, tenant_id, (source_ds, target_ds))
+        source_password = secrets.get("SECRET_SOURCE_PASSWORD")
+        target_password = secrets.get("SECRET_TARGET_PASSWORD")
+        try:
+            materialized_hocon = materialize_hocon_secrets(
+                str(_attr(version, "hocon_content") or ""),
+                secrets,
+            )
+        finally:
+            # 物化文本只在本函数栈内可见；凭据字典立即从局部作用域擦除引用。
+            secrets = {}
 
+        mode = await context.client.detect_mode()
+        target_connection = _open_datasource_connection(
+            context.connection_factory,
+            target_ds,
+            password=target_password,
+        )
+        if mode is ExecutionMode.EMBEDDED:
+            source_connection = _open_datasource_connection(
+                context.connection_factory,
+                source_ds,
+                password=source_password,
+            )
+            close_source = True
+        source_password = None
+        target_password = None
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 —— STARTING 之后任何异常统一落 FAILED_ENGINE 并记账
+        return await _finalize_engine_failure(
+            context,
+            run=run,
+            quality=quality,
+            supervision=supervision,
+            target_connection=target_connection,
+            plan=plan,
+            error=_sanitize_error(exc),
+            operator_id=operator_id,
+            artifact_sha256=artifact_sha256,
+        )
+
+    try:
         supervisor = RuntimeSupervisor(supervision, job_canceller=context.client)
         batch_metrics: list[BatchMetricsSnapshot] = []
 
         async def on_metrics(snapshot: BatchMetricsSnapshot) -> None:
+            if await _check_aborted(context, run_id):
+                raise SeaTunnelJobCanceledError("运行已被人工紧急中断")
             await _wait_if_paused(context, run, run_id)
             batch_metrics.append(snapshot)
             _apply_metrics(run, snapshot)
@@ -762,6 +809,34 @@ async def execute_pipeline_workflow(
                 operator_id=operator_id,
                 artifact_sha256=artifact_sha256,
             )
+        except SeaTunnelJobCanceledError as exc:
+            if await _check_aborted(context, run_id):
+                latest = await store.get_execution_run(run_id, for_update=True)
+                target_run = latest or run
+                return _outcome(
+                    run_id=run_id,
+                    run=target_run,
+                    metrics=None,
+                    mode=mode.value,
+                    quality_report_written=bool(
+                        await store.get_quality_report(run_id) is not None
+                    ),
+                    swap_executed=False,
+                    ledger_hash=None,
+                    engine_job_id=_attr(target_run, "engine_job_id"),
+                    error="MANUAL_ABORT_BY_OPERATOR",
+                )
+            return await _finalize_engine_failure(
+                context,
+                run=run,
+                quality=quality,
+                supervision=supervision,
+                target_connection=target_connection,
+                plan=plan,
+                error=_sanitize_error(exc),
+                operator_id=operator_id,
+                artifact_sha256=artifact_sha256,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 —— 引擎侧异常统一落 FAILED_ENGINE
@@ -791,6 +866,24 @@ async def execute_pipeline_workflow(
                 ),
                 operator_id=operator_id,
                 artifact_sha256=artifact_sha256,
+            )
+
+        # T4-03：进入 VERIFYING_QUALITY 前加行锁重查 status 与控制键
+        if await _check_aborted(context, run_id):
+            latest = await store.get_execution_run(run_id, for_update=True)
+            target_run = latest or run
+            return _outcome(
+                run_id=run_id,
+                run=target_run,
+                metrics=result.metrics,
+                mode=result.mode.value,
+                quality_report_written=bool(
+                    await store.get_quality_report(run_id) is not None
+                ),
+                swap_executed=False,
+                ledger_hash=None,
+                engine_job_id=result.job_id,
+                error="MANUAL_ABORT_BY_OPERATOR",
             )
 
         run.engine_job_id = result.job_id
@@ -841,48 +934,112 @@ async def execute_pipeline_workflow(
             quality=quality,
             supervision=supervision,
         )
+        should_swap = _enum_value(getattr(plan, "write_mode", "SHADOW_ATOMIC_SWAP")) == (
+            "SHADOW_ATOMIC_SWAP"
+        )
         report = _build_quality_report(
             run_id=run_id,
             metrics=result.metrics,
-            swap_executed=True,
+            swap_executed=should_swap,
             distribution=error_distribution,
             samples=error_samples,
         )
         await store.add_quality_report(report)
 
-        # ------------------------------------ 5) SWAPPING_ATOMIC
+        # ------------------------------------ 5) SWAPPING_ATOMIC (仅 SHADOW_ATOMIC_SWAP)
         if result.status is not JobExecutionStatus.FINISHED:
             raise ExecutionWorkflowError(
                 "EXECUTION_JOB_NOT_FINISHED",
                 f"作业终态非 FINISHED（{result.status.value}），禁止原子 Swap",
             )
-        run.status = ExecutionStatusEnum.SWAPPING_ATOMIC
-        run.updated_at = datetime.now(UTC)
-        await store.commit()
-
-        executor = AtomicSwapExecutor(target_connection)
-        try:
-            swap_report: AtomicSwapReport = await executor.execute_atomic_swap(
-                plan.target_table,
-                plan.shadow_table,
-            )
-        except Exception as exc:  # noqa: BLE001 —— 原子切换失败必须落 FAILED_ENGINE
+        # T4-03：进入 SWAPPING_ATOMIC 前加行锁重查 status 与控制键，已中断严禁 Swap
+        if await _check_aborted(context, run_id):
             report.swap_executed = False
-            return await _finalize_engine_failure(
-                context,
-                run=run,
-                quality=quality,
-                supervision=supervision,
-                target_connection=target_connection,
-                plan=plan,
-                error=_sanitize_error(exc),
-                operator_id=operator_id,
-                artifact_sha256=artifact_sha256,
+            await store.commit()
+            latest = await store.get_execution_run(run_id, for_update=True)
+            target_run = latest or run
+            return _outcome(
+                run_id=run_id,
+                run=target_run,
+                metrics=result.metrics,
+                mode=result.mode.value,
+                quality_report_written=True,
+                swap_executed=False,
+                ledger_hash=None,
+                engine_job_id=result.job_id,
+                error="MANUAL_ABORT_BY_OPERATOR",
             )
 
+        if should_swap:
+            run.status = ExecutionStatusEnum.SWAPPING_ATOMIC
+            run.updated_at = datetime.now(UTC)
+            await store.commit()
+
+            executor = AtomicSwapExecutor(target_connection)
+            try:
+                swap_report: AtomicSwapReport = await executor.execute_atomic_swap(
+                    plan.target_table,
+                    plan.shadow_table,
+                )
+            except Exception as exc:  # noqa: BLE001 —— 原子切换失败必须落 FAILED_ENGINE
+                report.swap_executed = False
+                return await _finalize_engine_failure(
+                    context,
+                    run=run,
+                    quality=quality,
+                    supervision=supervision,
+                    target_connection=target_connection,
+                    plan=plan,
+                    error=_sanitize_error(exc),
+                    operator_id=operator_id,
+                    artifact_sha256=artifact_sha256,
+                )
+
+            run.status = ExecutionStatusEnum.SUCCEEDED
+            run.finished_at = datetime.now(UTC)
+            run.updated_at = run.finished_at
+            ledger_entry = await _append_ledger(
+                context,
+                tenant_id=tenant_id,
+                actor_id=operator_id,
+                event_type=ATOMIC_SWAP_PUBLISHED,
+                artifact_hash=artifact_sha256,
+                payload={
+                    "execution_run_id": str(run_id),
+                    "engine_job_id": result.job_id,
+                    "execution_mode": result.mode.value,
+                    "target_table": plan.target_table,
+                    "shadow_table": plan.shadow_table,
+                    "error_table": plan.error_table,
+                    "published_rows": swap_report.published_rows,
+                    "replaced_rows": swap_report.replaced_rows,
+                    "post_swap_target_rows": swap_report.post_swap_target_rows,
+                    "swap_strategy": swap_report.strategy.value,
+                    "duration_ms": round(swap_report.duration_ms, 3),
+                    "total_read_rows": result.metrics.read_rows,
+                    "valid_write_rows": result.metrics.valid_write_rows,
+                    "error_redirect_rows": result.metrics.error_redirect_rows,
+                    "rejection_rate": result.metrics.rejection_rate,
+                    "swap_executed": True,
+                },
+            )
+            await store.commit()
+            return _outcome(
+                run_id=run_id,
+                run=run,
+                metrics=result.metrics,
+                mode=result.mode.value,
+                quality_report_written=True,
+                swap_executed=True,
+                ledger_hash=ledger_entry,
+                engine_job_id=result.job_id,
+            )
+
+        # T4-06：APPEND 等非 SHADOW_ATOMIC_SWAP 模式不触发原子 Swap
         run.status = ExecutionStatusEnum.SUCCEEDED
         run.finished_at = datetime.now(UTC)
         run.updated_at = run.finished_at
+        _append_run_log(run, f"写入模式为 {plan.write_mode}，跳过原子 Swap 并直接完成")
         ledger_entry = await _append_ledger(
             context,
             tenant_id=tenant_id,
@@ -896,16 +1053,12 @@ async def execute_pipeline_workflow(
                 "target_table": plan.target_table,
                 "shadow_table": plan.shadow_table,
                 "error_table": plan.error_table,
-                "published_rows": swap_report.published_rows,
-                "replaced_rows": swap_report.replaced_rows,
-                "post_swap_target_rows": swap_report.post_swap_target_rows,
-                "swap_strategy": swap_report.strategy.value,
-                "duration_ms": round(swap_report.duration_ms, 3),
+                "write_mode": _enum_value(plan.write_mode),
                 "total_read_rows": result.metrics.read_rows,
                 "valid_write_rows": result.metrics.valid_write_rows,
                 "error_redirect_rows": result.metrics.error_redirect_rows,
                 "rejection_rate": result.metrics.rejection_rate,
-                "swap_executed": True,
+                "swap_executed": False,
             },
         )
         await store.commit()
@@ -915,14 +1068,15 @@ async def execute_pipeline_workflow(
             metrics=result.metrics,
             mode=result.mode.value,
             quality_report_written=True,
-            swap_executed=True,
+            swap_executed=False,
             ledger_hash=ledger_entry,
             engine_job_id=result.job_id,
         )
     finally:
         if close_source and source_connection is not None:
             await source_connection.close()
-        await target_connection.close()
+        if target_connection is not None:
+            await target_connection.close()
 
 
 async def _finalize_hard_abort(
@@ -1022,7 +1176,7 @@ async def _finalize_engine_failure(
     plan: EtlPlan,
     quality: QualityContract,
     supervision: RuntimeSupervisionContract,
-    target_connection: StreamingSqlConnection,
+    target_connection: StreamingSqlConnection | None,
     error: str,
     operator_id: uuid.UUID,
     artifact_sha256: str,
@@ -1033,14 +1187,18 @@ async def _finalize_engine_failure(
     run.finished_at = datetime.now(UTC)
     run.updated_at = run.finished_at
 
-    diagnosis = await _diagnose(
-        target_connection=target_connection,
-        plan=plan,
-        quality=quality,
-        supervision=supervision,
-        signal=None,
-        metrics=None,
-        engine_error=error,
+    diagnosis = (
+        await _diagnose(
+            target_connection=target_connection,
+            plan=plan,
+            quality=quality,
+            supervision=supervision,
+            signal=None,
+            metrics=None,
+            engine_error=error,
+        )
+        if target_connection is not None
+        else None
     )
     should_enrich = diagnosis is not None and _has_rca_diagnosis_model()
     if should_enrich and diagnosis is not None:
@@ -1163,15 +1321,30 @@ async def rollback_execution_workflow(
     run.updated_at = datetime.now(UTC)
     await store.commit()
 
-    target_connection = context.connection_factory(target_ds)
+    target_connection: StreamingSqlConnection | None = None
     try:
+        target_connection = _open_datasource_connection(
+            context.connection_factory,
+            target_ds,
+        )
         executor = AtomicSwapExecutor(target_connection)
         rollback_report: ManagedRollbackReport = await executor.execute_managed_rollback(
             plan.target_table,
             plan.shadow_table,
         )
+    except Exception as exc:
+        run.status = current
+        run.updated_at = datetime.now(UTC)
+        _append_run_log(
+            run,
+            f"受管回滚执行失败，已回退至 {current.value}：{_sanitize_error(exc)}",
+            "ERROR",
+        )
+        await store.commit()
+        raise
     finally:
-        await target_connection.close()
+        if target_connection is not None:
+            await target_connection.close()
 
     run.status = ExecutionStatusEnum.ROLLED_BACK
     run.finished_at = datetime.now(UTC)
@@ -1252,6 +1425,17 @@ async def abort_execution_workflow(
 
     plan, quality, supervision = _load_contracts(version)
     artifact_sha256 = str(_attr(version, "version_sha256"))
+
+    # T4-03：写入跨进程 Redis 控制键 etl:run:{run_id}:control = "abort" (EX 86400)
+    if context.control_redis is not None:
+        try:
+            await context.control_redis.set(f"etl:run:{run_id}:control", "abort", ex=86400)
+        except Exception as exc:  # noqa: BLE001 —— 控制旁路失败不得阻止状态落库
+            logger.warning(
+                "manual_abort_redis_control_failed run_id=%s error=%s",
+                run_id,
+                type(exc).__name__,
+            )
 
     engine_job_id = _attr(run, "engine_job_id")
     cancel_issued = False
@@ -1663,6 +1847,32 @@ def _append_run_log(run: Any, message: str, level: str = "INFO") -> None:
     run.log_tail = logs[-200:]
 
 
+async def _check_aborted(
+    context: WorkerContext,
+    run_id: uuid.UUID,
+) -> bool:
+    """检查跨进程 Redis 控制键 ``etl:run:{run_id}:control`` 及数据库 ``run.status``。"""
+    redis = context.control_redis
+    if redis is not None:
+        try:
+            control = await redis.get(f"etl:run:{run_id}:control")
+        except Exception:  # noqa: BLE001 - 控制旁路失败不得中断状态检查
+            control = None
+        if isinstance(control, bytes):
+            control = control.decode("utf-8", errors="ignore")
+        if str(control or "").lower() == "abort":
+            return True
+
+    latest_run = await context.store.get_execution_run(run_id, for_update=True)
+    if (
+        latest_run is not None
+        and _enum_value(_attr(latest_run, "status"))
+        == ExecutionStatusEnum.ABORTED_BY_SUPERVISOR.value
+    ):
+        return True
+    return False
+
+
 async def _wait_if_paused(
     context: WorkerContext,
     run: Any,
@@ -1912,9 +2122,27 @@ async def _append_metrics_series(
         logger.warning("redis_metrics_series_append_failed error=%s", type(exc).__name__)
 
 
+def _open_datasource_connection(
+    connection_factory: Callable[..., StreamingSqlConnection],
+    datasource: Any,
+    *,
+    password: str | None = None,
+) -> StreamingSqlConnection:
+    """调用 ``connection_factory``，兼容仅接受单参数的测试工厂与支持内存 ``password`` 的生产工厂。"""
+    try:
+        params = inspect.signature(connection_factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "password" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return connection_factory(datasource, password=password)
+    return connection_factory(datasource)
+
+
 def build_datasource_connection_factory(
     settings: Settings,
-) -> Callable[[Any], StreamingSqlConnection]:
+) -> Callable[..., StreamingSqlConnection]:
     """按数据源类型构造真实的数据面连接（嵌入式回退模式使用）。
 
     - ``POSTGRESQL`` / ``DORIS``：使用 ``extra_params['dsn']`` 或目标端控制台 DSN；
@@ -1922,7 +2150,7 @@ def build_datasource_connection_factory(
     - 其它（MySQL 等）：嵌入式 Runner 不支持 JDBC-over-MySQL，必须走 Zeta REST。
     """
 
-    def factory(datasource: Any) -> StreamingSqlConnection:
+    def factory(datasource: Any, *, password: str | None = None) -> StreamingSqlConnection:
         extra = dict(_attr(datasource, "extra_params", {}) or {})
         sqlite_path = extra.get("sqlite_path")
         if isinstance(sqlite_path, str) and sqlite_path.strip():
@@ -1935,7 +2163,9 @@ def build_datasource_connection_factory(
             DataSourceTypeEnum.POSTGRESQL.value,
             DataSourceTypeEnum.DORIS.value,
         }:
-            return resolve_connection(_postgres_dsn_from_settings(datasource, settings))
+            return resolve_connection(
+                _postgres_dsn_from_settings(datasource, settings, password=password)
+            )
         raise ExecutionWorkflowError(
             "EMBEDDED_DATASOURCE_UNSUPPORTED",
             f"嵌入式 Runner 不支持 {ds_type} 数据源：请启动 SeaTunnel Zeta 容器",
@@ -1944,13 +2174,17 @@ def build_datasource_connection_factory(
     return factory
 
 
-def _postgres_dsn_from_settings(datasource: Any, settings: Settings) -> str:
-    """由数据源元数据拼装 PostgreSQL DSN；口令由 SecretProvider 单独物化。"""
+def _postgres_dsn_from_settings(
+    datasource: Any,
+    settings: Settings,
+    *,
+    password: str | None = None,
+) -> str:
+    """由数据源元数据拼装 PostgreSQL DSN；口令仅消费 ``_materialize_secrets`` 内存值（禁用 extra_params 明文旁路）。"""
     host = str(_attr(datasource, "host", "") or "localhost")
     port = int(_attr(datasource, "port", 0) or 5432)
     database = str(_attr(datasource, "database_name", "") or "postgres")
     username = str(_attr(datasource, "username", "") or "postgres")
-    password = str(_attr(datasource, "extra_params", {}).get("password") or "")
     target = settings.target_database_url
     if target and f":{port}/" in target and database in target:
         # 与配置中一致的目标端仿真库：直接复用控制面已校验过的 DSN。

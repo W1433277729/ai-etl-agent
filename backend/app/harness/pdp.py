@@ -158,6 +158,8 @@ class PolicyDecisionPoint:
         source_ds: Any,
         target_ds: Any,
         profiles: Sequence[Any] | None = None,
+        *,
+        expected_tenant_id: Any = None,
     ) -> PdpDecision:
         """对冻结制品与数据源上下文做 P0~P3 评级。"""
         profiles = list(profiles or [])
@@ -181,7 +183,14 @@ class PolicyDecisionPoint:
             )
 
         blocked_reasons.extend(self._scan_destructive_sql(pipeline_version, plan_payload))
-        blocked_reasons.extend(self._scan_cross_tenant(pipeline_version, source_ds, target_ds))
+        blocked_reasons.extend(
+            self._scan_cross_tenant(
+                pipeline_version,
+                source_ds,
+                target_ds,
+                expected_tenant_id=expected_tenant_id,
+            )
+        )
 
         if blocked_reasons:
             return PdpDecision(
@@ -364,25 +373,45 @@ class PolicyDecisionPoint:
         pipeline_version: Any,
         source_ds: Any,
         target_ds: Any,
+        *,
+        expected_tenant_id: Any = None,
     ) -> list[str]:
-        """检测数据源是否跨租户。
+        """检测数据源是否跨租户（传入 ``expected_tenant_id`` 时要求源/目标均非空且匹配）。
 
         注意：这里**故意不读取** ``pipeline_version.pipeline`` 关系——在 SQLAlchemy
         异步会话中访问未加载关系会触发隐式 IO（``MissingGreenlet``）；版本所属
         Pipeline 的租户归属由 ``PreparationService.prepare`` 单独校验并返回 404。
         """
+        expected = str(expected_tenant_id) if expected_tenant_id is not None else None
         tenant_ids: dict[str, str] = {}
+        missing_roles: list[str] = []
+        mismatched: list[str] = []
         for role, datasource in (("source", source_ds), ("target", target_ds)):
             tenant_id = _attr(datasource, "tenant_id", None)
-            if tenant_id is not None:
-                tenant_ids.setdefault(str(tenant_id), role)
+            if tenant_id is None or not str(tenant_id).strip():
+                if expected is not None:
+                    missing_roles.append(role)
+                continue
+            tid_str = str(tenant_id)
+            tenant_ids.setdefault(tid_str, role)
+            if expected is not None and tid_str != expected:
+                mismatched.append(f"{role}={tid_str}")
 
-        if len(tenant_ids) <= 1:
-            return []
-        return [
-            "检测到跨租户访问："
-            + "、".join(f"{role}={tenant}" for tenant, role in tenant_ids.items())
-        ]
+        reasons: list[str] = []
+        if missing_roles:
+            reasons.append(
+                f"检测到未绑定租户的数据源（{', '.join(missing_roles)}），拒绝在无租户边界下执行"
+            )
+        if mismatched:
+            reasons.append(
+                f"检测到跨租户数据源访问（操作租户={expected}）：" + "、".join(mismatched)
+            )
+        elif len(tenant_ids) > 1:
+            reasons.append(
+                "检测到跨租户访问："
+                + "、".join(f"{role}={tenant}" for tenant, role in tenant_ids.items())
+            )
+        return reasons
 
 
 POLICY_DECISION_POINT = PolicyDecisionPoint()

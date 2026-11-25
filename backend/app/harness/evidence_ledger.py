@@ -285,6 +285,10 @@ class EvidenceLedgerService:
         tenant_uuid = _as_uuid(tenant_id)
         actor_uuid = _as_uuid(actor_id)
 
+        acquire_lock = getattr(db, "acquire_tenant_ledger_lock", None)
+        if callable(acquire_lock):
+            await acquire_lock(tenant_uuid)
+
         previous = await db.latest_ledger_entry(tenant_uuid, for_update=True)
         if previous is None:
             seq_no = 1

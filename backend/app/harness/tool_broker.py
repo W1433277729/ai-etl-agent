@@ -62,9 +62,14 @@ from app.harness.outbox_service import (
     OUTBOX_AGGREGATE_EXECUTION_RUN,
     OutboxService,
 )
+from app.harness.pdp import POLICY_DECISION_POINT, PdpBlockedError
 from app.harness.preparation_service import (
     HarnessStore,
+    PreparationService,
     compute_preparation_fingerprint,
+    derive_budget_quota,
+    derive_resource_scope,
+    derive_rollback_plan,
     public_resource_scope,
 )
 from app.models.enums import (
@@ -385,26 +390,73 @@ class ToolBroker:
             )
             raise VersionArtifactMismatchError("不可变制品 version_sha256 与库内冻结值不一致")
 
+        tenant_uuid = _as_uuid(_attr(preparation, "tenant_id"))
         stored_scope = _attr(preparation, "resource_scope_json", {}) or {}
         if not isinstance(stored_scope, Mapping):
             stored_scope = {}
-        environment_value = stored_scope.get("_environment") or _enum_value(
+        stored_env = stored_scope.get("_environment") or _enum_value(
             _attr(target_ds, "environment", None)
         )
-        secret_refs = stored_scope.get("_secret_refs") or []
-        recomputed_fingerprint = compute_preparation_fingerprint(
-            tenant_id=_as_uuid(_attr(preparation, "tenant_id")),
+        stored_secret_refs = stored_scope.get("_secret_refs") or []
+        stored_fields_fingerprint = compute_preparation_fingerprint(
+            tenant_id=tenant_uuid,
             maker_id=_as_uuid(_attr(preparation, "maker_id")),
             pipeline_version_sha256=stored_sha256,
             pdp_risk_level=_enum_value(_attr(preparation, "pdp_risk_level")),
-            environment=str(environment_value),
+            environment=str(stored_env),
             data_sensitivity_level=_enum_value(_attr(preparation, "data_sensitivity_level")),
             resource_scope=public_resource_scope(stored_scope),
+            budget_quota=dict(_attr(preparation, "budget_quota_json", {}) or {}),
             rollback_plan=dict(_attr(preparation, "rollback_plan_json", {}) or {}),
-            secret_refs=[str(ref) for ref in secret_refs],
+            secret_refs=[str(ref) for ref in stored_secret_refs],
+        )
+
+        # T3-02：基于实时查询的 source_ds / target_ds / SecretReference / MetadataProfile 重新推导，防 TOCTOU
+        profiles = await db.list_metadata_profiles(
+            [
+                _as_uuid(_attr(source_ds, "id")),
+                _as_uuid(_attr(target_ds, "id")),
+            ]
+        )
+        secret_refs = await PreparationService._collect_secret_refs(
+            db,
+            tenant_id=tenant_uuid,
+            datasources=(source_ds, target_ds),
+        )
+        decision = POLICY_DECISION_POINT.evaluate(
+            version,
+            source_ds,
+            target_ds,
+            profiles,
+            expected_tenant_id=tenant_uuid,
+        )
+        if decision.blocked:
+            raise PdpBlockedError(decision.rationale)
+
+        live_resource_scope = derive_resource_scope(plan, source_ds, target_ds)
+        live_rollback_plan = derive_rollback_plan(live_resource_scope, plan)
+        live_budget_quota = derive_budget_quota(
+            version,
+            estimated_impact_rows=decision.estimated_impact_rows,
+        )
+        environment_value = decision.environment.value
+        recomputed_fingerprint = compute_preparation_fingerprint(
+            tenant_id=tenant_uuid,
+            maker_id=_as_uuid(_attr(preparation, "maker_id")),
+            pipeline_version_sha256=stored_sha256,
+            pdp_risk_level=decision.risk_level,
+            environment=decision.environment,
+            data_sensitivity_level=decision.data_sensitivity_level,
+            resource_scope=live_resource_scope,
+            budget_quota=live_budget_quota,
+            rollback_plan=live_rollback_plan,
+            secret_refs=secret_refs,
         )
         stored_fingerprint = str(_attr(preparation, "preparation_fingerprint"))
-        if recomputed_fingerprint != stored_fingerprint:
+        if (
+            stored_fields_fingerprint != stored_fingerprint
+            or recomputed_fingerprint != stored_fingerprint
+        ):
             await self._record_security_event(
                 db,
                 preparation,
@@ -413,11 +465,12 @@ class ToolBroker:
                 {
                     "reason": "preparation_fingerprint 服务端重算与冻结值不一致",
                     "stored_fingerprint": stored_fingerprint,
+                    "stored_fields_fingerprint": stored_fields_fingerprint,
                     "recomputed_fingerprint": recomputed_fingerprint,
                 },
             )
             raise FingerprintMismatchError(
-                "准备单 preparation_fingerprint 重算不一致，疑似冻结事实被篡改"
+                "准备单 preparation_fingerprint 重算不一致，疑似冻结事实被篡改或存在 TOCTOU 漂移"
             )
 
         # ------------------------------------------------ 5) 签发单次令牌

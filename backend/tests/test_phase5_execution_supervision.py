@@ -1296,8 +1296,8 @@ async def test_worker_full_lifecycle_and_rollback(workdir: Path) -> None:
     assert malformed.value.status_code == 403
     assert env.store.execution_runs[run_id].status is ExecutionStatusEnum.QUEUED
 
-    # Outbox Relay：真实投递 PENDING 事件并驱动数据面执行
-    relay_report = await outbox_relay_workflow(context)
+    # Outbox Relay：真实投递 PENDING 事件并驱动数据面执行（测试注入内联 dispatcher）
+    relay_report = await outbox_relay_workflow(context, dispatcher=_inline_dispatcher(context))
     assert relay_report.scanned == 1
     assert relay_report.dispatched == 1
     assert relay_report.failed == 0
@@ -1371,7 +1371,7 @@ async def test_worker_full_lifecycle_and_rollback(workdir: Path) -> None:
     assert env.target_secret not in joined_payloads
 
     # 重复投递 / 重复执行都必须被幂等守卫阻断
-    assert (await outbox_relay_workflow(context)).scanned == 0
+    assert (await outbox_relay_workflow(context, dispatcher=_inline_dispatcher(context))).scanned == 0
     with pytest.raises(ExecutionWorkflowError) as not_queued:
         await execute_pipeline_workflow(run_id, _issued_pipeline_token(env), context=context)
     assert not_queued.value.code == "EXECUTION_NOT_QUEUED"
@@ -1421,7 +1421,7 @@ async def test_worker_full_lifecycle_and_rollback(workdir: Path) -> None:
     )
     log_commit = await prepare_approve_commit(log_env)
     log_run_id = log_commit.execution_run_id
-    log_relay = await outbox_relay_workflow(log_context)
+    log_relay = await outbox_relay_workflow(log_context, dispatcher=_inline_dispatcher(log_context))
     assert log_relay.dispatched == 1
 
     log_run = log_env.store.execution_runs[log_run_id]
@@ -1648,6 +1648,18 @@ def _build_executions_client(
     return TestClient(application), switcher
 
 
+def _inline_dispatcher(context: WorkerContext):
+    async def _dispatch(event: Any) -> None:
+        payload = dict(event.payload_json or {})
+        await execute_pipeline_workflow(
+            uuid.UUID(str(payload["run_id"])),
+            str(payload["capability_token_str"]),
+            context=context,
+        )
+
+    return _dispatch
+
+
 async def _run_wide_pipeline(workdir: Path) -> tuple[Any, Any]:
     wide_source = workdir / "api_wide_source.db"
     wide_target = workdir / "api_wide_target.db"
@@ -1670,7 +1682,7 @@ async def _run_wide_pipeline(workdir: Path) -> tuple[Any, Any]:
         batch_size=50,
     )
     commit = await prepare_approve_commit(env)
-    await outbox_relay_workflow(context)
+    await outbox_relay_workflow(context, dispatcher=_inline_dispatcher(context))
     return env, context, commit
 
 
@@ -1700,7 +1712,7 @@ async def _run_log_pipeline(
     )
     commit = await prepare_approve_commit(env)
     if relay:
-        await outbox_relay_workflow(context)
+        await outbox_relay_workflow(context, dispatcher=_inline_dispatcher(context))
     return env, context, commit
 
 
