@@ -53,8 +53,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: Celery 应用入口（与 Makefile / 文档保持一致）。
 CELERY_APP = "app.worker.celery_app:celery_app"
 
-#: Worker 订阅的队列：控制面任务 + 数据面执行任务。
-CELERY_QUEUES = "etl_agent,etl_agent_data_plane"
+#: Worker 订阅的队列：控制面任务 + 数据面执行任务 + 异步 AI RCA 诊断任务。
+CELERY_QUEUES = "etl_agent,etl_agent_data_plane,etl_agent_ai"
 
 #: 子进程优雅退出等待秒数；超时后强制 kill。
 SHUTDOWN_TIMEOUT_SECONDS = 8.0
