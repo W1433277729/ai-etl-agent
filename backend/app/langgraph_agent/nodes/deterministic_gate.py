@@ -38,7 +38,7 @@ from typing import Any, Final
 import sqlglot
 from pydantic import BaseModel, ConfigDict, Field
 from pyhocon import ConfigFactory
-from pyhocon.config_tree import ConfigTree
+from pyhocon.config_tree import ConfigSubstitution, ConfigTree, ConfigValues
 from pyhocon.exceptions import ConfigException
 from pyparsing import ParseBaseException
 from sqlglot import exp
@@ -96,6 +96,8 @@ _PLAN_CREDENTIAL_RE = re.compile(
     r"(?i)\b(?:password|passwd|pwd|secret[_-]?key|access[_-]?token|api[_-]?key)\b"
     r"\s*[\"']?\s*[:=]\s*[\"']?(?P<value>[^\s,;}\"'&]+)"
 )
+_CREDENTIAL_KEY_RE = re.compile(r"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)")
+_MANAGED_PLACEHOLDER_RE = re.compile(r"^\$\{(?:SECRET_[A-Z0-9_]+|secret://[^}\s]+)\}$")
 _EXPLICIT_CAST_RE = re.compile(r"(?i)\b(?:try_)?cast\s*\(")
 _DEDUP_FILTER_RE = re.compile(rf"\b{re.escape(DEDUP_ROW_NUMBER_COLUMN)}\b\s*=\s*1\b")
 _SQL_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
@@ -687,14 +689,174 @@ def _check_structure(
     return issues
 
 
+def _normalize_hocon_scalar(value: Any) -> str:
+    """将 pyhocon ConfigTree 叶子值归一化为字符串，保留 ${...} 占位符原文。"""
+    if isinstance(value, ConfigSubstitution):
+        return f"${{{value.variable}}}"
+    if isinstance(value, ConfigValues):
+        return "".join(_normalize_hocon_scalar(token) for token in value.tokens)
+    if value is None:
+        return ""
+    return str(value).strip().strip('"').strip("'").strip()
+
+
+def _is_managed_placeholder(value: str) -> bool:
+    return bool(_MANAGED_PLACEHOLDER_RE.fullmatch(value.strip()))
+
+
+def _scan_config_tree_credentials(
+    node: Any,
+    *,
+    path: str,
+    section: str | None,
+    block_plugin: str | None,
+    block_id: int | None,
+    covered_blocks: set[int],
+    issues: list[GateIssue],
+    seen_locations: set[tuple[str, str]],
+) -> None:
+    """递归遍历 HOCON ConfigTree，拦截所有敏感键的非受管凭据（不区分大小写）。"""
+    if isinstance(node, (ConfigTree, Mapping)):
+        for raw_key, child in node.items():
+            key = str(raw_key).strip().strip('"').strip("'")
+            child_path = f"{path}.{key}" if path else key
+            if isinstance(child, (ConfigTree, Mapping)):
+                next_section = section
+                next_plugin = block_plugin
+                if path == "" and key in _SECTION_ORDER:
+                    next_section = key
+                elif path in {"source", "sink", "transform", "env"} and section is not None:
+                    next_plugin = key
+                _scan_config_tree_credentials(
+                    child,
+                    path=child_path,
+                    section=next_section,
+                    block_plugin=next_plugin,
+                    block_id=block_id,
+                    covered_blocks=covered_blocks,
+                    issues=issues,
+                    seen_locations=seen_locations,
+                )
+                continue
+            if isinstance(child, list):
+                for idx, item in enumerate(child):
+                    item_path = f"{child_path}[{idx}]"
+                    if isinstance(item, (ConfigTree, Mapping, list)):
+                        _scan_config_tree_credentials(
+                            item,
+                            path=item_path,
+                            section=section,
+                            block_plugin=block_plugin,
+                            block_id=block_id,
+                            covered_blocks=covered_blocks,
+                            issues=issues,
+                            seen_locations=seen_locations,
+                        )
+                    elif _CREDENTIAL_KEY_RE.search(key):
+                        normalized = _normalize_hocon_scalar(item)
+                        if not _is_managed_placeholder(normalized):
+                            loc = f"{section}.{block_plugin}" if section and block_plugin else child_path
+                            sig = (GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value, child_path)
+                            if sig not in seen_locations:
+                                seen_locations.add(sig)
+                                issues.append(
+                                    GateIssue(
+                                        code=GateIssueCode.ERR_PLAINTEXT_CREDENTIAL,
+                                        message=(
+                                            f"{loc} 的敏感配置项 {key} 不是受管占位符"
+                                            "（值已隐去，严禁明文凭据进入 HOCON）"
+                                        ),
+                                        severity=GateSeverity.P0_BLOCKED,
+                                        location=loc,
+                                        repairable=False,
+                                    )
+                                )
+                continue
+
+            if not _CREDENTIAL_KEY_RE.search(key):
+                continue
+
+            normalized = _normalize_hocon_scalar(child)
+            loc = f"{section}.{block_plugin}" if section and block_plugin else child_path
+            if key.lower() == "password" and block_id is not None:
+                covered_blocks.add(block_id)
+
+            if key.lower() == "password" and section in {"source", "sink"}:
+                expected = (
+                    SOURCE_CREDENTIAL_PLACEHOLDER
+                    if section == "source"
+                    else TARGET_CREDENTIAL_PLACEHOLDER
+                )
+                wrong = (
+                    TARGET_CREDENTIAL_PLACEHOLDER
+                    if section == "source"
+                    else SOURCE_CREDENTIAL_PLACEHOLDER
+                )
+                if normalized == expected:
+                    continue
+                if normalized == wrong:
+                    sig = (GateIssueCode.ERR_CREDENTIAL_PLACEHOLDER_MISMATCH.value, loc)
+                    if sig not in seen_locations:
+                        seen_locations.add(sig)
+                        issues.append(
+                            GateIssue(
+                                code=GateIssueCode.ERR_CREDENTIAL_PLACEHOLDER_MISMATCH,
+                                message=(
+                                    f"{loc} 使用了错误的凭据占位符"
+                                    "（源/目标凭据不得互换）"
+                                ),
+                                severity=GateSeverity.P0_BLOCKED,
+                                location=loc,
+                                repairable=False,
+                            )
+                        )
+                    continue
+
+            if key.lower() == "password" and section not in {"source", "sink", None}:
+                sig = (GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value, child_path)
+                if sig not in seen_locations:
+                    seen_locations.add(sig)
+                    issues.append(
+                        GateIssue(
+                            code=GateIssueCode.ERR_PLAINTEXT_CREDENTIAL,
+                            message=f"{section} 段落中不允许出现 password 赋值",
+                            severity=GateSeverity.P0_BLOCKED,
+                            location=loc,
+                            repairable=False,
+                        )
+                    )
+                continue
+
+            if not _is_managed_placeholder(normalized):
+                sig = (GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value, child_path)
+                if sig not in seen_locations:
+                    seen_locations.add(sig)
+                    issues.append(
+                        GateIssue(
+                            code=GateIssueCode.ERR_PLAINTEXT_CREDENTIAL,
+                            message=(
+                                f"{loc} 的敏感配置项 {key} 不是受管占位符"
+                                "（值已隐去，严禁明文凭据进入 HOCON）"
+                            ),
+                            severity=GateSeverity.P0_BLOCKED,
+                            location=loc,
+                            repairable=False,
+                        )
+                    )
+
+
 def _check_credentials(
     hocon_text: str,
     blocks: Sequence[HoconPluginBlock],
+    *,
+    parsed_tree: ConfigTree | None = None,
+    block_nodes: Mapping[int, ConfigTree | None] | None = None,
 ) -> list[GateIssue]:
     issues: list[GateIssue] = []
     assignments = list(_PASSWORD_ASSIGNMENT_RE.finditer(hocon_text))
 
     covered: set[int] = set()
+    seen_locations: set[tuple[str, str]] = set()
     for match in assignments:
         block = _block_for_offset(blocks, match.start())
         value = match.group("value").strip().strip('"').strip("'").strip()
@@ -710,6 +872,7 @@ def _check_credentials(
             )
             continue
         covered.add(id(block))
+        loc = f"{block.section}.{block.plugin}"
         if block.section == "source":
             expected = SOURCE_CREDENTIAL_PLACEHOLDER
             wrong = TARGET_CREDENTIAL_PLACEHOLDER
@@ -717,12 +880,13 @@ def _check_credentials(
             expected = TARGET_CREDENTIAL_PLACEHOLDER
             wrong = SOURCE_CREDENTIAL_PLACEHOLDER
         else:
+            seen_locations.add((GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value, f"{loc}.password"))
             issues.append(
                 GateIssue(
                     code=GateIssueCode.ERR_PLAINTEXT_CREDENTIAL,
                     message=f"{block.section} 段落中不允许出现 password 赋值",
                     severity=GateSeverity.P0_BLOCKED,
-                    location=f"{block.section}.{block.plugin}",
+                    location=loc,
                     repairable=False,
                 )
             )
@@ -730,30 +894,59 @@ def _check_credentials(
         if value == expected:
             continue
         if value == wrong:
+            seen_locations.add((GateIssueCode.ERR_CREDENTIAL_PLACEHOLDER_MISMATCH.value, loc))
             issues.append(
                 GateIssue(
                     code=GateIssueCode.ERR_CREDENTIAL_PLACEHOLDER_MISMATCH,
                     message=(
-                        f"{block.section}.{block.plugin} 使用了错误的凭据占位符"
+                        f"{loc} 使用了错误的凭据占位符"
                         "（源/目标凭据不得互换）"
                     ),
                     severity=GateSeverity.P0_BLOCKED,
-                    location=f"{block.section}.{block.plugin}",
+                    location=loc,
                     repairable=False,
                 )
             )
             continue
+        seen_locations.add((GateIssueCode.ERR_PLAINTEXT_CREDENTIAL.value, f"{loc}.password"))
         issues.append(
             GateIssue(
                 code=GateIssueCode.ERR_PLAINTEXT_CREDENTIAL,
                 message=(
-                    f"{block.section}.{block.plugin} 的 password 不是受管占位符"
+                    f"{loc} 的 password 不是受管占位符"
                     "（值已隐去，严禁明文凭据进入 HOCON）"
                 ),
                 severity=GateSeverity.P0_BLOCKED,
-                location=f"{block.section}.{block.plugin}",
+                location=loc,
                 repairable=False,
             )
+        )
+
+    # 递归扫描 ConfigTree（覆盖冒号语法、引号键、同行多属性及所有敏感键名）
+    if block_nodes is not None:
+        for block in blocks:
+            node = block_nodes.get(id(block))
+            if node is not None:
+                _scan_config_tree_credentials(
+                    node,
+                    path=f"{block.section}.{block.plugin}",
+                    section=block.section,
+                    block_plugin=block.plugin,
+                    block_id=id(block),
+                    covered_blocks=covered,
+                    issues=issues,
+                    seen_locations=seen_locations,
+                )
+    if parsed_tree is not None:
+        _scan_config_tree_credentials(
+            parsed_tree,
+            path="",
+            section=None,
+            block_plugin=None,
+            block_id=None,
+            covered_blocks=covered,
+            issues=issues,
+            seen_locations=seen_locations,
         )
 
     for block in blocks:
@@ -885,12 +1078,17 @@ def _check_sql_safety(
     plan: EtlPlan,
     quality: QualityContract,
     transform_queries: Mapping[str, str],
+    source_queries: Mapping[str, str] | None = None,
 ) -> list[GateIssue]:
     issues: list[GateIssue] = []
     fragments = [
+        _SqlFragment(location=f"source.{alias}.query", sql=sql)
+        for alias, sql in (source_queries or {}).items()
+    ]
+    fragments.extend(
         _SqlFragment(location=f"transform.{view}.query", sql=sql)
         for view, sql in transform_queries.items()
-    ]
+    )
     fragments.extend(_collect_sql_fragments(plan, quality))
 
     for fragment in fragments:
@@ -1600,8 +1798,9 @@ class DeterministicStaticGate:
             blocks = ()
         ast_digest = _compute_ast_digest(hocon_text, blocks)
 
+        parsed_tree: ConfigTree | None = None
         try:
-            parse_hocon_template(hocon_text)
+            parsed_tree = parse_hocon_template(hocon_text)
         except _HOCON_PARSE_EXCEPTIONS as exc:
             errors.append(
                 GateIssue(
@@ -1621,7 +1820,14 @@ class DeterministicStaticGate:
                 errors.append(issue)
 
         errors.extend(_check_structure(hocon_text, blocks, etl_plan))
-        errors.extend(_check_credentials(hocon_text, blocks))
+        errors.extend(
+            _check_credentials(
+                hocon_text,
+                blocks,
+                parsed_tree=parsed_tree,
+                block_nodes=nodes,
+            )
+        )
         if _plan_contains_plaintext_credential(etl_plan):
             errors.append(
                 GateIssue(
@@ -1636,7 +1842,9 @@ class DeterministicStaticGate:
         transform_queries = _transform_queries(blocks, nodes)
         source_queries = _source_queries(blocks, nodes)
         errors.extend(_check_view_wiring(blocks, nodes, etl_plan))
-        errors.extend(_check_sql_safety(etl_plan, quality_contract, transform_queries))
+        errors.extend(
+            _check_sql_safety(etl_plan, quality_contract, transform_queries, source_queries)
+        )
         errors.extend(_check_quality_binding(transform_queries, etl_plan, quality_contract))
 
         source_views, target_view, profile_issues = _resolve_profiles(
