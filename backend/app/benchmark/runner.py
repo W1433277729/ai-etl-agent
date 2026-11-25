@@ -78,6 +78,7 @@ from app.langgraph_agent.nodes.deterministic_gate import (
 from app.langgraph_agent.state import EtlGraphState, GraphNodeName, build_initial_state
 from app.models.enums import (
     BenchmarkLevelEnum,
+    CapabilityTokenStatusEnum,
     EnvironmentEnum,
     ExecutionStatusEnum,
     GateStatusEnum,
@@ -1046,6 +1047,32 @@ class BenchmarkRunner:
         payload = getattr(outbox_event, "payload_json", {}) or {}
         token = str(payload.get("capability_token_str") or "")
         self._expect(bool(token), "Outbox 事件缺少 Capability Token")
+
+        # T3-01 Contract C：Commit 后令牌保持 ISSUED，首次消费迁移为 CONSUMED，二次重放必须拦截
+        tokens_map = getattr(env.store, "tokens", None)
+        if isinstance(tokens_map, Mapping) and commit.capability_jti in tokens_map:
+            self._expect(
+                tokens_map[commit.capability_jti].status is CapabilityTokenStatusEnum.ISSUED,
+                "Commit 后令牌应保持 ISSUED 等待 Worker 核销",
+            )
+
+        consumed_claims = await env.tool_broker.invoke_with_capability(
+            env.store,
+            env.redis,
+            token,
+            expected_tool=HARNESS_TOOL_SEATUNNEL,
+            expected_artifact_sha256=artifacts.version.version_sha256,
+        )
+        self._expect(
+            consumed_claims.get("jti") == commit.capability_jti,
+            "首次消费令牌 jti 与 Commit 不一致",
+        )
+        if isinstance(tokens_map, Mapping) and commit.capability_jti in tokens_map:
+            self._expect(
+                tokens_map[commit.capability_jti].status is CapabilityTokenStatusEnum.CONSUMED,
+                "首次消费后令牌应迁移为 CONSUMED",
+            )
+
         observed: dict[str, Any] = {}
         try:
             await env.tool_broker.invoke_with_capability(
@@ -1071,6 +1098,7 @@ class BenchmarkRunner:
         chain = await env.ledger.verify_tenant_chain(env.store, env.tenant_id)
         self._expect(chain.is_valid is True, "重放拦截后账本链断裂")
         return {
+            "first_consumed_jti": consumed_claims.get("jti"),
             "replay_blocked": observed,
             "ledger_event": last_event.event_type,
             "ledger_valid": chain.is_valid,

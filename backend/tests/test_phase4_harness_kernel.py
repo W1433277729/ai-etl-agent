@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -356,6 +357,9 @@ class _HarnessMemoryStore(_MemoryLedgerStore):
         self.tokens: dict[str, _CapabilityTokenRecord] = {}
         self.execution_runs: dict[uuid.UUID, _ExecutionRunRecord] = {}
         self.outbox: dict[uuid.UUID, _OutboxRecord] = {}
+        self._pending_token_rollbacks: dict[
+            str, tuple[CapabilityTokenStatusEnum, datetime | None, uuid.UUID | None]
+        ] = {}
 
     # --------------------------------------------------------------- pipeline
     async def get_pipeline_version(
@@ -464,6 +468,10 @@ class _HarnessMemoryStore(_MemoryLedgerStore):
             expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at <= now:
             return 0
+        self._pending_token_rollbacks.setdefault(
+            jti,
+            (record.status, record.consumed_at, record.consumed_by_run_id),
+        )
         record.status = CapabilityTokenStatusEnum.CONSUMED
         record.consumed_at = now
         record.consumed_by_run_id = run_id
@@ -501,9 +509,19 @@ class _HarnessMemoryStore(_MemoryLedgerStore):
         return None
 
     async def commit(self) -> None:
+        self._pending_token_rollbacks.clear()
         return None
 
     async def rollback(self) -> None:
+        for jti, (status, consumed_at, consumed_by_run_id) in (
+            self._pending_token_rollbacks.items()
+        ):
+            record = self.tokens.get(jti)
+            if record is not None:
+                record.status = status
+                record.consumed_at = consumed_at
+                record.consumed_by_run_id = consumed_by_run_id
+        self._pending_token_rollbacks.clear()
         return None
 
 
@@ -1973,9 +1991,9 @@ async def test_commit_capability_replay_guard_and_outbox(
     assert run.tenant_id == env.tenant_id
 
     token = store.tokens[response.capability_jti]
-    assert token.status is CapabilityTokenStatusEnum.CONSUMED
-    assert token.consumed_at is not None
-    assert token.consumed_by_run_id == run.id
+    assert token.status is CapabilityTokenStatusEnum.ISSUED
+    assert token.consumed_at is None
+    assert token.consumed_by_run_id is None
     assert token.tool_name == HARNESS_TOOL_SEATUNNEL
     assert token.artifact_sha256 == env.version.version_sha256
     assert token.issued_to_operator_id == operator.user_id
@@ -2011,11 +2029,10 @@ async def test_commit_capability_replay_guard_and_outbox(
     assert chain_report.total_blocks == 4
     assert chain_report.head_hash == response.ledger_hash
 
-    # Redis 已写入防重放键（TTL 600 秒）
-    assert redis.store[env.replay_guard.key_for(response.capability_jti)] == "CONSUMED"
-    last_set = redis.set_calls[-1]
-    assert last_set[2] is True
-    assert last_set[3] == 600
+    # T3-01 Contract C：Commit 阶段不写 Redis、不提前核销令牌（交由 Worker 核销）
+    replay_key = env.replay_guard.key_for(response.capability_jti)
+    assert replay_key not in redis.store
+    assert redis.set_calls == []
 
     # ------------------------------------------------------------------
     # 3) 令牌声明与 Ed25519 验签（TTL 恰为 300 秒）
@@ -2062,8 +2079,25 @@ async def test_commit_capability_replay_guard_and_outbox(
     assert len(store.outbox) == 1
 
     # ------------------------------------------------------------------
-    # 5) 单次令牌重放：该令牌已在 Commit 时核销，任何外部调用都必须被拦截
+    # 5) Worker/ReplayGuard 首次消费写入 Redis 并核销；二次重放必须被拦截
     # ------------------------------------------------------------------
+    first_claims = await broker.invoke_with_capability(
+        store,
+        redis,
+        token_str,
+        expected_tool=HARNESS_TOOL_SEATUNNEL,
+        expected_artifact_sha256=env.version.version_sha256,
+    )
+    assert first_claims["jti"] == response.capability_jti
+    assert token.status is CapabilityTokenStatusEnum.CONSUMED
+    assert token.consumed_at is not None
+    assert redis.store[replay_key] == "CONSUMED"
+    last_set = redis.set_calls[-1]
+    assert last_set[2] is True
+    assert last_set[3] == 600
+    assert store.ledger[-1].event_type == "CAPABILITY_CONSUMED"
+    assert len(store.ledger) == 5
+
     with pytest.raises(CapabilityReplayAttackError) as replay:
         await broker.invoke_with_capability(
             store,
@@ -2075,7 +2109,7 @@ async def test_commit_capability_replay_guard_and_outbox(
     assert replay.value.status_code == 403
     assert replay.value.detail == "SECURITY_REPLAY_ATTACK_BLOCKED"
     assert store.ledger[-1].event_type == SECURITY_REPLAY_BLOCKED
-    assert len(store.ledger) == 5
+    assert len(store.ledger) == 6
     replay_report = await env.ledger.verify_tenant_chain(store, env.tenant_id)
     assert replay_report.is_valid is True
 
@@ -2151,20 +2185,58 @@ async def test_commit_capability_replay_guard_and_outbox(
     )
     assert store.tokens[broken_issued.jti].status is CapabilityTokenStatusEnum.CONSUMED
 
-    # Commit 阶段 Replay Guard 不可用同样失败关闭，准备单不得进入 COMMITTED
+    # Commit 阶段不触碰 Redis（令牌保持 ISSUED）；
+    # Worker 认领消费时若 Replay Guard 不可用则失败关闭（503）
     no_redis_env = _build_environment()
     no_redis_view = await _frozen_and_approved(no_redis_env)
-    with pytest.raises(ReplayGuardUnavailableError) as commit_unavailable:
-        await no_redis_env.tool_broker.commit_and_enqueue_execution(
+    no_redis_commit = await no_redis_env.tool_broker.commit_and_enqueue_execution(
+        no_redis_env.store,
+        None,
+        no_redis_view.id,
+        no_redis_env.users["operator"],
+    )
+    assert no_redis_env.store.preparations[no_redis_view.id].status is (
+        PreparationStatusEnum.COMMITTED
+    )
+    assert no_redis_env.store.tokens[no_redis_commit.capability_jti].status is (
+        CapabilityTokenStatusEnum.ISSUED
+    )
+    with pytest.raises(ReplayGuardUnavailableError) as worker_unavailable:
+        await no_redis_env.tool_broker.replay_guard.consume_once(
             no_redis_env.store,
             None,
-            no_redis_view.id,
-            no_redis_env.users["operator"],
+            jti=no_redis_commit.capability_jti,
+            run_id=no_redis_commit.execution_run_id,
         )
-    assert commit_unavailable.value.status_code == 503
-    assert no_redis_env.store.preparations[no_redis_view.id].status is (
-        PreparationStatusEnum.FULLY_APPROVED
+    assert worker_unavailable.value.status_code == 503
+    assert worker_unavailable.value.detail == "REPLAY_GUARD_UNAVAILABLE"
+    assert no_redis_env.store.tokens[no_redis_commit.capability_jti].status is (
+        CapabilityTokenStatusEnum.ISSUED
     )
+
+    # Redis 恢复后 ReplayGuard.consume_once 正常核销，二次重放仍被拦截
+    restored_redis = _FakeRedis()
+    consumed_rows = await no_redis_env.tool_broker.replay_guard.consume_once(
+        no_redis_env.store,
+        restored_redis,
+        jti=no_redis_commit.capability_jti,
+        run_id=no_redis_commit.execution_run_id,
+    )
+    assert consumed_rows == 1
+    assert no_redis_env.store.tokens[no_redis_commit.capability_jti].status is (
+        CapabilityTokenStatusEnum.CONSUMED
+    )
+    assert (
+        no_redis_env.store.tokens[no_redis_commit.capability_jti].consumed_by_run_id
+        == no_redis_commit.execution_run_id
+    )
+    with pytest.raises(CapabilityReplayAttackError):
+        await no_redis_env.tool_broker.replay_guard.consume_once(
+            no_redis_env.store,
+            restored_redis,
+            jti=no_redis_commit.capability_jti,
+            run_id=no_redis_commit.execution_run_id,
+        )
 
     # ------------------------------------------------------------------
     # 8) 未完全审批 / 已过期：Commit 必须被拒绝
@@ -2662,8 +2734,39 @@ def test_harness_api_routes_and_structured_errors(
         )
         assert invalid_slot.status_code == 422
 
-        # Redis 防重放键在 Commit 时写入（TTL 600 秒）
+        # T3-01 Contract C：Commit 后令牌保持 ISSUED 且不写 Redis；
+        # Worker/ReplayGuard 消费后写 Redis 并拦截重放
+        committed_token = env.store.tokens[commit_body["capability_jti"]]
+        assert committed_token.status is CapabilityTokenStatusEnum.ISSUED
         replay_key = env.replay_guard.key_for(commit_body["capability_jti"])
+        assert replay_key not in redis.store
+
+        outbox_event = env.store.outbox[uuid.UUID(commit_body["outbox_event_id"])]
+        token_str = outbox_event.payload_json["capability_token_str"]
+        run_id = uuid.UUID(commit_body["execution_run_id"])
+        asyncio.run(
+            env.tool_broker.replay_guard.consume_once(
+                env.store,
+                redis,
+                jti=commit_body["capability_jti"],
+                run_id=run_id,
+            )
+        )
+        assert committed_token.status is CapabilityTokenStatusEnum.CONSUMED
+        assert committed_token.consumed_by_run_id == run_id
         assert redis.store[replay_key] == "CONSUMED"
+
+        with pytest.raises(CapabilityReplayAttackError) as api_replay:
+            asyncio.run(
+                env.tool_broker.invoke_with_capability(
+                    env.store,
+                    redis,
+                    token_str,
+                    expected_tool=HARNESS_TOOL_SEATUNNEL,
+                    expected_artifact_sha256=commit_body["artifact_sha256"],
+                )
+            )
+        assert api_replay.value.status_code == 403
+        assert api_replay.value.detail == "SECURITY_REPLAY_ATTACK_BLOCKED"
     finally:
         client.close()
