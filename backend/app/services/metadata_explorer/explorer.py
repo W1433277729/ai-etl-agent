@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import ipaddress
 import json
 import re
+import socket
 import tempfile
 import time
 from abc import ABC, abstractmethod
@@ -35,6 +37,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Final, Protocol
+from urllib.parse import urlparse
 
 from app.core.config import Settings, get_settings
 from app.core.secret_provider import (
@@ -78,6 +81,8 @@ MAX_SAMPLE_ROWS: Final[int] = 10
 MAX_TABLES_PER_EXPLORATION: Final[int] = 100
 MAX_FILE_BYTES: Final[int] = 64 * 1024 * 1024
 MAX_FILE_SCAN_ROWS: Final[int] = 1_000_000
+MAX_FETCH_TIMEOUT_SECONDS: Final[float] = 15.0
+_ALLOWED_REMOTE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 DEFAULT_POSTGRES_SCHEMA: Final[str] = "public"
 DEFAULT_CLICKHOUSE_DATABASE: Final[str] = "default"
 
@@ -1556,8 +1561,65 @@ def _read_local_file(
 
 
 # ---------------------------------------------------------------------------
-# S3 / REST API 只读探查
+# S3 / REST API 只读探查（含 SSRF 与流式大小上限防护）
 # ---------------------------------------------------------------------------
+def _validate_ip_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    """拦截私有、回环、链路本地、多播、保留及非公网 IP（含 IPv4 映射 IPv6 地址）。"""
+    candidate = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+    if (
+        candidate.is_private
+        or candidate.is_loopback
+        or candidate.is_link_local
+        or candidate.is_multicast
+        or candidate.is_reserved
+        or candidate.is_unspecified
+        or not candidate.is_global
+    ):
+        raise ExplorerConfigurationError("SSRF_BLOCKED_ADDRESS")
+
+
+def _validate_remote_url(url: str) -> str:
+    """校验远程 URL 仅允许 http/https，且 DNS 解析结果全部为公网地址。"""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in _ALLOWED_REMOTE_SCHEMES:
+        raise ExplorerConfigurationError("REMOTE_SCHEME_NOT_ALLOWED")
+    hostname = (parsed.hostname or "").strip()
+    if not hostname:
+        raise ExplorerConfigurationError("REMOTE_HOST_REQUIRED")
+
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        _validate_ip_address(literal_ip)
+        return cleaned
+
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError:
+        raise ExplorerConnectionError("DNS_RESOLUTION_FAILED") from None
+    if not infos:
+        raise ExplorerConnectionError("DNS_RESOLUTION_FAILED")
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise ExplorerConfigurationError("SSRF_BLOCKED_ADDRESS") from None
+        _validate_ip_address(addr)
+    return cleaned
+
+
+async def _validate_remote_url_async(url: str) -> str:
+    return await asyncio.to_thread(_validate_remote_url, url)
+
+
 def _s3_config(target: DataSourceTarget) -> tuple[str, str, str | None]:
     extra = target.extra_params or {}
     bucket = str(extra.get("bucket") or target.database_name or "").strip()
@@ -1565,31 +1627,53 @@ def _s3_config(target: DataSourceTarget) -> tuple[str, str, str | None]:
     endpoint = str(extra.get("endpoint_url") or extra.get("endpoint") or "").strip()
     if not bucket:
         raise ExplorerConfigurationError("S3_BUCKET_REQUIRED")
-    return bucket, key, endpoint or None
+    validated_endpoint = _validate_remote_url(endpoint) if endpoint else None
+    return bucket, key, validated_endpoint
 
 
-def _s3_client(target: DataSourceTarget, password: str, endpoint: str | None) -> Any:
+def _s3_client(
+    target: DataSourceTarget,
+    password: str,
+    endpoint: str | None,
+    *,
+    timeout_seconds: float | None = None,
+) -> Any:
     try:
         import boto3
     except ImportError:
         raise ExplorerDependencyError("DRIVER_UNAVAILABLE boto3") from None
     extra = target.extra_params or {}
-    return boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        region_name=str(extra.get("region") or "") or None,
-        aws_access_key_id=target.username or None,
-        aws_secret_access_key=password or None,
-    )
+    kwargs: dict[str, Any] = {
+        "endpoint_url": endpoint,
+        "region_name": str(extra.get("region") or "") or None,
+        "aws_access_key_id": target.username or None,
+        "aws_secret_access_key": password or None,
+    }
+    if timeout_seconds is not None:
+        try:
+            from botocore.config import Config as BotoConfig
+
+            bounded = max(0.1, min(float(timeout_seconds), MAX_FETCH_TIMEOUT_SECONDS))
+            kwargs["config"] = BotoConfig(
+                connect_timeout=bounded,
+                read_timeout=bounded,
+                retries={"max_attempts": 1},
+            )
+        except ImportError:
+            pass
+    return boto3.client("s3", **kwargs)
 
 
 def _s3_object_bytes(
     target: DataSourceTarget,
     password: str,
     table_name: str | None,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    timeout_seconds: float | None = None,
 ) -> tuple[str, bytes, int | None]:
     bucket, prefix, endpoint = _s3_config(target)
-    client = _s3_client(target, password, endpoint)
+    client = _s3_client(target, password, endpoint, timeout_seconds=timeout_seconds)
     key = (table_name or prefix).strip()
     if not key or key.endswith("/") or not Path(key).suffix:
         listing = client.list_objects_v2(Bucket=bucket, Prefix=prefix or key, MaxKeys=50)
@@ -1603,8 +1687,28 @@ def _s3_object_bytes(
         if not key:
             raise ExplorerTableNotFoundError("S3_OBJECT_NOT_FOUND")
     response = client.get_object(Bucket=bucket, Key=key)
-    body = response["Body"].read()
-    return key, body, response.get("ContentLength")
+    content_length = _as_int(response.get("ContentLength"))
+    if content_length is not None and content_length > max_file_bytes:
+        raise ExplorerSourceError(f"S3_OBJECT_TOO_LARGE {key}")
+    body_stream = response["Body"]
+    chunks: list[bytes] = []
+    total_read = 0
+    chunk_size = min(64 * 1024, max_file_bytes + 1)
+    try:
+        while True:
+            chunk = body_stream.read(chunk_size)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_file_bytes:
+                raise ExplorerSourceError(f"S3_OBJECT_TOO_LARGE {key}")
+            chunks.append(chunk)
+    finally:
+        close_fn = getattr(body_stream, "close", None)
+        if callable(close_fn):
+            close_fn()
+    body = b"".join(chunks)
+    return key, body, content_length if content_length is not None else len(body)
 
 
 def _rest_url(target: DataSourceTarget) -> str:
@@ -1612,22 +1716,34 @@ def _rest_url(target: DataSourceTarget) -> str:
     host = target.host.strip()
     if not host:
         raise ExplorerConfigurationError("REST_HOST_REQUIRED")
-    if not host.startswith(("http://", "https://")):
-        scheme = str(extra.get("scheme") or "https").strip()
+    if "://" in host:
+        parsed_host = urlparse(host)
+        if parsed_host.scheme.lower() not in _ALLOWED_REMOTE_SCHEMES:
+            raise ExplorerConfigurationError("REMOTE_SCHEME_NOT_ALLOWED")
+    else:
+        scheme = str(extra.get("scheme") or "https").strip().lower()
+        if scheme not in _ALLOWED_REMOTE_SCHEMES:
+            raise ExplorerConfigurationError("REMOTE_SCHEME_NOT_ALLOWED")
         host = f"{scheme}://{host}"
     if target.port and target.port not in (80, 443):
         scheme_part, _, remainder = host.partition("://")
-        if ":" not in remainder:
+        if ":" not in remainder.split("/", 1)[0]:
             host = f"{scheme_part}://{remainder}:{target.port}"
     path = str(extra.get("path") or target.database_name or "").strip()
     if path:
         host = f"{host.rstrip('/')}/{path.lstrip('/')}"
+    parsed = urlparse(host)
+    if parsed.scheme.lower() not in _ALLOWED_REMOTE_SCHEMES or not parsed.hostname:
+        raise ExplorerConfigurationError("REMOTE_SCHEME_NOT_ALLOWED")
     return host
 
 
 async def _rest_fetch(
     target: DataSourceTarget,
     password: str,
+    *,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_timeout_seconds: float | None = None,
 ) -> tuple[list[dict[str, Any]], int | None, int]:
     try:
         import httpx
@@ -1638,13 +1754,41 @@ async def _rest_fetch(
     headers = {str(key): str(value) for key, value in dict(extra.get("headers") or {}).items()}
     if password:
         headers.setdefault("Authorization", f"Bearer {password}")
-    timeout = float(extra.get("timeout_seconds") or 5.0)
-    url = _rest_url(target)
+    timeout_cap = min(
+        float(max_timeout_seconds if max_timeout_seconds is not None else MAX_FETCH_TIMEOUT_SECONDS),
+        MAX_FETCH_TIMEOUT_SECONDS,
+    )
+    raw_timeout = extra.get("timeout_seconds")
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            response = await client.get(url, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
+        requested_timeout = float(raw_timeout) if raw_timeout is not None else timeout_cap
+    except (TypeError, ValueError):
+        raise ExplorerConfigurationError("TIMEOUT_INVALID") from None
+    if requested_timeout <= 0:
+        raise ExplorerConfigurationError("TIMEOUT_INVALID")
+    timeout = min(requested_timeout, timeout_cap)
+
+    url = _rest_url(target)
+    await _validate_remote_url_async(url)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            async with client.stream("GET", url, headers=headers) as response:
+                if 300 <= response.status_code < 400:
+                    raise ExplorerConnectionError("REST_REDIRECT_BLOCKED")
+                response.raise_for_status()
+                content_length = _as_int(response.headers.get("content-length"))
+                if content_length is not None and content_length > max_file_bytes:
+                    raise ExplorerSourceError("REST_RESPONSE_TOO_LARGE")
+                chunks: list[bytes] = []
+                total_bytes = 0
+                async for chunk in response.aiter_bytes():
+                    total_bytes += len(chunk)
+                    if total_bytes > max_file_bytes:
+                        raise ExplorerSourceError("REST_RESPONSE_TOO_LARGE")
+                    chunks.append(chunk)
+                raw_text = b"".join(chunks).decode(response.encoding or "utf-8")
+                payload = json.loads(raw_text)
+    except MetadataExplorerError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise ExplorerConnectionError(f"REST_REQUEST_FAILED {type(exc).__name__}") from None
 
@@ -1744,6 +1888,19 @@ class ReadOnlyMetadataExplorer:
         except (TypeError, ValueError):
             seconds = 5
         return max(1, seconds) * 1000
+
+    @property
+    def fetch_timeout_seconds(self) -> float:
+        configured = getattr(
+            self._settings,
+            "metadata_fetch_timeout_seconds",
+            10.0,
+        )
+        try:
+            seconds = float(configured)
+        except (TypeError, ValueError):
+            seconds = 10.0
+        return max(0.1, min(seconds, MAX_FETCH_TIMEOUT_SECONDS))
 
     # ---------------------------------------------------------------- explore
     async def explore_table(
@@ -2036,7 +2193,12 @@ class ReadOnlyMetadataExplorer:
     ) -> MetadataProfilePayload:
         password = await self._resolve_password(secret_uri, tenant_id)
         key, body, size_bytes = await asyncio.to_thread(
-            _s3_object_bytes, target, password, table_name
+            _s3_object_bytes,
+            target,
+            password,
+            table_name,
+            max_file_bytes=self.max_file_bytes,
+            timeout_seconds=self.fetch_timeout_seconds,
         )
         suffix = Path(key).suffix or ".json"
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
@@ -2080,7 +2242,12 @@ class ReadOnlyMetadataExplorer:
         table_name: str | None,
     ) -> MetadataProfilePayload:
         password = await self._resolve_password(secret_uri, tenant_id)
-        records, total, size_bytes = await _rest_fetch(target, password)
+        records, total, size_bytes = await _rest_fetch(
+            target,
+            password,
+            max_file_bytes=self.max_file_bytes,
+            max_timeout_seconds=self.fetch_timeout_seconds,
+        )
         samples = records[: self.sample_limit]
         columns = _infer_columns(_collect_keys(samples), samples)
         columns, samples = _sanitize_columns_and_samples(columns, samples)
@@ -2111,7 +2278,12 @@ class ReadOnlyMetadataExplorer:
         try:
             password = await self._resolve_password(secret_uri, tenant_id)
             bucket, _prefix, endpoint = _s3_config(target)
-            client = _s3_client(target, password, endpoint)
+            client = _s3_client(
+                target,
+                password,
+                endpoint,
+                timeout_seconds=self.fetch_timeout_seconds,
+            )
             await asyncio.to_thread(client.head_bucket, Bucket=bucket)
             latency_ms = (time.perf_counter() - started) * 1000.0
             return ConnectionTestResponse(
@@ -2142,7 +2314,12 @@ class ReadOnlyMetadataExplorer:
         password = ""
         try:
             password = await self._resolve_password(secret_uri, tenant_id)
-            records, _total, _size = await _rest_fetch(target, password)
+            records, _total, _size = await _rest_fetch(
+                target,
+                password,
+                max_file_bytes=self.max_file_bytes,
+                max_timeout_seconds=self.fetch_timeout_seconds,
+            )
             latency_ms = (time.perf_counter() - started) * 1000.0
             return ConnectionTestResponse(
                 reachable=True,

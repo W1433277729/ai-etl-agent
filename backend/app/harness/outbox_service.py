@@ -21,9 +21,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.core.crypto_canonical import compute_sha256_hex
 from app.harness.capability_issuer import CAPABILITY_TOKEN_TTL_SECONDS
+from app.harness.evidence_ledger import (
+    EvidenceLedgerService,
+    get_default_evidence_ledger_service,
+)
 from app.harness.preparation_service import HarnessStore
-from app.models.enums import OutboxStatusEnum
+from app.models.enums import ExecutionStatusEnum, OutboxStatusEnum
 from app.models.harness import TransactionalOutbox
 
 __all__ = [
@@ -105,6 +110,7 @@ class OutboxService:
     max_retries: int = OUTBOX_MAX_RETRIES
     max_backoff_seconds: int = OUTBOX_RETRY_BACKOFF_CAP_SECONDS
     retry_horizon_seconds: int | None = OUTBOX_CAPABILITY_RETRY_HORIZON_SECONDS
+    ledger: EvidenceLedgerService | None = None
 
     # ----------------------------------------------------------------- enqueue
     async def enqueue(
@@ -210,30 +216,110 @@ class OutboxService:
         limit: int = 50,
         now: datetime | None = None,
     ) -> OutboxRelayReport:
-        """投递一批待发送事件；异常事件进入退避重试或死信。"""
+        """逐条短事务独立提交投递待发送事件；异常事件进入退避重试或死信。"""
         moment = now or datetime.now(UTC)
         events = await self.fetch_pending(db, limit=limit, now=moment)
         dispatched = 0
         failed = 0
         dead = 0
         for candidate in events:
-            event = await db.lock_outbox_event(_event_id(candidate)) or candidate
+            event_id = _event_id(candidate)
+            event = await db.lock_outbox_event(event_id)
+            if event is None or _enum_value(getattr(event, "status", "")) != (
+                OutboxStatusEnum.PENDING.value
+            ):
+                continue
             try:
                 await dispatcher(event)
             except Exception as exc:  # noqa: BLE001 —— 单条事件失败不得拖垮整批
-                if await self.mark_failed(db, event, error=str(exc), now=moment):
+                error_text = f"{type(exc).__name__}: {exc}"
+                is_dead = await self.mark_failed(db, event, error=error_text, now=moment)
+                if is_dead:
                     dead += 1
+                    await self._handle_dead_letter(
+                        db,
+                        event,
+                        error_text=error_text,
+                        moment=moment,
+                    )
                 failed += 1
             else:
                 await self.mark_dispatched(db, event, now=moment)
                 dispatched += 1
-        await db.commit()
+            await db.commit()
         return OutboxRelayReport(
             dispatched=dispatched,
             failed=failed,
             dead_lettered=dead,
             scanned=len(events),
         )
+
+    async def _handle_dead_letter(
+        self,
+        db: HarnessStore,
+        event: Any,
+        *,
+        error_text: str,
+        moment: datetime,
+    ) -> None:
+        """Outbox 进入 ``FAILED_DEAD`` 时联动置 ``ExecutionRun`` 为 ``FAILED_ENGINE`` 并记账。"""
+        aggregate_type = str(getattr(event, "aggregate_type", "") or "")
+        event_type = str(getattr(event, "event_type", "") or "")
+        if aggregate_type != OUTBOX_AGGREGATE_EXECUTION_RUN and event_type != DISPATCH_SEATUNNEL_JOB:
+            return
+        payload = getattr(event, "payload_json", None)
+        payload_dict = dict(payload) if isinstance(payload, dict) else {}
+        run_id_raw = getattr(event, "aggregate_id", None) or payload_dict.get("run_id")
+        run_uuid: uuid.UUID | None = None
+        if run_id_raw:
+            try:
+                run_uuid = uuid.UUID(str(run_id_raw))
+            except ValueError:
+                run_uuid = None
+
+        actor_id: uuid.UUID | None = None
+        get_run = getattr(db, "get_execution_run", None)
+        if run_uuid is not None and callable(get_run):
+            run = await get_run(run_uuid, for_update=True)
+            if run is not None:
+                actor_id = getattr(run, "operator_id", None)
+                if _enum_value(getattr(run, "status", "")) == ExecutionStatusEnum.QUEUED.value:
+                    run.status = ExecutionStatusEnum.FAILED_ENGINE
+                    run.finished_at = moment
+                    run.updated_at = moment
+
+        tenant_id = getattr(event, "tenant_id", None)
+        if tenant_id is None:
+            return
+        tenant_uuid = tenant_id if isinstance(tenant_id, uuid.UUID) else uuid.UUID(str(tenant_id))
+        resolved_actor = (
+            actor_id
+            if isinstance(actor_id, uuid.UUID)
+            else (uuid.UUID(str(actor_id)) if actor_id else tenant_uuid)
+        )
+        artifact_hash = str(payload_dict.get("artifact_sha256") or "")
+        if len(artifact_hash) != 64:
+            artifact_hash = compute_sha256_hex({"outbox_event_id": str(_event_id(event))})
+        ledger_service = self.ledger or get_default_evidence_ledger_service()
+        await ledger_service.append_event(
+            db,
+            tenant_uuid,
+            resolved_actor,
+            "EXECUTION_FAILED_ENGINE",
+            artifact_hash,
+            {
+                "outbox_event_id": str(_event_id(event)),
+                "execution_run_id": str(run_uuid) if run_uuid is not None else None,
+                "reason": "OUTBOX_DEAD_LETTER",
+                "retry_count": int(getattr(event, "retry_count", 0) or 0),
+                "error": error_text[:500],
+            },
+            timestamp=moment,
+        )
+
+
+def _enum_value(value: Any) -> str:
+    return str(value.value) if hasattr(value, "value") else str(value)
 
 
 def _event_id(event: Any) -> uuid.UUID:

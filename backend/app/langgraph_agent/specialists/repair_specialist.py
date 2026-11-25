@@ -25,6 +25,7 @@ from sqlglot import exp
 from sqlglot.errors import ParseError
 
 from app.langgraph_agent.llm_provider import (
+    PII_TRANSFORM_BY_TYPE,
     ProfileTable,
     StructuredLlmClient,
     build_profile_table,
@@ -517,6 +518,66 @@ def _validate_patch_against_metadata(
             )
 
 
+def _snapshot_pii_requirements(
+    mappings: Sequence[Mapping[str, Any]],
+    source_profiles: Sequence[ProfileTable],
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """快照原映射及源端元数据中所有 PII 列的最低脱敏要求。"""
+    by_target: dict[str, str] = {}
+    by_source: dict[tuple[str, str], str] = {}
+
+    for mapping in mappings:
+        pii = str(mapping.get("pii_transform") or "NONE").strip().upper()
+        if pii == "NONE":
+            continue
+        tgt = str(mapping.get("target_column") or "").strip().lower()
+        if tgt:
+            by_target[tgt] = pii
+        src_tbl = str(mapping.get("source_table") or "").strip().lower()
+        src_col = str(mapping.get("source_column") or "").strip().lower()
+        if src_tbl and src_col:
+            by_source[(src_tbl, src_col)] = pii
+            by_source[(src_tbl.rsplit(".", 1)[-1], src_col)] = pii
+
+    for profile in source_profiles:
+        tbl = profile.table_name.strip().lower()
+        base = profile.basename.strip().lower()
+        for col_name, pii_type in profile.pii_columns.items():
+            required = PII_TRANSFORM_BY_TYPE.get(str(pii_type or "").strip().upper(), "NONE")
+            if required == "NONE":
+                continue
+            col_lower = col_name.strip().lower()
+            by_source.setdefault((tbl, col_lower), required)
+            by_source.setdefault((base, col_lower), required)
+
+    return by_target, by_source
+
+
+def _resolve_required_pii_transform(
+    *,
+    target_column: str,
+    source_table: str | None,
+    source_column: str | None,
+    current: str,
+    by_target: Mapping[str, str],
+    by_source: Mapping[tuple[str, str], str],
+) -> str:
+    """确保 PII 列的脱敏级别不被降级为 NONE 或丢失。"""
+    normalized_current = str(current or "NONE").strip().upper() or "NONE"
+    req_target = by_target.get(target_column.strip().lower(), "NONE")
+    req_source = "NONE"
+    if source_table and source_column:
+        st = source_table.strip().lower()
+        sc = source_column.strip().lower()
+        req_source = by_source.get((st, sc)) or by_source.get((st.rsplit(".", 1)[-1], sc)) or "NONE"
+    required = req_target if req_target != "NONE" else req_source
+    if required == "NONE":
+        return normalized_current
+    if normalized_current == "NONE":
+        return required
+    return normalized_current
+
+
 def apply_sql_repair_patch(
     plan_dict: Mapping[str, Any],
     quality_dict: Mapping[str, Any],
@@ -535,6 +596,7 @@ def apply_sql_repair_patch(
         for item in (patched_plan.get("field_mappings") or [])
         if isinstance(item, Mapping)
     ]
+    pii_by_target, pii_by_source = _snapshot_pii_requirements(mappings, source_profiles)
 
     for item in patch.field_mappings_patch:
         idx = next(
@@ -565,6 +627,14 @@ def apply_sql_repair_patch(
             ):
                 if field_name in item.model_fields_set:
                     updated[field_name] = getattr(item, field_name)
+            updated["pii_transform"] = _resolve_required_pii_transform(
+                target_column=str(updated.get("target_column") or item.target_column),
+                source_table=updated.get("source_table"),
+                source_column=updated.get("source_column"),
+                current=str(updated.get("pii_transform") or "NONE"),
+                by_target=pii_by_target,
+                by_source=pii_by_source,
+            )
             # 校验单条映射并确保不丢弃既有 pii_transform
             validated = FieldMapping.model_validate(updated).model_dump(mode="json")
             if validated != original:
@@ -582,13 +652,21 @@ def apply_sql_repair_patch(
                     "PATCH_INCOMPLETE_NEW_MAPPING",
                     f"新增字段映射 {item.target_column} 必须提供 source_table 与 source_column",
                 )
+            inherited_pii = _resolve_required_pii_transform(
+                target_column=item.target_column,
+                source_table=item.source_table,
+                source_column=item.source_column,
+                current="NONE",
+                by_target=pii_by_target,
+                by_source=pii_by_source,
+            )
             new_mapping = FieldMapping(
                 source_table=item.source_table,
                 source_column=item.source_column,
                 target_column=item.target_column,
                 cast_to=item.cast_to,
                 expression=item.expression,
-                pii_transform="NONE",
+                pii_transform=inherited_pii,  # type: ignore[arg-type]
                 json_value_kind=item.json_value_kind or "STRING",
             ).model_dump(mode="json")
             mappings.append(new_mapping)

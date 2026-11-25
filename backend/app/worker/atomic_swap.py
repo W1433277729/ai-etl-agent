@@ -165,8 +165,8 @@ class AtomicSwapExecutor:
         if self._dialect == "doris":
             strategy = SwapStrategy.DORIS_REPLACE_TABLE
             await self._connection.execute(
-                f"ALTER TABLE {quote_relation(target_table)} "
-                f"REPLACE WITH TABLE {quote_relation(shadow_table)} "
+                f"ALTER TABLE {_doris_quote_relation(target_table)} "
+                f"REPLACE WITH TABLE {_doris_quote_relation(shadow_table)} "
                 "PROPERTIES('swap' = 'true')"  # noqa: S608
             )
         elif self._dialect == "postgresql":
@@ -233,15 +233,17 @@ class AtomicSwapExecutor:
         backup = _temporary_table_name(target_table)
         query_relation = quote_relation(target_table)
         shadow_relation = quote_relation(shadow_table)
-        backup_relation = quote_identifier(backup)
+        backup_qualified = _qualify_with_schema(target_table, backup)
+        backup_relation = quote_relation(backup_qualified)
+        backup_identifier = quote_identifier(backup)
         published_name = quote_identifier(_table_part(target_table))
         archived_name = quote_identifier(_table_part(shadow_table))
         return [
-            # 单事务内持有 ACCESS EXCLUSIVE 锁：查询端零停机、零中间态可见。
+            # 单事务内同时锁定正式表与影子表（ACCESS EXCLUSIVE）：查询端零停机、零中间态可见。
             f"SET LOCAL statement_timeout = '{self._statement_timeout_ms}ms'",
             f"SET LOCAL lock_timeout = '{self._lock_timeout_ms}ms'",
-            f"LOCK TABLE {query_relation} IN ACCESS EXCLUSIVE MODE",
-            f"ALTER TABLE {query_relation} RENAME TO {backup_relation}",
+            f"LOCK TABLE {query_relation}, {shadow_relation} IN ACCESS EXCLUSIVE MODE",
+            f"ALTER TABLE {query_relation} RENAME TO {backup_identifier}",
             f"ALTER TABLE {shadow_relation} RENAME TO {published_name}",
             f"ALTER TABLE {backup_relation} RENAME TO {archived_name}",
             f"TRUNCATE TABLE {shadow_relation}",
@@ -320,15 +322,16 @@ class AtomicSwapExecutor:
         return report
 
     def _rollback_statements(self, shadow_table: str) -> list[str]:
-        relation = quote_relation(shadow_table)
         if self._dialect == "postgresql":
+            relation = quote_relation(shadow_table)
             return [
                 f"SET LOCAL statement_timeout = '{self._statement_timeout_ms}ms'",
                 f"SET LOCAL lock_timeout = '{self._lock_timeout_ms}ms'",
                 f"TRUNCATE TABLE {relation}",
             ]
         if self._dialect == "doris":
-            return [f"TRUNCATE TABLE {relation}"]
+            return [f"TRUNCATE TABLE {_doris_quote_relation(shadow_table)}"]
+        relation = quote_relation(shadow_table)
         return [f"DELETE FROM {relation}"]  # noqa: S608
 
     # --------------------------------------------------------------- helpers
@@ -370,6 +373,20 @@ def _is_connection(candidate: object) -> bool:
 
 def _table_part(relation: str) -> str:
     return relation.split(".")[-1]
+
+
+def _qualify_with_schema(reference_relation: str, table_name: str) -> str:
+    """保留 ``reference_relation`` 的 schema/catalog 前缀来限定 ``table_name``。"""
+    parts = reference_relation.strip().split(".")
+    if len(parts) <= 1:
+        return table_name
+    return ".".join([*parts[:-1], table_name])
+
+
+def _doris_quote_relation(relation: str) -> str:
+    """Doris 方言使用反引号引用标识符（复用 ``quote_relation`` 的白名单校验）。"""
+    quoted = quote_relation(relation)
+    return ".".join(f"`{part.strip('\"')}`" for part in quoted.split("."))
 
 
 def _temporary_table_name(target_table: str) -> str:

@@ -1146,6 +1146,17 @@ open_streaming_connection = resolve_connection
 # ---------------------------------------------------------------------------
 # HOCON 凭据物化
 # ---------------------------------------------------------------------------
+def _escape_hocon_string(value: str) -> str:
+    """对替换进 HOCON 双引号字符串的凭据值执行严格转义（反斜杠/双引号/换行符）。"""
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
 def materialize_hocon_secrets(
     hocon_text: str,
     secrets: Mapping[str, str],
@@ -1172,7 +1183,7 @@ def materialize_hocon_secrets(
     def _replace(match: re.Match[str]) -> str:
         name = match.group(1)
         if name in secrets:
-            return secrets[name]
+            return _escape_hocon_string(secrets[name])
         if name.startswith("SECRET_"):
             raise SeaTunnelCredentialError(f"HOCON 存在未物化的凭据占位符：{name}")
         return match.group(0)

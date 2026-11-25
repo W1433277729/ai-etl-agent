@@ -539,9 +539,12 @@ def _truncate_text(value: Any, *, limit: int = 1024) -> str | None:
 
 
 def _redact_engine_error(engine_error: str | None) -> str | None:
-    """脱敏并截断引擎异常栈（凭据模式 + 长十六进制串）。"""
+    """脱敏并截断引擎异常栈（统一复用 ``rca_specialist.redact_sensitive_text`` 规则）。"""
     if not engine_error:
         return None
-    sanitized = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}=***", engine_error)
+    from app.supervision.rca_specialist import redact_sensitive_text
+
+    sanitized = redact_sensitive_text(engine_error)
+    sanitized = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}=***", sanitized)
     sanitized = _LONG_HEX_PATTERN.sub("<redacted-hex>", sanitized)
     return _truncate_text(sanitized, limit=MAX_ENGINE_ERROR_LENGTH)
