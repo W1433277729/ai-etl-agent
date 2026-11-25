@@ -81,6 +81,7 @@ from app.worker.tasks import (
     ExecutionStore,
     SqlAlchemyExecutionStore,
     WorkerContext,
+    execute_pipeline_workflow,
     outbox_relay_workflow,
     rollback_execution_workflow,
 )
@@ -1315,11 +1316,25 @@ async def approve_and_commit(
     )
 
 
+async def _dispatch_demo_outbox(env: DemoEnvironment):
+    """仿真演示环境专用内联分发器：把 Outbox 事件直接转交本地 Worker 仿真执行。"""
+
+    async def _inline_dispatcher(event: Any) -> None:
+        payload = dict(getattr(event, "payload_json", None) or {})
+        await execute_pipeline_workflow(
+            uuid.UUID(str(payload["run_id"])),
+            str(payload["capability_token_str"]),
+            context=env.worker_context,
+        )
+
+    return await outbox_relay_workflow(env.worker_context, dispatcher=_inline_dispatcher)
+
+
 async def run_scenario1(env: DemoEnvironment) -> DemoScenarioResult:
     """执行场景 1 全链路，并返回可断言的真实结果。"""
     artifacts = env.scenario1
     run_view = await approve_and_commit(env, artifacts)
-    relay_report = await outbox_relay_workflow(env.worker_context)
+    relay_report = await _dispatch_demo_outbox(env)
     # 共享 PostgreSQL 的 Benchmark 可能同时存在其他用例的 PENDING outbox 事件，
     # 因此只要求本次 relay 至少投递一条，而不是严格等于 1。
     if relay_report.dispatched < 1:
@@ -1370,7 +1385,7 @@ async def run_scenario2(env: DemoEnvironment) -> DemoScenarioResult:
     """执行场景 2 全链路（硬中断 + 根因诊断 + 受管回滚）。"""
     artifacts = env.scenario2
     run_view = await approve_and_commit(env, artifacts)
-    relay_report = await outbox_relay_workflow(env.worker_context)
+    relay_report = await _dispatch_demo_outbox(env)
     if relay_report.dispatched < 1:
         raise RuntimeError(f"Outbox Relay 未投递执行事件：{relay_report}")
 
