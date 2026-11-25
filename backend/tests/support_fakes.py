@@ -894,6 +894,8 @@ def build_worker_context(
         client=SeaTunnelZetaClient(mode=ExecutionMode.EMBEDDED),
         batch_size=batch_size,
         metrics_sink=metrics_sink,
+        control_redis=env.redis,
+        replay_guard=env.replay_guard,
     )
 
 

@@ -1381,7 +1381,7 @@ async def test_worker_full_lifecycle_and_rollback(workdir: Path) -> None:
         await rollback_execution_workflow(
             run_id,
             env.users["operator"].user_id,
-            _issued_rollback_token(env, run_id),
+            await _issued_rollback_token(env, run_id),
             context=context,
         )
     assert not_rollbackable.value.code == "EXECUTION_NOT_ROLLBACKABLE"
@@ -1463,7 +1463,7 @@ async def test_worker_full_lifecycle_and_rollback(workdir: Path) -> None:
     assert claim_mismatch.value.detail == "CAPABILITY_TOKEN_CLAIM_MISMATCH"
 
     # 受管回滚：清理影子表脏数据，正式表内容 100% 不变
-    rollback_token = _issued_rollback_token(log_env, log_run_id)
+    rollback_token = await _issued_rollback_token(log_env, log_run_id)
     rollback_outcome = await rollback_execution_workflow(
         log_run_id,
         log_env.users["operator"].user_id,
@@ -1560,11 +1560,12 @@ def _issued_pipeline_token(env: Any) -> str:
     return token
 
 
-def _issued_rollback_token(env: Any, run_id: uuid.UUID) -> str:
-    """签发一枚 rollback 令牌，并与该运行实例的准备单/制品指纹绑定。"""
+async def _issued_rollback_token(env: Any, run_id: uuid.UUID) -> str:
+    """签发并持久化一枚 ISSUED rollback 令牌，并与该运行实例 ID 绑定。"""
     run = env.store.execution_runs[run_id]
     preparation = env.store.preparations[run.preparation_id]
-    payload = env.issuer.build_payload(
+    issued = await env.issuer.issue(
+        env.store,
         tenant_id=env.tenant_id,
         operator_id=env.users["operator"].user_id,
         tool=HARNESS_TOOL_ROLLBACK,
@@ -1576,10 +1577,10 @@ def _issued_rollback_token(env: Any, run_id: uuid.UUID) -> str:
             "target_table": env.plan.target_table,
             "shadow_table": env.plan.shadow_table,
             "error_table": env.plan.error_table,
+            "execution_run_id": str(run_id),
         },
     )
-    token, _signature = env.issuer.encode_payload(payload)
-    return token
+    return issued.token
 
 
 # ===========================================================================

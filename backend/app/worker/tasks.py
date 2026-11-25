@@ -35,6 +35,7 @@ import json
 import logging
 import re
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -63,9 +64,12 @@ from app.core.secret_provider import (
     create_secret_provider,
     secret_access_scope,
 )
+from app.core.security import UserContext
 from app.harness.capability_issuer import (
     HARNESS_TOOL_ROLLBACK,
     HARNESS_TOOL_SEATUNNEL,
+    CapabilityClaimMismatchError,
+    CapabilityExpiredError,
     CapabilityVerifier,
 )
 from app.harness.evidence_ledger import EvidenceLedgerService
@@ -75,6 +79,11 @@ from app.harness.outbox_service import (
     OutboxService,
 )
 from app.harness.preparation_service import HarnessStore, SqlAlchemyHarnessStore
+from app.harness.tool_broker import (
+    SECURITY_REPLAY_BLOCKED,
+    CapabilityReplayAttackError,
+    ReplayGuard,
+)
 from app.langgraph_agent.llm_provider import (
     LlmConfigurationError,
     LlmProviderConfig,
@@ -82,10 +91,15 @@ from app.langgraph_agent.llm_provider import (
     SpecialistRole,
     create_llm_router_from_settings,
 )
-from app.models.enums import DataSourceTypeEnum, ExecutionStatusEnum
+from app.models.enums import DataSourceTypeEnum, ExecutionStatusEnum, RoleEnum
 from app.models.execution import ExecutionRun, QualityReport
 from app.schemas.etl_plan import EtlPlan, QualityContract, RuntimeSupervisionContract
-from app.supervision.monitor import HardAbortSignal, RuntimeSupervisor
+from app.supervision.monitor import (
+    BreachType,
+    BudgetBreach,
+    HardAbortSignal,
+    RuntimeSupervisor,
+)
 from app.supervision.rca_specialist import (
     DEFAULT_RCA_TIMEOUT_SECONDS,
     RcaDiagnosisSpecialist,
@@ -97,6 +111,7 @@ from app.worker.seatunnel_client import (
     DEFAULT_MICRO_BATCH_SIZE,
     BatchMetricsSnapshot,
     ExecutionMode,
+    JobExecutionStatus,
     SeaTunnelZetaClient,
     StreamingSqlConnection,
     materialize_hocon_secrets,
@@ -326,6 +341,7 @@ class WorkerContext:
     batch_size: int = DEFAULT_MICRO_BATCH_SIZE
     metrics_sink: Callable[[uuid.UUID, BatchMetricsSnapshot], Awaitable[None]] | None = None
     control_redis: Any | None = None
+    replay_guard: ReplayGuard | None = None
     rca_dispatcher: Callable[[uuid.UUID, uuid.UUID], Any] | None = None
 
     def __post_init__(self) -> None:
@@ -462,53 +478,41 @@ async def issue_rollback_capability(
     preparation: Any,
     operator_id: uuid.UUID,
 ) -> tuple[str, dict[str, Any]]:
-    """签发并核销 ``seatunnel.rollback_pipeline`` 单次 Capability Token。
+    """已弃用：请直接调用 ``ToolBroker.issue_rollback_capability``。
 
-    设计说明：``capability_tokens.preparation_id`` 在数据库中是唯一列，同一准备单的
-    Commit 令牌已占用该行，因此回滚令牌采用「同一签发器/验签器密钥 + Redis SETNX
-    防重放 + ExecutionRun 状态机终态保护」的组合，任何环节都无法二次消费。
+    保留本兼容包装仅供遗留调用方过渡，内部不再直接签发或预占 Redis，
+    全部副作用收口至 ``ToolBroker.issue_rollback_capability``。
     """
+    warnings.warn(
+        "tasks.issue_rollback_capability 已弃用，请改用 ToolBroker.issue_rollback_capability",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    del redis  # Contract C：签发期不触碰 Redis，由 Worker 执行前 ReplayGuard.consume_once 消费
     scope = dict(_attr(preparation, "resource_scope_json", {}) or {})
-    environment = str(scope.get("_environment") or "PROD")
-    artifact_sha256 = str(_attr(version, "version_sha256"))
-    payload = broker.issuer.build_payload(
+    run_id = _as_uuid(_attr(run, "id"))
+    rollback_scope = {
+        "target_table": scope.get("target_table"),
+        "shadow_table": scope.get("shadow_table"),
+        "error_table": scope.get("error_table"),
+        "execution_run_id": str(run_id),
+    }
+    operator_context = UserContext(
+        user_id=operator_id,
         tenant_id=_as_uuid(_attr(run, "tenant_id")),
-        operator_id=operator_id,
-        tool=HARNESS_TOOL_ROLLBACK,
-        environment=environment,
-        preparation_id=_as_uuid(_attr(run, "preparation_id")),
-        preparation_fingerprint=str(_attr(preparation, "preparation_fingerprint")),
-        artifact_sha256=artifact_sha256,
-        scope={
-            "target_table": scope.get("target_table"),
-            "shadow_table": scope.get("shadow_table"),
-            "error_table": scope.get("error_table"),
-            "execution_run_id": str(_as_uuid(_attr(run, "id"))),
-        },
+        username=str(operator_id),
+        roles={RoleEnum.OPERATOR},
+        project_id=_attr(run, "project_id", None),
     )
-    token, _signature = broker.issuer.encode_payload(payload)
-    if not await broker.replay_guard.reserve_in_redis(redis, str(payload["jti"])):
-        raise broker_replay_error(str(payload["jti"]))
-    now = datetime.now(UTC)
-    await broker.ledger.append_event(
+    token_str, jti = await broker.issue_rollback_capability(
         store,
-        _as_uuid(_attr(run, "tenant_id")),
-        operator_id,
-        ROLLBACK_CAPABILITY_ISSUED,
-        artifact_sha256,
-        {
-            "execution_run_id": str(_as_uuid(_attr(run, "id"))),
-            "capability_jti": payload["jti"],
-            "tool": HARNESS_TOOL_ROLLBACK,
-            "operator_id": str(operator_id),
-            "artifact_sha256": artifact_sha256,
-            "issued_at": now.isoformat(),
-            "reason": "OPERATOR 触发受管回滚",
-        },
-        timestamp=now,
+        preparation_id=_as_uuid(_attr(run, "preparation_id")),
+        execution_run_id=run_id,
+        operator_context=operator_context,
+        artifact_sha256=str(_attr(version, "version_sha256")),
+        scope=rollback_scope,
     )
-    await store.commit()
-    return token, payload
+    return token_str, {"jti": jti, "scope": rollback_scope}
 
 
 def broker_replay_error(jti: str) -> Exception:
@@ -586,22 +590,80 @@ async def execute_pipeline_workflow(
         raise ExecutionWorkflowError("DATASOURCE_NOT_FOUND", "源端或目标端数据源不存在")
 
     artifact_sha256 = str(_attr(version, "version_sha256"))
-    claims = context.verifier.verify(
-        capability_token_str,
-        expected_tool=HARNESS_TOOL_SEATUNNEL,
-        expected_artifact_sha256=artifact_sha256,
-        expected_tenant_id=_as_uuid(_attr(run, "tenant_id")),
-        expected_preparation_id=_as_uuid(_attr(run, "preparation_id")),
-    )
+    tenant_id = _as_uuid(_attr(run, "tenant_id"))
+    preparation_id = _as_uuid(_attr(run, "preparation_id"))
+    operator_id = _as_uuid(_attr(run, "operator_id"))
+    try:
+        claims = context.verifier.verify(
+            capability_token_str,
+            expected_tool=HARNESS_TOOL_SEATUNNEL,
+            expected_artifact_sha256=artifact_sha256,
+            expected_tenant_id=tenant_id,
+            expected_preparation_id=preparation_id,
+        )
+    except CapabilityExpiredError:
+        now = datetime.now(UTC)
+        run.status = ExecutionStatusEnum.FAILED_ENGINE
+        run.finished_at = now
+        run.updated_at = now
+        _append_run_log(run, "Capability Token 已过期，运行实例已失败关闭", "ERROR")
+        await _append_ledger(
+            context,
+            tenant_id=tenant_id,
+            actor_id=operator_id,
+            event_type=EXECUTION_FAILED_ENGINE,
+            artifact_hash=artifact_sha256,
+            payload={
+                "execution_run_id": str(run_id),
+                "preparation_id": str(preparation_id),
+                "engine_error": "CAPABILITY_TOKEN_EXPIRED",
+                "swap_executed": False,
+            },
+        )
+        await store.commit()
+        raise
     if claims.jti != str(_attr(run, "capability_jti")):
         raise ExecutionWorkflowError(
             "CAPABILITY_BINDING_MISMATCH",
             "Capability Token 的 jti 与执行实例绑定不一致",
         )
 
+    replay_guard = context.replay_guard or ReplayGuard()
+    try:
+        await replay_guard.consume_once(
+            store,
+            context.control_redis,
+            jti=claims.jti,
+            run_id=run_id,
+        )
+    except CapabilityReplayAttackError:
+        await store.rollback()
+        refreshed_run = await store.get_execution_run(run_id, for_update=True)
+        if refreshed_run is not None:
+            now = datetime.now(UTC)
+            refreshed_run.status = ExecutionStatusEnum.FAILED_ENGINE
+            refreshed_run.finished_at = now
+            refreshed_run.updated_at = now
+            _append_run_log(refreshed_run, "Capability Token 重放拦截，运行实例已失败关闭", "ERROR")
+        await _append_ledger(
+            context,
+            tenant_id=tenant_id,
+            actor_id=operator_id,
+            event_type=SECURITY_REPLAY_BLOCKED,
+            artifact_hash=artifact_sha256,
+            payload={
+                "execution_run_id": str(run_id),
+                "preparation_id": str(preparation_id),
+                "capability_jti": claims.jti,
+                "tool": HARNESS_TOOL_SEATUNNEL,
+                "operator_id": str(operator_id),
+                "reason": "Worker 端 ReplayGuard 拦截重复或未签发消费",
+            },
+        )
+        await store.commit()
+        raise
+
     plan, quality, supervision = _load_contracts(version)
-    tenant_id = _as_uuid(_attr(run, "tenant_id"))
-    operator_id = _as_uuid(_attr(run, "operator_id"))
 
     # ---------------------------------------------------- 1) STARTING
     run.status = ExecutionStatusEnum.STARTING
@@ -715,6 +777,22 @@ async def execute_pipeline_workflow(
                 artifact_sha256=artifact_sha256,
             )
 
+        if result.status is not JobExecutionStatus.FINISHED:
+            return await _finalize_engine_failure(
+                context,
+                run=run,
+                quality=quality,
+                supervision=supervision,
+                target_connection=target_connection,
+                plan=plan,
+                error=(
+                    f"SeaTunnelJobStatusInvalid: job_id={result.job_id} "
+                    f"status={result.status.value}"
+                ),
+                operator_id=operator_id,
+                artifact_sha256=artifact_sha256,
+            )
+
         run.engine_job_id = result.job_id
         _append_run_log(run, f"引擎作业已提交：job_id={result.job_id}")
         _apply_metrics(run, result.metrics)
@@ -723,6 +801,39 @@ async def execute_pipeline_workflow(
         run.status = ExecutionStatusEnum.VERIFYING_QUALITY
         run.updated_at = datetime.now(UTC)
         await store.commit()
+
+        max_rejection_rate = min(
+            float(quality.max_rejection_rate),
+            float(supervision.max_rejection_rate),
+        )
+        if result.metrics.read_rows > 0 and result.metrics.rejection_rate > max_rejection_rate:
+            breach = BudgetBreach(
+                breach_type=BreachType.REJECTION_RATE,
+                metric_name="rejection_rate",
+                observed_value=float(result.metrics.rejection_rate),
+                threshold_limit=max_rejection_rate,
+                message_zh=(
+                    f"最终质量拒绝率 {result.metrics.rejection_rate:.2%} 超过阈值 "
+                    f"{max_rejection_rate:.2%}，禁止原子 Swap"
+                ),
+            )
+            signal = HardAbortSignal(
+                breach=breach,
+                snapshot=result.metrics,
+                job_id=result.job_id,
+                cancel_issued=False,
+            )
+            return await _finalize_hard_abort(
+                context,
+                run=run,
+                plan=plan,
+                quality=quality,
+                supervision=supervision,
+                target_connection=target_connection,
+                signal=signal,
+                operator_id=operator_id,
+                artifact_sha256=artifact_sha256,
+            )
 
         error_distribution, error_samples = await _collect_error_statistics(
             target_connection=target_connection,
@@ -740,6 +851,11 @@ async def execute_pipeline_workflow(
         await store.add_quality_report(report)
 
         # ------------------------------------ 5) SWAPPING_ATOMIC
+        if result.status is not JobExecutionStatus.FINISHED:
+            raise ExecutionWorkflowError(
+                "EXECUTION_JOB_NOT_FINISHED",
+                f"作业终态非 FINISHED（{result.status.value}），禁止原子 Swap",
+            )
         run.status = ExecutionStatusEnum.SWAPPING_ATOMIC
         run.updated_at = datetime.now(UTC)
         await store.commit()
@@ -1005,12 +1121,42 @@ async def rollback_execution_workflow(
             "CAPABILITY_OPERATOR_MISMATCH",
             "Capability Token 的签发对象与本次回滚操作员不一致",
         )
+    if claims.scope.get("execution_run_id") != str(run_id):
+        raise CapabilityClaimMismatchError(
+            "Token scope.execution_run_id 与当前运行实例不一致",
+        )
 
     current = _require_status(
         run,
         ROLLBACKABLE_STATUSES,
         code="EXECUTION_NOT_ROLLBACKABLE",
     )
+    replay_guard = context.replay_guard or ReplayGuard()
+    try:
+        await replay_guard.consume_once(
+            store,
+            context.control_redis,
+            jti=claims.jti,
+            run_id=run_id,
+        )
+    except CapabilityReplayAttackError:
+        await store.rollback()
+        await _append_ledger(
+            context,
+            tenant_id=_as_uuid(_attr(run, "tenant_id")),
+            actor_id=operator_id,
+            event_type=SECURITY_REPLAY_BLOCKED,
+            artifact_hash=artifact_sha256,
+            payload={
+                "execution_run_id": str(run_id),
+                "capability_jti": claims.jti,
+                "tool": HARNESS_TOOL_ROLLBACK,
+                "operator_id": str(operator_id),
+                "reason": "回滚 Capability Token 重放被 ReplayGuard 拦截",
+            },
+        )
+        await store.commit()
+        raise
     plan, _quality, _supervision = _load_contracts(version)
 
     run.status = ExecutionStatusEnum.ROLLING_BACK
@@ -1870,6 +2016,9 @@ async def build_default_context(
                     build_redis_metrics_sink(resolved_redis) if resolved_redis is not None else None
                 ),
                 control_redis=resolved_redis,
+                replay_guard=ReplayGuard(
+                    redis_ttl_seconds=resolved.capability_replay_ttl_seconds,
+                ),
             )
         finally:
             await client.aclose()
