@@ -57,6 +57,7 @@ from app.schemas.datasource import (
     MetadataProfileResponse,
 )
 from app.services.metadata_explorer.explorer import (
+    DataSourceTarget,
     ExplorerConfigurationError,
     ExplorerConnectionError,
     ExplorerDependencyError,
@@ -64,6 +65,7 @@ from app.services.metadata_explorer.explorer import (
     ExplorerTableNotFoundError,
     ExplorerUnsupportedSourceError,
     ReadOnlyMetadataExplorer,
+    resolve_managed_file_path,
 )
 from app.services.metadata_explorer.masker import DataMasker
 
@@ -429,6 +431,30 @@ def _assert_no_credential_extra_params(params: Mapping[str, Any]) -> None:
                         pending.append(item)
 
 
+def _assert_managed_file_path(
+    target: DataSourceTarget,
+    *,
+    context: DataSourceContext,
+    tenant_id: uuid.UUID,
+) -> None:
+    """文件型数据源入口校验：强制路径落在受管租户沙箱目录内。"""
+    if not target.is_file_source:
+        return
+    settings = getattr(context.explorer, "settings", None) or get_settings()
+    try:
+        resolve_managed_file_path(
+            target,
+            settings=settings,
+            tenant_id=tenant_id,
+            require_exists=False,
+        )
+    except (ExplorerConfigurationError, ExplorerSourceError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc) or "FILE_PATH_OUTSIDE_ALLOWED_ROOT",
+        ) from exc
+
+
 def _profile_record(payload: MetadataProfilePayload) -> dict[str, Any]:
     """把探查结果转换为 ``metadata_profiles`` 的持久化字段。"""
     return {
@@ -472,6 +498,19 @@ async def create_datasource(
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceResponse:
     _assert_no_credential_extra_params(payload.extra_params)
+    _assert_managed_file_path(
+        DataSourceTarget(
+            ds_type=payload.ds_type,
+            host=payload.host,
+            port=payload.port,
+            database_name=payload.database_name,
+            username=payload.username,
+            environment=payload.environment,
+            extra_params=dict(payload.extra_params),
+        ),
+        context=context,
+        tenant_id=user.tenant_id,
+    )
     try:
         secret_reference = await context.secret_provider.store_secret(
             tenant_id=user.tenant_id,
@@ -545,7 +584,41 @@ async def update_datasource(
 
     if payload.extra_params is not None:
         _assert_no_credential_extra_params(payload.extra_params)
-        datasource.extra_params = dict(payload.extra_params)
+
+    candidate_extra_params = (
+        dict(payload.extra_params)
+        if payload.extra_params is not None
+        else dict(getattr(datasource, "extra_params", None) or {})
+    )
+    candidate_host = (
+        payload.host
+        if payload.host is not None
+        else str(getattr(datasource, "host", "") or "")
+    )
+    candidate_target = DataSourceTarget(
+        ds_type=datasource.ds_type,
+        host=candidate_host,
+        port=payload.port if payload.port is not None else getattr(datasource, "port", None),
+        database_name=(
+            payload.database_name
+            if payload.database_name is not None
+            else str(getattr(datasource, "database_name", "") or "")
+        ),
+        username=(
+            payload.username
+            if payload.username is not None
+            else str(getattr(datasource, "username", "") or "")
+        ),
+        extra_params=candidate_extra_params,
+    )
+    _assert_managed_file_path(
+        candidate_target,
+        context=context,
+        tenant_id=user.tenant_id,
+    )
+
+    if payload.extra_params is not None:
+        datasource.extra_params = candidate_extra_params
     for field_name in ("name", "host", "port", "database_name", "username"):
         value = getattr(payload, field_name)
         if value is not None:
