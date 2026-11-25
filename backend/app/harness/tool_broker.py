@@ -1,19 +1,21 @@
 """Tool Broker：全系统唯一的受管副作用出口 + Replay Guard 双重防重放。
 
-严格实现项目分析文档 **1.3.3** 的 Replay Guard 闭环与 T4.4 的 Commit 协议：
+严格实现项目分析文档 **1.3.3** 与 Wave 0 Contract C 的 Replay Guard 闭环：
 
 1. **Step 1 密码学验签**：Ed25519 公钥验签 + 有效期/工具名/制品 SHA256 声明核对；
-2. **Step 2 Redis 原子拦截**：``SET harness:cap:replay:{jti} "CONSUMED" NX EX 600``；
-3. **Step 3 PostgreSQL 事务级落盘**：``UPDATE capability_tokens SET status='CONSUMED',
-   consumed_at=now(), consumed_by_run_id=:run_id WHERE jti=:jti AND
-   status='ISSUED' AND expires_at > now()``，``rowcount != 1`` 即拒绝。
+2. **Step 2 PostgreSQL 优先条件更新（PG-First）**：``UPDATE capability_tokens SET
+   status='CONSUMED', consumed_at=:now, consumed_by_run_id=:run_id WHERE jti=:jti AND
+   status='ISSUED' AND expires_at > :now``，``rowcount != 1`` 即拒绝且不污染 Redis；
+3. **Step 3 Redis 原子拦截**：``SET harness:cap:replay:{jti} "CONSUMED" NX EX 600``，
+   若 Redis 返回 False 或不可用则立即回滚数据库事务（令牌保持 ``ISSUED``）。
 
 ``commit_and_enqueue_execution`` 在**同一个数据库事务**内完成：
 
 - 服务端二次重算 ``version_sha256`` 与 ``preparation_fingerprint``（与冻结值不一致即
   403 并写入 ``SECURITY_FINGERPRINT_MISMATCH`` / ``VERSION_SHA256_MISMATCH``）；
 - 重新校验四眼审批槽位与审批签名哈希；
-- 签发 300 秒 Ed25519 单次 Capability Token 并核销（``ISSUED -> CONSUMED``）；
+- 签发 300 秒 Ed25519 单次 Capability Token 并以 ``ISSUED`` 状态落库（**禁止在入队前
+  提前核销**，交由数据面 Worker 认领执行时通过 ``ReplayGuard.consume_once`` 核销）；
 - 创建 ``ExecutionRun(status='QUEUED')``；
 - 写入 ``TransactionalOutbox(DISPATCH_SEATUNNEL_JOB)``；
 - 追加 ``EvidenceLedger(COMMIT_AND_CAPABILITY_ISSUED)``；
@@ -43,6 +45,7 @@ from app.harness.approval_service import (
     expire_preparation_if_needed,
 )
 from app.harness.capability_issuer import (
+    HARNESS_TOOL_ROLLBACK,
     HARNESS_TOOL_SEATUNNEL,
     CapabilityIssuer,
     CapabilityTokenClaims,
@@ -79,6 +82,7 @@ __all__ = [
     "CAPABILITY_CONSUMED",
     "COMMIT_AND_CAPABILITY_ISSUED",
     "REPLAY_KEY_PREFIX",
+    "ROLLBACK_CAPABILITY_ISSUED",
     "SECURITY_FINGERPRINT_MISMATCH",
     "SECURITY_REPLAY_BLOCKED",
     "SECURITY_VERSION_TAMPERED",
@@ -100,6 +104,7 @@ SECURITY_FINGERPRINT_MISMATCH = "SECURITY_FINGERPRINT_MISMATCH"
 SECURITY_VERSION_TAMPERED = "SECURITY_VERSION_TAMPERED"
 SECURITY_APPROVAL_TAMPERED = "SECURITY_APPROVAL_TAMPERED"
 COMMIT_AND_CAPABILITY_ISSUED = "COMMIT_AND_CAPABILITY_ISSUED"
+ROLLBACK_CAPABILITY_ISSUED = "ROLLBACK_CAPABILITY_ISSUED"
 CAPABILITY_CONSUMED = "CAPABILITY_CONSUMED"
 
 
@@ -187,7 +192,11 @@ class ReplayGuard:
     key_prefix: str = REPLAY_KEY_PREFIX
 
     def __post_init__(self) -> None:
-        if not isinstance(self.redis_ttl_seconds, int) or self.redis_ttl_seconds < 300:
+        if (
+            isinstance(self.redis_ttl_seconds, bool)
+            or not isinstance(self.redis_ttl_seconds, int)
+            or self.redis_ttl_seconds < 300
+        ):
             raise ValueError("Replay Guard Redis TTL 必须 >= 300 秒")
         if not self.key_prefix:
             raise ValueError("Replay Guard key_prefix 不得为空")
@@ -197,8 +206,24 @@ class ReplayGuard:
             raise ValueError("jti 不得为空")
         return f"{self.key_prefix}{jti}"
 
+    async def exists_in_redis(self, redis: Any, jti: str) -> bool:
+        """Fail-closed 前置探查：仅校验 Redis 可用性并可选检查 ``EXISTS``，绝不写入 Redis。"""
+        if redis is None:
+            raise ReplayGuardUnavailableError("Redis 客户端未注入")
+        exists_fn = getattr(redis, "exists", None)
+        if not callable(exists_fn):
+            return False
+        try:
+            return bool(await exists_fn(self.key_for(jti)))
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 任何 Redis 故障都必须失败关闭
+            raise ReplayGuardUnavailableError(
+                f"Redis EXISTS 调用失败：{type(exc).__name__}"
+            ) from exc
+
     async def reserve_in_redis(self, redis: Any, jti: str) -> bool:
-        """Step 2：``SET key "CONSUMED" NX EX ttl``；返回 ``True`` 表示抢到首次消费权。"""
+        """Step 3：``SET key "CONSUMED" NX EX ttl``；返回 ``True`` 表示抢到首次消费权。"""
         if redis is None:
             raise ReplayGuardUnavailableError("Redis 客户端未注入")
         try:
@@ -225,18 +250,35 @@ class ReplayGuard:
         run_id: uuid.UUID | None = None,
         now: datetime | None = None,
     ) -> int:
-        """同时完成 Redis 拦截与 PostgreSQL 状态核销；任一失败即抛 403。"""
+        """PG-first 双重防重放消费：先条件更新 DB，再写 Redis；Redis 失败即回滚 DB。"""
         moment = now or datetime.now(UTC)
-        if not await self.reserve_in_redis(redis, jti):
+
+        # 1) Fail-closed check: verify Redis available & optional EXISTS (never writes Redis)
+        if await self.exists_in_redis(redis, jti):
             raise CapabilityReplayAttackError(
                 jti,
-                "Redis SETNX 命中：该 jti 已被消费（并发或重放）",
+                "Redis EXISTS 命中：该 jti 已被消费（并发或重放）",
             )
+
+        # 2) Execute PostgreSQL/DB conditional update FIRST (do NOT poison Redis on rowcount != 1)
         rowcount = await db.consume_capability_token(jti, run_id=run_id, now=moment)
         if rowcount != 1:
             raise CapabilityReplayAttackError(
                 jti,
                 "PostgreSQL 条件更新 rowcount != 1：令牌不存在、已消费或已过期",
+            )
+
+        # 3) Acquire Redis replay guard AFTER DB update; rollback DB on failure
+        try:
+            reserved = await self.reserve_in_redis(redis, jti)
+        except Exception:
+            await db.rollback()
+            raise
+        if not reserved:
+            await db.rollback()
+            raise CapabilityReplayAttackError(
+                jti,
+                "Redis SETNX 命中：该 jti 已被消费（并发或重放）",
             )
         return rowcount
 
@@ -262,7 +304,8 @@ class ToolBroker:
         preparation_id: uuid.UUID,
         operator_context: UserContext,
     ) -> CommitExecutionResponse:
-        """Operator 触发 Commit：签发单次令牌、核销、创建运行实例并原子投递。"""
+        """Operator 触发 Commit：签发 ISSUED 令牌、创建运行实例并原子投递（Worker 核销）。"""
+        _ = redis
         now = datetime.now(UTC)
 
         # ------------------------------------------------------- 1) 角色校验
@@ -422,20 +465,7 @@ class ToolBroker:
         )
         await db.add_execution_run(run)
 
-        # --------------------------------- 7) 令牌核销（双重防重放）
-        try:
-            await self.replay_guard.consume_once(
-                db,
-                redis,
-                jti=issued.jti,
-                run_id=run_id,
-                now=now,
-            )
-        except CapabilityReplayAttackError:
-            await self._record_replay_blocked(db, issued.payload, issued.token)
-            raise
-
-        # ------------------------------------ 8) 状态迁移 + 原子投递
+        # ------------------------- 7) 状态迁移 + 原子投递（令牌保持 ISSUED，由 Worker 核销）
         preparation.status = PreparationStatusEnum.COMMITTED
         preparation.updated_at = now
 
@@ -453,6 +483,7 @@ class ToolBroker:
                 "preparation_fingerprint": stored_fingerprint,
                 "capability_jti": issued.jti,
                 "capability_token_str": issued.token,
+                "capability_expires_at": issued.expires_at.isoformat(),
                 "tool": HARNESS_TOOL_SEATUNNEL,
                 "environment": str(environment_value),
                 "scope": scope,
@@ -483,7 +514,7 @@ class ToolBroker:
             timestamp=now,
         )
 
-        # ------------------------- 9) 单事务提交（红线第 6 条）
+        # ------------------------- 8) 单事务提交（红线第 6 条）
         await db.commit()
 
         return CommitExecutionResponse(
@@ -498,6 +529,98 @@ class ToolBroker:
             execution_status=ExecutionStatusEnum.QUEUED,
             capability_expires_at=issued.expires_at,
         )
+
+    # -------------------------------------------------------------- rollback
+    async def issue_rollback_capability(
+        self,
+        db: HarnessStore,
+        *,
+        preparation_id: uuid.UUID,
+        execution_run_id: uuid.UUID,
+        operator_context: UserContext,
+        artifact_sha256: str,
+        scope: Mapping[str, Any],
+    ) -> tuple[str, str]:
+        """签发受管回滚单次能力令牌（仅落库 ``ISSUED`` + 账本，不写 Redis/不提前核销）。"""
+        now = datetime.now(UTC)
+
+        if RoleEnum.OPERATOR not in operator_context.roles:
+            raise _http_error(status.HTTP_403_FORBIDDEN, "RBAC_OPERATOR_ROLE_REQUIRED")
+
+        preparation = await db.get_preparation(preparation_id)
+        if preparation is None or _as_uuid(_attr(preparation, "tenant_id")) != (
+            operator_context.tenant_id
+        ):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
+        if operator_context.project_id is not None and _attr(
+            preparation, "project_id", None
+        ) not in (None, operator_context.project_id):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "PREPARATION_NOT_FOUND")
+
+        if not isinstance(scope, Mapping):
+            raise _http_error(
+                status.HTTP_403_FORBIDDEN,
+                "CAPABILITY_TOKEN_CLAIM_MISMATCH",
+            )
+        run_id_str = str(execution_run_id)
+        if "execution_run_id" in scope and str(scope["execution_run_id"]) != run_id_str:
+            raise _http_error(
+                status.HTTP_403_FORBIDDEN,
+                "CAPABILITY_TOKEN_CLAIM_MISMATCH",
+            )
+        issued_scope = dict(scope)
+        issued_scope["execution_run_id"] = run_id_str
+
+        version_id = _attr(preparation, "pipeline_version_id", None)
+        if version_id is not None:
+            version = await db.get_pipeline_version(_as_uuid(version_id))
+            if version is not None and (
+                str(_attr(version, "version_sha256")) != str(artifact_sha256)
+            ):
+                raise VersionArtifactMismatchError(
+                    "回滚请求的 artifact_sha256 与准备单关联制品不一致"
+                )
+
+        stored_scope = _attr(preparation, "resource_scope_json", {}) or {}
+        if not isinstance(stored_scope, Mapping):
+            stored_scope = {}
+        environment_value = str(stored_scope.get("_environment") or "PROD")
+        preparation_fingerprint = str(_attr(preparation, "preparation_fingerprint"))
+
+        issued = await self.issuer.issue(
+            db,
+            tenant_id=_as_uuid(_attr(preparation, "tenant_id")),
+            operator_id=operator_context.user_id,
+            tool=HARNESS_TOOL_ROLLBACK,
+            environment=environment_value,
+            preparation_id=_as_uuid(_attr(preparation, "id")),
+            preparation_fingerprint=preparation_fingerprint,
+            artifact_sha256=str(artifact_sha256),
+            scope=issued_scope,
+            issued_at=now,
+        )
+
+        await self.ledger.append_event(
+            db,
+            _as_uuid(_attr(preparation, "tenant_id")),
+            operator_context.user_id,
+            ROLLBACK_CAPABILITY_ISSUED,
+            str(artifact_sha256),
+            {
+                "preparation_id": str(_as_uuid(_attr(preparation, "id"))),
+                "execution_run_id": run_id_str,
+                "capability_jti": issued.jti,
+                "tool": HARNESS_TOOL_ROLLBACK,
+                "operator_id": str(operator_context.user_id),
+                "artifact_sha256": str(artifact_sha256),
+                "issued_at": now.isoformat(),
+                "capability_expires_at": issued.expires_at.isoformat(),
+                "reason": "OPERATOR 触发受管回滚",
+            },
+            timestamp=now,
+        )
+        await db.commit()
+        return issued.token, issued.jti
 
     # ------------------------------------------------------- token consumption
     async def invoke_with_capability(

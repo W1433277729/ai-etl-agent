@@ -8,8 +8,9 @@
 - 声明绑定：``jti`` / ``iss`` / ``sub`` / ``tenant_id`` / ``tool`` / ``env`` /
   ``prep_id`` / ``prep_fp`` / ``artifact_sha256`` / ``scope`` / ``once = true``；
 - 私钥只驻留控制面（``CapabilityIssuer``），``CapabilityVerifier`` 使用公钥验签；
-- 签发后立即写入 ``capability_tokens`` 表（``status = ISSUED``），由 ``ToolBroker``
-  在同一个数据库事务内核销为 ``CONSUMED``。
+- 签发后立即写入 ``capability_tokens`` 表（``status = ISSUED``），禁止在入队前
+  提前核销；由数据面 Worker 认领执行时通过 ``ReplayGuard.consume_once``
+  以 PostgreSQL 条件更新优先 + Redis SETNX 原子核销为 ``CONSUMED``。
 
 任何格式错误、签名不匹配、TTL 被放宽、声明不匹配都统一抛出 403 结构化错误。
 """
