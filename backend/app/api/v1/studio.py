@@ -23,14 +23,13 @@ Ed25519 写入适配器满足 T3.4 的冻结闭环，后续可通过同一接口
 
 from __future__ import annotations
 
-import hashlib
+import inspect
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import lru_cache
 from typing import Any, Protocol
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -41,10 +40,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
-from app.core.crypto_canonical import Ed25519KeyManager, canonical_json_bytes
+from app.core.crypto_canonical import Ed25519KeyManager
 from app.core.database import get_db, get_session_factory
 from app.core.redis_client import get_redis_client
 from app.core.security import UserContext, get_current_user, require_roles
+from app.harness.evidence_ledger import (
+    EvidenceLedgerService,
+    LedgerStore,
+    build_ledger_block,
+    get_evidence_ledger_service,
+    get_ledger_key_manager,
+)
 from app.langgraph_agent.graph import (
     GraphConfigurationError,
     GraphRuntime,
@@ -127,7 +133,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/studio", tags=["studio"])
 
 ARTIFACT_VERSION_FROZEN = "ARTIFACT_VERSION_FROZEN"
-_ZERO_HASH = "0" * 64
 _GATE_FAILED_STATUS = ConversationWorkflowStatusEnum.GATE_FAILED.value
 _COMPLETED_STATUS = ConversationWorkflowStatusEnum.COMPLETED.value
 _MAX_MESSAGE_LENGTH = 4000
@@ -246,33 +251,18 @@ def build_frozen_ledger_entry(
     timestamp: datetime,
     key_manager: Ed25519KeyManager,
 ) -> dict[str, Any]:
-    """按 1.3.4 公式构造一条 ``ARTIFACT_VERSION_FROZEN`` 账本记录。"""
-    if seq_no < 1:
-        raise ValueError("ledger seq_no 必须从 1 开始")
-    if len(prev_hash) != 64:
-        raise ValueError("prev_hash 必须是 64 位十六进制字符串")
-    timestamp_iso = (
-        timestamp.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    """兼容委托包装：直接复用 ``EvidenceLedgerService`` 的 ``build_ledger_block``。"""
+    return build_ledger_block(
+        tenant_id=tenant_id,
+        actor_id=actor_id,
+        event_type=ARTIFACT_VERSION_FROZEN,
+        artifact_hash=artifact_hash,
+        payload=payload,
+        seq_no=seq_no,
+        prev_hash=prev_hash,
+        signing_key=key_manager,
+        timestamp=timestamp,
     )
-    canonical_payload = canonical_json_bytes(dict(payload)).decode("utf-8")
-    preimage = (
-        f"{prev_hash}|{seq_no}|{tenant_id}|{timestamp_iso}|{actor_id}|"
-        f"{ARTIFACT_VERSION_FROZEN}|{artifact_hash}|{canonical_payload}"
-    ).encode()
-    current_hash = hashlib.sha256(preimage).hexdigest()
-    signature = key_manager.sign_detached(current_hash.encode("utf-8"))
-    return {
-        "tenant_id": tenant_id,
-        "seq_no": seq_no,
-        "prev_hash": prev_hash,
-        "current_hash": current_hash,
-        "timestamp_iso": timestamp,
-        "actor_id": actor_id,
-        "event_type": ARTIFACT_VERSION_FROZEN,
-        "artifact_hash": artifact_hash,
-        "payload_canonical_json": canonical_payload,
-        "ed25519_signature": signature,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -353,9 +343,14 @@ class StudioStore(Protocol):
         status: str | None = None,
     ) -> None: ...
 
-    async def latest_ledger_entry(self, tenant_id: uuid.UUID) -> Any | None: ...
+    async def latest_ledger_entry(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Any | None: ...
 
-    async def add_ledger_entry(self, payload: Mapping[str, Any]) -> None: ...
+    async def add_ledger_entry(self, payload: Mapping[str, Any]) -> Any: ...
 
     async def find_ledger_by_artifact(
         self,
@@ -580,20 +575,28 @@ class SqlAlchemyStudioStore:
         return list(result.scalars().all())
 
     # ------------------------------------------------------------------ ledger
-    async def latest_ledger_entry(self, tenant_id: uuid.UUID) -> Any | None:
-        result = await self._session.execute(
+    async def latest_ledger_entry(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Any | None:
+        stmt = (
             select(EvidenceLedger)
             .where(EvidenceLedger.tenant_id == tenant_id)
             .order_by(EvidenceLedger.seq_no.desc())
             .limit(1)
-            .with_for_update()
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def add_ledger_entry(self, payload: Mapping[str, Any]) -> None:
+    async def add_ledger_entry(self, payload: Mapping[str, Any]) -> Any:
         entry = EvidenceLedger(**dict(payload))
         self._session.add(entry)
         await self._session.flush()
+        return entry
 
     async def find_ledger_by_artifact(
         self,
@@ -778,33 +781,52 @@ def get_graph_runner(
     )
 
 
-@lru_cache(maxsize=4)
-def _key_manager_for(
-    private_key_pem: str | None,
-    public_key_pem: str | None,
-    key_id: str,
-) -> Ed25519KeyManager:
-    return Ed25519KeyManager(
-        private_key_pem=private_key_pem,
-        public_key_pem=public_key_pem,
-        key_id=key_id,
-    )
-
-
-def get_ledger_key_manager(
-    settings: Settings = Depends(get_settings),
-) -> Ed25519KeyManager:
-    """证据账本签名密钥；测试可覆盖为固定密钥对以验证签名。"""
-    return _key_manager_for(
-        settings.ed25519_private_key_pem,
-        settings.ed25519_public_key_pem,
-        settings.ed25519_key_id,
-    )
-
-
 # ---------------------------------------------------------------------------
 # 服务层
 # ---------------------------------------------------------------------------
+class _StudioLedgerStoreAdapter:
+    """将 ``StudioStore`` 适配为 ``LedgerStore``，兼容未声明 ``for_update`` 的测试桩。"""
+
+    def __init__(self, store: StudioStore) -> None:
+        self._store = store
+        params = inspect.signature(store.latest_ledger_entry).parameters
+        self._supports_for_update = "for_update" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+
+    async def latest_ledger_entry(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> Any | None:
+        if self._supports_for_update:
+            return await self._store.latest_ledger_entry(tenant_id, for_update=for_update)
+        return await self._store.latest_ledger_entry(tenant_id)
+
+    async def add_ledger_entry(self, entry: Mapping[str, Any]) -> Any:
+        saved = await self._store.add_ledger_entry(entry)
+        return saved if saved is not None else dict(entry)
+
+    async def list_ledger_entries(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> Sequence[Any]:
+        reader = getattr(self._store, "list_ledger_entries", None)
+        if callable(reader):
+            return await reader(tenant_id, limit=limit, offset=offset)
+        raise NotImplementedError("StudioStore does not implement list_ledger_entries")
+
+    async def count_ledger_entries(self, tenant_id: uuid.UUID) -> int:
+        counter = getattr(self._store, "count_ledger_entries", None)
+        if callable(counter):
+            return int(await counter(tenant_id))
+        raise NotImplementedError("StudioStore does not implement count_ledger_entries")
+
+
 @dataclass(slots=True)
 class _ChatContext:
     """一次 Chat 的准备工作（Pipeline / Session / 元数据 / 初始状态）。"""
@@ -823,6 +845,7 @@ class StudioService:
     runner: StudioGraphRunner
     key_manager: Ed25519KeyManager
     event_bus: StudioEventBus | None = None
+    ledger_service: EvidenceLedgerService | None = None
 
     # --------------------------------------------------------------- pipeline
     async def create_pipeline(
@@ -1239,12 +1262,6 @@ class StudioService:
             "target_datasource_id": str(target_ds_id),
             "created_by": str(user.user_id),
         }
-        ledger_entry = await self._next_ledger_entry(
-            tenant_id=user.tenant_id,
-            actor_id=user.user_id,
-            artifact_hash=version_sha256,
-            payload=ledger_payload,
-        )
         version_record: dict[str, Any] = {
             "id": version_id,
             "pipeline_id": pipeline_id,
@@ -1260,9 +1277,18 @@ class StudioService:
             "created_by": user.user_id,
             "created_at": datetime.now(UTC),
         }
+        ledger_service = self.ledger_service or EvidenceLedgerService(self.key_manager)
+        ledger_store: LedgerStore = _StudioLedgerStoreAdapter(self.store)
         try:
             await self.store.add_version(version_record)
-            await self.store.add_ledger_entry(ledger_entry)
+            ledger_entry = await ledger_service.append_event(
+                ledger_store,
+                user.tenant_id,
+                user.user_id,
+                ARTIFACT_VERSION_FROZEN,
+                version_sha256,
+                ledger_payload,
+            )
             await self.store.update_pipeline(
                 pipeline_id,
                 current_version_id=version_id,
@@ -1288,8 +1314,8 @@ class StudioService:
             version_no=version_no,
             version_sha256=version_sha256,
             gate_status="PASSED",
-            ledger_seq_no=int(ledger_entry["seq_no"]),
-            ledger_hash=str(ledger_entry["current_hash"]),
+            ledger_seq_no=int(_attr(ledger_entry, "seq_no")),
+            ledger_hash=str(_attr(ledger_entry, "current_hash")),
         )
 
     async def _existing_freeze_response(
@@ -1314,28 +1340,6 @@ class StudioService:
             gate_status="PASSED",
             ledger_seq_no=int(_attr(ledger, "seq_no")),
             ledger_hash=str(_attr(ledger, "current_hash")),
-        )
-
-    async def _next_ledger_entry(
-        self,
-        *,
-        tenant_id: uuid.UUID,
-        actor_id: uuid.UUID,
-        artifact_hash: str,
-        payload: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        previous = await self.store.latest_ledger_entry(tenant_id)
-        seq_no = int(_attr(previous, "seq_no", 0)) + 1 if previous is not None else 1
-        prev_hash = str(_attr(previous, "current_hash")) if previous is not None else _ZERO_HASH
-        return build_frozen_ledger_entry(
-            tenant_id=tenant_id,
-            actor_id=actor_id,
-            artifact_hash=artifact_hash,
-            payload=payload,
-            seq_no=seq_no,
-            prev_hash=prev_hash,
-            timestamp=datetime.now(UTC),
-            key_manager=self.key_manager,
         )
 
     # ------------------------------------------------------------------ query
@@ -1493,8 +1497,14 @@ def get_studio_service(
     store: StudioStore = Depends(get_studio_store),
     runner: StudioGraphRunner = Depends(get_graph_runner),
     key_manager: Ed25519KeyManager = Depends(get_ledger_key_manager),
+    ledger_service: EvidenceLedgerService = Depends(get_evidence_ledger_service),
 ) -> StudioService:
-    return StudioService(store=store, runner=runner, key_manager=key_manager)
+    return StudioService(
+        store=store,
+        runner=runner,
+        key_manager=key_manager,
+        ledger_service=ledger_service,
+    )
 
 
 #: 流式端点使用的服务作用域工厂（每次流式请求独立数据库会话）。
@@ -1515,6 +1525,7 @@ def get_studio_stream_factory(
     request: Request,
     settings: Settings = Depends(get_settings),
     key_manager: Ed25519KeyManager = Depends(get_ledger_key_manager),
+    ledger_service: EvidenceLedgerService = Depends(get_evidence_ledger_service),
     event_bus: StudioEventBus = Depends(get_studio_event_bus),
 ) -> StudioServiceFactory:
     """构造流式请求专属的 ``StudioService`` 作用域。
@@ -1539,6 +1550,7 @@ def get_studio_stream_factory(
                     ),
                     key_manager=key_manager,
                     event_bus=event_bus,
+                    ledger_service=ledger_service,
                 )
 
         return scope()
