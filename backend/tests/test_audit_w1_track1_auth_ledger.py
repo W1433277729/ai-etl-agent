@@ -21,7 +21,6 @@ from app.api.v1.studio import (
     ARTIFACT_VERSION_FROZEN,
     SqlAlchemyStudioStore,
     StudioStore,
-    build_frozen_ledger_entry,
     get_graph_runner,
     get_studio_store,
 )
@@ -520,23 +519,15 @@ def test_w1_x01_studio_removes_key_cache_and_shares_ephemeral_ledger_key() -> No
     assert "for_update" in sql_sig.parameters
     assert sql_sig.parameters["for_update"].default is False
 
-    # 3) 验证 build_frozen_ledger_entry 兼容委托与 build_ledger_block 完全一致
+    # 3) 验证兼容包装已移除且 build_ledger_block 直接产出冻结事件区块
+    assert not hasattr(studio_module, "build_frozen_ledger_entry")
     km = resolve_ledger_key_manager(Settings(app_env="test", ed25519_key_id="w1-compat-key"))
     ts = datetime(2026, 11, 25, 1, 2, 3, 456789, tzinfo=UTC)
     tid = uuid.uuid4()
     aid = uuid.uuid4()
     art = "b" * 64
     payload = {"pipeline_id": str(uuid.uuid4()), "version_no": 1}
-    assert build_frozen_ledger_entry(
-        tenant_id=tid,
-        actor_id=aid,
-        artifact_hash=art,
-        payload=payload,
-        seq_no=1,
-        prev_hash=GENESIS_PREV_HASH,
-        timestamp=ts,
-        key_manager=km,
-    ) == build_ledger_block(
+    block = build_ledger_block(
         tenant_id=tid,
         actor_id=aid,
         event_type=ARTIFACT_VERSION_FROZEN,
@@ -547,6 +538,8 @@ def test_w1_x01_studio_removes_key_cache_and_shares_ephemeral_ledger_key() -> No
         signing_key=km,
         timestamp=ts,
     )
+    assert block["event_type"] == ARTIFACT_VERSION_FROZEN
+    assert block["artifact_hash"] == art
 
 
 async def test_w1_x01_freeze_and_harness_events_verify_under_unset_pem() -> None:

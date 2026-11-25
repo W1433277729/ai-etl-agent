@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,7 +25,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import UserContext, get_current_user
+from app.core.projects import get_project_user_context
+from app.core.security import UserContext
 from app.models.datasource import DataSource, MetadataProfile
 from app.models.enums import ExecutionStatusEnum, PreparationStatusEnum
 from app.models.execution import ExecutionRun
@@ -85,9 +87,20 @@ class OverviewCounts:
 class OverviewRepository(Protocol):
     """总览聚合数据访问端口。"""
 
-    async def summarize(self, tenant_id: uuid.UUID) -> OverviewCounts:
-        """返回当前租户的聚合计数。"""
+    async def summarize(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID | None = None,
+    ) -> OverviewCounts:
+        """返回当前租户（或项目）的聚合计数。"""
         ...
+
+
+def _project_filter(column: Any, project_id: uuid.UUID | None) -> tuple[Any, ...]:
+    if project_id is None:
+        return ()
+    return ((column == project_id) | column.is_(None),)
 
 
 class SqlAlchemyOverviewRepository:
@@ -98,21 +111,36 @@ class SqlAlchemyOverviewRepository:
             raise ValueError("OverviewRepository 需要有效的 AsyncSession")
         self._session = session
 
-    async def summarize(self, tenant_id: uuid.UUID) -> OverviewCounts:
+    async def summarize(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        project_id: uuid.UUID | None = None,
+    ) -> OverviewCounts:
+        ds_project = _project_filter(DataSource.project_id, project_id)
+        exec_project = _project_filter(ExecutionRun.project_id, project_id)
+        pipeline_project = _project_filter(Pipeline.project_id, project_id)
+        prep_project = _project_filter(Preparation.project_id, project_id)
+
         type_distribution = await self._grouped_count(
             DataSource.ds_type,
             DataSource.tenant_id == tenant_id,
+            *ds_project,
         )
         environment_distribution = await self._grouped_count(
             DataSource.environment,
             DataSource.tenant_id == tenant_id,
+            *ds_project,
         )
         execution_distribution = await self._grouped_count(
             ExecutionRun.status,
             ExecutionRun.tenant_id == tenant_id,
+            *exec_project,
         )
         pipeline_total = await self._scalar_count(
-            select(func.count()).select_from(Pipeline).where(Pipeline.tenant_id == tenant_id)
+            select(func.count())
+            .select_from(Pipeline)
+            .where(Pipeline.tenant_id == tenant_id, *pipeline_project)
         )
         pending_approval_total = await self._scalar_count(
             select(func.count())
@@ -120,13 +148,14 @@ class SqlAlchemyOverviewRepository:
             .where(
                 Preparation.tenant_id == tenant_id,
                 Preparation.status.in_(_PENDING_APPROVAL_STATUSES),
+                *prep_project,
             )
         )
         metadata_profile_total = await self._scalar_count(
             select(func.count())
             .select_from(MetadataProfile)
             .join(DataSource, MetadataProfile.datasource_id == DataSource.id)
-            .where(DataSource.tenant_id == tenant_id)
+            .where(DataSource.tenant_id == tenant_id, *ds_project)
         )
         return OverviewCounts(
             datasource_type_distribution=type_distribution,
@@ -164,10 +193,13 @@ def get_overview_repository(
     summary="总览工作台聚合指标",
 )
 async def get_overview_summary(
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     repository: OverviewRepository = Depends(get_overview_repository),
 ) -> OverviewSummaryResponse:
-    counts = await repository.summarize(user.tenant_id)
+    if user.project_id is not None and "project_id" in inspect.signature(repository.summarize).parameters:
+        counts = await repository.summarize(user.tenant_id, project_id=user.project_id)
+    else:
+        counts = await repository.summarize(user.tenant_id)
     distribution = dict(counts.execution_status_distribution)
     execution_total = sum(distribution.values())
     succeeded = distribution.get(ExecutionStatusEnum.SUCCEEDED.value, 0)

@@ -716,21 +716,22 @@ async def test_evidence_ledger_chain_and_tamper_detection() -> None:
     # ------------------------------------------------------------------
     # 10) 与 T3.4 版本冻结账本区块的公式兼容性（同一 1.3.4 公式）
     # ------------------------------------------------------------------
-    from app.api.v1.studio import ARTIFACT_VERSION_FROZEN, build_frozen_ledger_entry
+    from app.api.v1.studio import ARTIFACT_VERSION_FROZEN
 
     compat_store = _MemoryLedgerStore()
     compat_tenant = uuid.uuid4()
     compat_actor = uuid.uuid4()
     compat_artifact = _artifact("version-freeze")
-    frozen_block = build_frozen_ledger_entry(
+    frozen_block = build_ledger_block(
         tenant_id=compat_tenant,
         actor_id=compat_actor,
+        event_type=ARTIFACT_VERSION_FROZEN,
         artifact_hash=compat_artifact,
         payload={"pipeline_id": str(uuid.uuid4()), "version_sha256": compat_artifact},
         seq_no=1,
         prev_hash=GENESIS_PREV_HASH,
+        signing_key=key_manager,
         timestamp=datetime(2026, 11, 12, 9, 15, 2, 123456, tzinfo=UTC),
-        key_manager=key_manager,
     )
     await compat_store.add_ledger_entry(frozen_block)
     compat_report = await service.verify_tenant_chain(compat_store, compat_tenant)

@@ -28,16 +28,19 @@ from typing import Any, Protocol
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.core.projects import get_project_user_context
 from app.core.redis_client import redis_metrics_series_key
 from app.core.secret_provider import (
     SqlAlchemySecretReferenceRepository,
     create_secret_provider,
 )
-from app.core.security import UserContext, get_current_user
+from app.core.security import UserContext
+from app.models.execution import ExecutionRun
 from app.harness.capability_issuer import (
     CapabilityVerifier,
     get_capability_verifier,
@@ -361,22 +364,45 @@ async def list_executions(
     status_filter: ExecutionStatusEnum | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
 ) -> Any:
-    records = await store.list_execution_runs(
-        user.tenant_id,
-        status=status_filter,
-        limit=limit,
-        offset=offset,
-    )
-    records = [record for record in records if _run_in_project(record, user.project_id)]
+    if user.project_id is not None and isinstance(store, SqlAlchemyExecutionStore):
+        project_filter = (ExecutionRun.project_id == user.project_id) | (
+            ExecutionRun.project_id.is_(None)
+        )
+        stmt = select(ExecutionRun).where(
+            ExecutionRun.tenant_id == user.tenant_id,
+            project_filter,
+        )
+        count_stmt = (
+            select(func.count())
+            .select_from(ExecutionRun)
+            .where(
+                ExecutionRun.tenant_id == user.tenant_id,
+                project_filter,
+            )
+        )
+        if status_filter is not None:
+            stmt = stmt.where(ExecutionRun.status == status_filter)
+            count_stmt = count_stmt.where(ExecutionRun.status == status_filter)
+        stmt = stmt.order_by(ExecutionRun.created_at.desc()).limit(limit).offset(offset)
+        records = list((await store.session.execute(stmt)).scalars().all())
+        total = int((await store.session.execute(count_stmt)).scalar_one())
+    else:
+        records = await store.list_execution_runs(
+            user.tenant_id,
+            status=status_filter,
+            limit=limit,
+            offset=offset,
+        )
+        records = [record for record in records if _run_in_project(record, user.project_id)]
+        total = (
+            len(records)
+            if user.project_id is not None
+            else await store.count_execution_runs(user.tenant_id, status=status_filter)
+        )
     items = [await _run_view(store, record) for record in records]
-    total = (
-        len(items)
-        if user.project_id is not None
-        else await store.count_execution_runs(user.tenant_id, status=status_filter)
-    )
     return ExecutionListResponse(items=items, total=int(total))
 
 
@@ -388,7 +414,7 @@ async def list_executions(
 @_structured_errors
 async def get_execution_detail(
     run_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
     counter: TableRowCounter = Depends(execution_table_row_counter),
     redis: Any = Depends(get_redis_client),
@@ -448,7 +474,7 @@ async def get_execution_detail(
 async def abort_execution(
     run_id: uuid.UUID,
     payload: AbortExecutionRequest,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
     context: WorkerContext = Depends(get_worker_context),
 ) -> Any:
@@ -568,7 +594,7 @@ async def _control_run(
 )
 async def pause_execution(
     run_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
     redis: Any = Depends(get_redis_client),
 ) -> Any:
@@ -582,7 +608,7 @@ async def pause_execution(
 )
 async def resume_execution(
     run_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
     redis: Any = Depends(get_redis_client),
 ) -> Any:
@@ -596,7 +622,7 @@ async def resume_execution(
 )
 async def get_execution_logs(
     run_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
 ) -> Any:
     run = await store.get_execution_run(run_id)
@@ -627,7 +653,7 @@ async def get_execution_logs(
 async def rollback_execution(
     run_id: uuid.UUID,
     payload: RollbackExecutionRequest | None = None,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: ExecutionStore = Depends(get_execution_store),
     context: WorkerContext = Depends(get_worker_context),
     broker: ToolBroker = Depends(get_tool_broker),

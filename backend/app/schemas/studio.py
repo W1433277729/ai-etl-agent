@@ -107,7 +107,7 @@ class PipelineCreateRequest(BaseModel):
 class StudioPipelineResponse(BaseModel):
     """流水线元数据响应。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
 
     id: uuid.UUID
     tenant_id: uuid.UUID
@@ -120,6 +120,34 @@ class StudioPipelineResponse(BaseModel):
     status: PipelineStatusEnum
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_orm_datasource_ids(cls, value: Any) -> Any:
+        if isinstance(value, Mapping):
+            data = dict(value)
+            if "source_datasource_id" not in data and "source_ds_id" in data:
+                data["source_datasource_id"] = data.pop("source_ds_id")
+            if "target_datasource_id" not in data and "target_ds_id" in data:
+                data["target_datasource_id"] = data.pop("target_ds_id")
+            return data
+        if hasattr(value, "source_ds_id") or hasattr(value, "target_ds_id"):
+            return {
+                "id": getattr(value, "id"),
+                "tenant_id": getattr(value, "tenant_id"),
+                "name": getattr(value, "name"),
+                "description": getattr(value, "description", None),
+                "source_datasource_id": getattr(value, "source_datasource_id", None)
+                or getattr(value, "source_ds_id"),
+                "target_datasource_id": getattr(value, "target_datasource_id", None)
+                or getattr(value, "target_ds_id"),
+                "current_version_id": getattr(value, "current_version_id", None),
+                "created_by": getattr(value, "created_by"),
+                "status": getattr(value, "status"),
+                "created_at": getattr(value, "created_at"),
+                "updated_at": getattr(value, "updated_at"),
+            }
+        return value
 
 
 class PipelineListItem(StudioPipelineResponse):

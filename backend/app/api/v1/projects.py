@@ -47,6 +47,45 @@ async def _project_or_404(
     return project
 
 
+async def _require_project_member(
+    db: AsyncSession, user: UserContext, project_id: uuid.UUID
+) -> None:
+    member_id = (
+        await db.execute(
+            select(ProjectMember.id).where(
+                ProjectMember.tenant_id == user.tenant_id,
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == user.user_id,
+            )
+        )
+    ).scalars().first()
+    if member_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="PROJECT_ACCESS_DENIED",
+        )
+
+
+async def _require_target_project_manager(
+    db: AsyncSession, user: UserContext, project_id: uuid.UUID
+) -> None:
+    role_rows = (
+        await db.execute(
+            select(ProjectMember.role).where(
+                ProjectMember.tenant_id == user.tenant_id,
+                ProjectMember.project_id == project_id,
+                ProjectMember.user_id == user.user_id,
+            )
+        )
+    ).scalars().all()
+    project_roles = {RoleEnum(role) for role in role_rows}
+    if not project_roles.intersection(_MANAGER_ROLES):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="RBAC_INSUFFICIENT_ROLE",
+        )
+
+
 async def _view(db: AsyncSession, project: Project) -> ProjectView:
     member_count = (
         await db.execute(
@@ -67,16 +106,23 @@ async def _view(db: AsyncSession, project: Project) -> ProjectView:
     )
 
 
-@router.get("", response_model=ProjectListResponse, summary="查询租户项目列表")
+@router.get("", response_model=ProjectListResponse, summary="查询当前用户所属项目列表")
 async def list_projects(
     user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectListResponse:
+    member_project_ids = select(ProjectMember.project_id).where(
+        ProjectMember.tenant_id == user.tenant_id,
+        ProjectMember.user_id == user.user_id,
+    )
     projects = list(
         (
             await db.execute(
                 select(Project)
-                .where(Project.tenant_id == user.tenant_id)
+                .where(
+                    Project.tenant_id == user.tenant_id,
+                    Project.id.in_(member_project_ids),
+                )
                 .order_by(Project.created_at.asc())
             )
         ).scalars()
@@ -142,10 +188,11 @@ async def create_project(
 async def update_project(
     project_id: uuid.UUID,
     payload: ProjectUpdateRequest,
-    user: UserContext = Depends(require_roles(*_MANAGER_ROLES)),
+    user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectView:
     project = await _project_or_404(db, user.tenant_id, project_id)
+    await _require_target_project_manager(db, user, project_id)
     if payload.name is not None:
         project.name = payload.name
     if payload.description is not None:
@@ -167,6 +214,7 @@ async def list_project_members(
     db: AsyncSession = Depends(get_db),
 ) -> ProjectMemberListResponse:
     await _project_or_404(db, user.tenant_id, project_id)
+    await _require_project_member(db, user, project_id)
     rows = (
         await db.execute(
             select(User, ProjectMember.role)
@@ -211,10 +259,11 @@ async def upsert_project_member(
     project_id: uuid.UUID,
     user_id: uuid.UUID,
     payload: ProjectMemberUpsertRequest,
-    user: UserContext = Depends(require_roles(*_MANAGER_ROLES)),
+    user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProjectMemberView:
     await _project_or_404(db, user.tenant_id, project_id)
+    await _require_target_project_manager(db, user, project_id)
     if user_id == user.user_id:
         raise HTTPException(status_code=409, detail="PROJECT_CANNOT_MUTATE_OWN_ROLES")
     target = (
@@ -268,10 +317,11 @@ async def upsert_project_member(
 async def remove_project_member(
     project_id: uuid.UUID,
     user_id: uuid.UUID,
-    user: UserContext = Depends(require_roles(*_MANAGER_ROLES)),
+    user: UserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     await _project_or_404(db, user.tenant_id, project_id)
+    await _require_target_project_manager(db, user, project_id)
     if user_id == user.user_id:
         raise HTTPException(status_code=409, detail="PROJECT_CANNOT_REMOVE_SELF")
     await db.execute(

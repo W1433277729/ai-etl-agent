@@ -42,12 +42,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.crypto_canonical import Ed25519KeyManager
 from app.core.database import get_db, get_session_factory
+from app.core.projects import get_project_user_context
 from app.core.redis_client import get_redis_client
-from app.core.security import UserContext, get_current_user, require_roles
+from app.core.security import UserContext, require_roles
 from app.harness.evidence_ledger import (
     EvidenceLedgerService,
     LedgerStore,
-    build_ledger_block,
     get_evidence_ledger_service,
     get_ledger_key_manager,
 )
@@ -118,7 +118,6 @@ __all__ = [
     "StudioService",
     "StudioServiceFactory",
     "StudioStore",
-    "build_frozen_ledger_entry",
     "get_graph_runner",
     "get_ledger_key_manager",
     "get_studio_event_bus",
@@ -238,31 +237,6 @@ def _libpq_dsn(database_url: str) -> str:
         if dsn.startswith(prefix):
             return "postgresql://" + dsn[len(prefix) :]
     return dsn
-
-
-def build_frozen_ledger_entry(
-    *,
-    tenant_id: uuid.UUID,
-    actor_id: uuid.UUID,
-    artifact_hash: str,
-    payload: Mapping[str, Any],
-    seq_no: int,
-    prev_hash: str,
-    timestamp: datetime,
-    key_manager: Ed25519KeyManager,
-) -> dict[str, Any]:
-    """兼容委托包装：直接复用 ``EvidenceLedgerService`` 的 ``build_ledger_block``。"""
-    return build_ledger_block(
-        tenant_id=tenant_id,
-        actor_id=actor_id,
-        event_type=ARTIFACT_VERSION_FROZEN,
-        artifact_hash=artifact_hash,
-        payload=payload,
-        seq_no=seq_no,
-        prev_hash=prev_hash,
-        signing_key=key_manager,
-        timestamp=timestamp,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +831,19 @@ class StudioService:
         target = await self.store.get_datasource(payload.target_datasource_id, user.tenant_id)
         if source is None or target is None:
             raise _http_error(status.HTTP_404_NOT_FOUND, "DATASOURCE_NOT_FOUND")
+        source_project_id = _attr(source, "project_id", None)
+        target_project_id = _attr(target, "project_id", None)
+        if user.project_id is not None and (
+            source_project_id not in (None, user.project_id)
+            or target_project_id not in (None, user.project_id)
+        ):
+            raise _http_error(status.HTTP_404_NOT_FOUND, "DATASOURCE_NOT_FOUND")
+        if (
+            source_project_id is not None
+            and target_project_id is not None
+            and source_project_id != target_project_id
+        ):
+            raise _http_error(status.HTTP_409_CONFLICT, "DATASOURCE_PROJECT_MISMATCH")
 
         pipeline = await self.store.create_pipeline(
             tenant_id=user.tenant_id,
@@ -1828,7 +1815,7 @@ async def stream_pipeline_events(
     request: Request,
     last_event_id: str | None = Query(default=None, description="从该事件之后开始回放"),
     last_event_header: str | None = Header(default=None, alias="Last-Event-ID"),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: StudioStore = Depends(get_studio_store),
     event_bus: StudioEventBus = Depends(get_studio_event_bus),
 ) -> StreamingResponse:
@@ -1906,7 +1893,7 @@ async def freeze_version(
 )
 async def list_versions(
     pipeline_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     service: StudioService = Depends(get_studio_service),
 ) -> PipelineVersionListResponse:
     return await service.list_versions(pipeline_id, user)
@@ -1921,7 +1908,7 @@ async def diff_versions(
     pipeline_id: uuid.UUID,
     v1: uuid.UUID = Query(..., description="基线版本 ID"),
     v2: uuid.UUID = Query(..., description="目标版本 ID"),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     service: StudioService = Depends(get_studio_service),
 ) -> VersionDiffResponse:
     return await service.diff_versions(pipeline_id, v1, v2, user)
@@ -1935,7 +1922,7 @@ async def diff_versions(
 async def get_version(
     pipeline_id: uuid.UUID,
     version_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     service: StudioService = Depends(get_studio_service),
 ) -> PipelineVersionDetailResponse:
     return await service.get_version(pipeline_id, version_id, user)

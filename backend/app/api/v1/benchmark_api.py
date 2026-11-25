@@ -89,6 +89,7 @@ DEFAULT_DEMO_DATASET_DIR = Path("var") / "demo_dataset"
 
 _ERROR_MESSAGES: dict[str, str] = {
     "RBAC_INSUFFICIENT_ROLE": "当前角色无权执行该 Benchmark 操作。",
+    "DEMO_SEED_DISABLED_IN_PRODUCTION": "生产环境禁止重置演示环境。",
     "BENCHMARK_REPORT_REQUIRED": "尚无评测报告，请先执行 POST /api/v1/benchmark/run。",
     "BENCHMARK_NO_FAILED_CASES": "最近一次评测全部通过，无需进化安全策略。",
     "BENCHMARK_CASE_UNKNOWN": "指定的评测用例不存在。",
@@ -132,7 +133,7 @@ class BenchmarkPolicyStore(Protocol):
 
 
 class SqlAlchemyBenchmarkPolicyStore:
-    """策略规则的生产实现（按 ``rule_code`` 全局唯一做 upsert）。"""
+    """策略规则的生产实现（按 ``(tenant_id, rule_code)`` 租户作用域唯一做 upsert）。"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -156,7 +157,8 @@ class SqlAlchemyBenchmarkPolicyStore:
         activate: bool,
     ) -> tuple[Any, bool]:
         stmt = select(SecurityPolicyRule).where(
-            SecurityPolicyRule.rule_code == str(draft["rule_code"])
+            SecurityPolicyRule.tenant_id == tenant_id,
+            SecurityPolicyRule.rule_code == str(draft["rule_code"]),
         )
         existing = (await self._session.execute(stmt)).scalar_one_or_none()
         if existing is None:
@@ -183,6 +185,9 @@ class SqlAlchemyBenchmarkPolicyStore:
         existing.updated_at = datetime.now(UTC)
         await self._session.flush()
         return existing, False
+
+    async def commit(self) -> None:
+        await self._session.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -411,8 +416,14 @@ async def run_benchmark_suite(
 @_structured_errors
 async def seed_demo_environment_endpoint(
     user: UserContext = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
     factory: Callable[[], Any] = Depends(get_demo_environment_factory),
 ) -> Any:
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="DEMO_SEED_DISABLED_IN_PRODUCTION",
+        )
     _require_roles(user, RoleEnum.MAKER, RoleEnum.OPERATOR, RoleEnum.SECURITY_APPROVER)
     env: DemoEnvironment = await factory()
     ledger_blocks = await env.ledger.count_entries(env.store, env.tenant_id)
@@ -546,6 +557,12 @@ async def evolve_policies(
         )
         view = _policy_view(record)
         (created if is_new else updated).append(view)
+
+    commit_fn = getattr(store, "commit", None)
+    if callable(commit_fn):
+        await commit_fn()
+    elif getattr(store, "_session", None) is not None:
+        await store._session.commit()
 
     all_rules = await store.list_policy_rules(user.tenant_id)
     total_active = sum(1 for rule in all_rules if bool(getattr(rule, "is_active", True)))

@@ -29,7 +29,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import UserContext, get_current_user
+from app.core.projects import get_project_user_context
+from app.core.security import UserContext
 from app.harness.approval_service import ApprovalService
 from app.harness.evidence_ledger import (
     EvidenceLedgerService,
@@ -170,7 +171,7 @@ def _structured_errors(func: Callable[..., Any]) -> Callable[..., Any]:
 @_structured_errors
 async def prepare_preparation(
     payload: PrepareRequest,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     service: PreparationService = Depends(get_preparation_service),
 ) -> Any:
@@ -196,7 +197,7 @@ async def list_preparations(
     status_filter: PreparationStatusEnum | None = Query(default=None, alias="status"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     service: PreparationService = Depends(get_preparation_service),
 ) -> Any:
@@ -217,7 +218,7 @@ async def list_preparations(
 @_structured_errors
 async def get_preparation(
     preparation_id: uuid.UUID,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     service: PreparationService = Depends(get_preparation_service),
 ) -> Any:
@@ -236,7 +237,7 @@ async def get_preparation(
 async def approve_preparation(
     preparation_id: uuid.UUID,
     payload: ApprovalDecisionRequest,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     service: ApprovalService = Depends(get_approval_service),
 ) -> Any:
@@ -263,7 +264,7 @@ async def approve_preparation(
 async def commit_preparation(
     preparation_id: uuid.UUID,
     payload: CommitRequest | None = None,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     broker: ToolBroker = Depends(get_tool_broker),
     redis: Any = Depends(get_redis_client),
@@ -288,7 +289,7 @@ async def commit_preparation(
 async def list_ledger(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     ledger: EvidenceLedgerService = Depends(get_evidence_ledger_service),
 ) -> Any:
@@ -309,7 +310,7 @@ async def list_ledger(
 @_structured_errors
 async def verify_ledger(
     payload: LedgerVerifyRequest | None = None,
-    user: UserContext = Depends(get_current_user),
+    user: UserContext = Depends(get_project_user_context),
     store: HarnessStore = Depends(get_harness_store),
     ledger: EvidenceLedgerService = Depends(get_evidence_ledger_service),
 ) -> Any:
