@@ -369,6 +369,10 @@ async def auto_repair_node(
         dedup_repaired = _repair_dedup(plan_dict, target, codes, changes)
     deterministic_changed = type_repaired or dedup_repaired
 
+    base_plan_dict = copy.deepcopy(plan_dict)
+    base_quality_dict = copy.deepcopy(quality_dict)
+    base_changes = list(changes)
+
     remaining_errors = _compute_remaining_errors(
         errors,
         changes,
@@ -471,12 +475,32 @@ async def auto_repair_node(
             quality = None
             hocon = None
             if specialist_changed:
+                plan_dict = base_plan_dict
+                quality_dict = base_quality_dict
+                changes = base_changes
+                specialist_changed = False
                 trace_entry = _make_trace_entry(
                     invoked=True,
                     provider=trace_entry.get("provider", "DETERMINISTIC"),
                     fallback_used=True,
-                    summary="SQL 修复专家补丁未通过编译校验，已安全退回",
+                    summary="SQL 修复专家补丁未通过编译校验，已安全回退到确定性修复",
                 )
+                if deterministic_changed or bool(codes & _PURE_RECOMPILE_CODES):
+                    try:
+                        plan = EtlPlan.model_validate(plan_dict)
+                        quality = QualityContract.model_validate(quality_dict)
+                        hocon = _compile(plan, quality, state, datasource_resolver)
+                        previous_hocon = state.get("candidate_hocon")
+                        hocon_rebuilt = (
+                            deterministic_changed
+                            or not isinstance(previous_hocon, str)
+                            or hocon != previous_hocon
+                        )
+                    except (ValidationError, HoconCompilationError, ValueError, TypeError):
+                        plan = None
+                        quality = None
+                        hocon = None
+                        hocon_rebuilt = False
 
     if not hocon_rebuilt or plan is None or quality is None or hocon is None:
         return _no_progress_response(

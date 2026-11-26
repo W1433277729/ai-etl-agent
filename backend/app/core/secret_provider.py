@@ -6,23 +6,18 @@
 2. ``EncryptedDatabaseSecretProvider`` 使用 ``AesGcmEnvelope``（AES-256-GCM）
    把连接密码/Token 加密后写入 ``secret_references`` 表，库内只保存
    ``ciphertext_blob``、``nonce`` 与 ``key_version``，**任何时刻都不落明文**；
-3. ``HashiCorpVaultSecretProvider`` 通过真实 HTTP 调用 Vault KV v2 API
-   (``/v1/secret/data/...``)，Vault 中存放的同样是 AES-256-GCM 信封密文
-   （纵深防御：Vault 自身加密 + 应用层信封加密）；
-4. ``resolve_secret_for_worker_only`` 只允许在连通性探查或通过验签的 Celery
+3. ``resolve_secret_for_worker_only`` 只允许在连通性探查或通过验签的 Celery
    Worker 上下文（``secret_access_scope``）中调用；URI 内租户与调用租户不一致
    时直接拒绝，杜绝横向越权；
-5. ``SecretRedactionRegistry`` + ``SecretRedactingFilter`` 在日志/异常链路上
+4. ``SecretRedactionRegistry`` + ``SecretRedactingFilter`` 在日志/异常链路上
    兜底擦除已经物化的明文，避免明文随运维日志外泄。
 
 异常消息、``__repr__`` 与日志中一律只出现 ``secret_uri``、状态码、错误码等
-非敏感元数据，严禁出现明文凭据、密文原文或 Vault Token。
+非敏感元数据，严禁出现明文凭据或密文原文。
 """
 
 from __future__ import annotations
 
-import base64
-import binascii
 import logging
 import re
 import threading
@@ -34,10 +29,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, ClassVar, Final, Protocol, Self
-from urllib.parse import urlparse
+from typing import Any, ClassVar, Final, Self
 
-import httpx
 from cryptography.exceptions import InvalidTag
 from sqlalchemy import Select, Update, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,7 +50,6 @@ __all__ = [
     "SECRET_URI_PATTERN",
     "BaseSecretProvider",
     "EncryptedDatabaseSecretProvider",
-    "HashiCorpVaultSecretProvider",
     "SecretAccessDeniedError",
     "SecretAccessPurpose",
     "SecretBackendUnavailableError",
@@ -67,7 +59,6 @@ __all__ = [
     "SecretProviderError",
     "SecretRedactingFilter",
     "SecretRedactionRegistry",
-    "SecretReferenceRepository",
     "SecretValidationError",
     "SqlAlchemySecretReferenceRepository",
     "build_secret_uri",
@@ -95,11 +86,6 @@ SECRET_URI_PATTERN: Final[re.Pattern[str]] = re.compile(
     rf"(?P<secret_id>{_UUID_PATTERN})$"
 )
 
-VAULT_MOUNT_POINT: Final[str] = "secret"
-VAULT_DATA_API_PREFIX: Final[str] = "/v1"
-VAULT_PATH_TEMPLATE: Final[str] = "etl-agent/tenants/{tenant_id}/secrets/{secret_id}"
-VAULT_TIMEOUT_SECONDS: Final[float] = 5.0
-
 
 # ---------------------------------------------------------------------------
 # 异常体系（消息中严禁携带明文凭据）
@@ -109,7 +95,7 @@ class SecretProviderError(Exception):
 
 
 class SecretProviderConfigurationError(SecretProviderError):
-    """Provider 配置缺失或非法（例如缺少 AES 主密钥 / Vault 地址）。"""
+    """Provider 配置缺失或非法（例如缺少 AES 主密钥）。"""
 
 
 class SecretValidationError(SecretProviderError):
@@ -125,11 +111,11 @@ class SecretAccessDeniedError(SecretProviderError):
 
 
 class SecretMaterialCorruptedError(SecretProviderError):
-    """密文损坏、GCM tag 校验失败或 Vault 中的信封结构非法。"""
+    """密文损坏或 GCM tag 校验失败。"""
 
 
 class SecretBackendUnavailableError(SecretProviderError):
-    """后端存储不可用（Vault 网络故障、非 2xx 响应、数据库异常）。"""
+    """后端存储不可用（数据库异常）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -360,50 +346,9 @@ def parse_secret_uri(secret_uri: str) -> tuple[uuid.UUID, uuid.UUID]:
     return uuid.UUID(match.group("tenant_id")), uuid.UUID(match.group("secret_id"))
 
 
-def _encode_material(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii")
-
-
-def _decode_material(encoded: Any, *, field: str, secret_uri: str) -> bytes:
-    if not isinstance(encoded, str) or not encoded:
-        raise SecretMaterialCorruptedError(f"VAULT_MATERIAL_INVALID field={field} uri={secret_uri}")
-    try:
-        padded = encoded.encode("ascii") + b"=" * (-len(encoded) % 4)
-        return base64.urlsafe_b64decode(padded)
-    except (binascii.Error, ValueError, UnicodeEncodeError):
-        raise SecretMaterialCorruptedError(
-            f"VAULT_MATERIAL_INVALID field={field} uri={secret_uri}"
-        ) from None
-
-
 # ---------------------------------------------------------------------------
 # 持久化端口：生产实现绑定 AsyncSession，测试可注入内存实现
 # ---------------------------------------------------------------------------
-class SecretReferenceRepository(Protocol):
-    """``secret_references`` 表的最小读写端口。"""
-
-    async def add(self, reference: SecretReference) -> None:
-        """持久化新的凭据引用。"""
-        ...
-
-    async def get_by_uri(self, secret_uri: str) -> SecretReference | None:
-        """按 ``secret_uri`` 查询凭据引用。"""
-        ...
-
-    async def update_material(
-        self,
-        *,
-        secret_uri: str,
-        tenant_id: uuid.UUID,
-        ciphertext: bytes | None,
-        nonce: bytes | None,
-        key_version: int,
-        rotated_at: datetime | None,
-    ) -> bool:
-        """更新密文材料与轮换元数据，返回是否命中唯一一行。"""
-        ...
-
-
 def build_select_secret_reference_statement(secret_uri: str) -> Select[tuple[SecretReference]]:
     """构造参数化的凭据查询语句（供生产实现与静态检查共用）。"""
     return select(SecretReference).where(SecretReference.secret_uri == secret_uri)
@@ -486,7 +431,7 @@ class SqlAlchemySecretReferenceRepository:
 class BaseSecretProvider(ABC):
     """受管凭据读写抽象。
 
-    子类只负责“材料最终存放位置”（数据库密文列 / Vault KV v2），
+    子类只负责“材料最终存放位置”（数据库密文列），
     加密、URI 校验、租户隔离、轮换元数据与泄露防护全部在本类统一实现。
     """
 
@@ -502,7 +447,7 @@ class BaseSecretProvider(ABC):
         self,
         *,
         envelope: AesGcmEnvelope,
-        repository: SecretReferenceRepository,
+        repository: SqlAlchemySecretReferenceRepository | Any,
         key_version: int = 1,
         redaction_ttl_seconds: int = DEFAULT_REDACTION_TTL_SECONDS,
     ) -> None:
@@ -534,7 +479,7 @@ class BaseSecretProvider(ABC):
         return self._key_version
 
     @property
-    def repository(self) -> SecretReferenceRepository:
+    def repository(self) -> SqlAlchemySecretReferenceRepository | Any:
         return self._repository
 
     # ------------------------------------------------------------------ store
@@ -718,7 +663,7 @@ class BaseSecretProvider(ABC):
         rotated_at: datetime | None,
         rotate: bool,
     ) -> None:
-        """把密文材料写入最终存储位置（数据库列或 Vault）。"""
+        """把密文材料写入最终存储位置。"""
 
     @abstractmethod
     async def _load_plaintext(self, reference: SecretReference) -> str:
@@ -791,236 +736,12 @@ class EncryptedDatabaseSecretProvider(BaseSecretProvider):
 
 
 # ---------------------------------------------------------------------------
-# 实现二：HashiCorp Vault KV v2
-# ---------------------------------------------------------------------------
-class HashiCorpVaultSecretProvider(BaseSecretProvider):
-    """通过 Vault KV v2 HTTP API 读写信封密文的 Provider。
-
-    - 写入：``POST /v1/secret/data/{path}``，payload 仅包含 AES-GCM 密文、
-      nonce、密钥版本等元数据；
-    - 读取：``GET /v1/secret/data/{path}``，校验 KV v2 结构后本地解密；
-    - 清理：数据库写入失败时对 Vault 路径做补偿删除，避免孤儿密文；
-    - Token 仅通过请求头传递，永不落日志、异常或 ``repr``。
-    """
-
-    provider_type: ClassVar[SecretProviderTypeEnum] = SecretProviderTypeEnum.HASHICORP_VAULT
-
-    def __init__(
-        self,
-        *,
-        envelope: AesGcmEnvelope,
-        repository: SecretReferenceRepository,
-        vault_addr: str,
-        vault_token: str,
-        namespace: str | None = None,
-        mount_point: str = VAULT_MOUNT_POINT,
-        timeout_seconds: float = VAULT_TIMEOUT_SECONDS,
-        key_version: int = 1,
-        redaction_ttl_seconds: int = DEFAULT_REDACTION_TTL_SECONDS,
-        client: httpx.AsyncClient | None = None,
-    ) -> None:
-        super().__init__(
-            envelope=envelope,
-            repository=repository,
-            key_version=key_version,
-            redaction_ttl_seconds=redaction_ttl_seconds,
-        )
-
-        self._vault_addr = self._normalize_vault_addr(vault_addr)
-        if not isinstance(vault_token, str) or not vault_token.strip():
-            raise SecretProviderConfigurationError("VAULT_TOKEN_MISSING")
-        if not isinstance(mount_point, str) or not mount_point.strip("/"):
-            raise SecretProviderConfigurationError("VAULT_MOUNT_POINT_INVALID")
-        if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
-            raise SecretProviderConfigurationError("VAULT_TIMEOUT_INVALID")
-
-        self._mount_point = mount_point.strip("/")
-        self._namespace = namespace.strip() if isinstance(namespace, str) and namespace else None
-        self._timeout_seconds = float(timeout_seconds)
-
-        self._headers: dict[str, str] = {
-            "X-Vault-Token": vault_token.strip(),
-            "Accept": "application/json",
-        }
-        if self._namespace:
-            self._headers["X-Vault-Namespace"] = self._namespace
-
-        self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=self._timeout_seconds)
-
-    # ------------------------------------------------------------- properties
-    @property
-    def vault_addr(self) -> str:
-        return self._vault_addr
-
-    def __repr__(self) -> str:
-        return (
-            "HashiCorpVaultSecretProvider("
-            f"vault_addr={self._vault_addr!r}, "
-            f"mount_point={self._mount_point!r}, "
-            f"namespace={self._namespace!r}, "
-            f"key_version={self._key_version})"
-        )
-
-    # ---------------------------------------------------------------- helpers
-    @staticmethod
-    def _normalize_vault_addr(vault_addr: str) -> str:
-        if not isinstance(vault_addr, str) or not vault_addr.strip():
-            raise SecretProviderConfigurationError("VAULT_ADDR_MISSING")
-        parsed = urlparse(vault_addr.strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise SecretProviderConfigurationError("VAULT_ADDR_INVALID")
-        if parsed.query or parsed.fragment:
-            raise SecretProviderConfigurationError("VAULT_ADDR_INVALID")
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
-
-    def _vault_path(self, reference: SecretReference) -> str:
-        return VAULT_PATH_TEMPLATE.format(
-            tenant_id=reference.tenant_id,
-            secret_id=reference.id,
-        )
-
-    def _data_url(self, reference: SecretReference) -> str:
-        return (
-            f"{self._vault_addr}{VAULT_DATA_API_PREFIX}/{self._mount_point}"
-            f"/data/{self._vault_path(reference)}"
-        )
-
-    def _metadata_url(self, reference: SecretReference) -> str:
-        return (
-            f"{self._vault_addr}{VAULT_DATA_API_PREFIX}/{self._mount_point}"
-            f"/metadata/{self._vault_path(reference)}"
-        )
-
-    async def _request(
-        self,
-        method: str,
-        url: str,
-        *,
-        json_body: dict[str, Any] | None = None,
-    ) -> httpx.Response:
-        try:
-            return await self._client.request(
-                method,
-                url,
-                json=json_body,
-                headers=self._headers,
-            )
-        except httpx.HTTPError:
-            # 严禁把 URL/Token/请求体写进异常消息；只保留操作语义。
-            raise SecretBackendUnavailableError(f"VAULT_UNAVAILABLE method={method}") from None
-
-    # ------------------------------------------------------------- persistence
-    async def _persist_material(
-        self,
-        reference: SecretReference,
-        *,
-        ciphertext: bytes,
-        nonce: bytes,
-        key_version: int,
-        rotated_at: datetime | None,
-        rotate: bool,
-    ) -> None:
-        envelope_payload: dict[str, Any] = {
-            "alg": "AES-256-GCM",
-            "ciphertext": _encode_material(ciphertext),
-            "nonce": _encode_material(nonce),
-            "key_version": key_version,
-            "secret_uri": reference.secret_uri,
-            "written_at": (rotated_at or datetime.now(UTC)).isoformat(),
-        }
-        response = await self._request(
-            "POST",
-            self._data_url(reference),
-            json_body={"data": envelope_payload},
-        )
-        if response.status_code not in (200, 204):
-            raise SecretBackendUnavailableError(
-                f"VAULT_WRITE_REJECTED status={response.status_code}"
-            )
-
-        try:
-            if rotate:
-                updated = await self._repository.update_material(
-                    secret_uri=reference.secret_uri,
-                    tenant_id=normalize_tenant_id(reference.tenant_id),
-                    ciphertext=None,
-                    nonce=None,
-                    key_version=key_version,
-                    rotated_at=rotated_at,
-                )
-                if not updated:
-                    raise SecretNotFoundError(f"SECRET_NOT_FOUND uri={reference.secret_uri}")
-                reference.key_version = key_version
-                reference.rotated_at = rotated_at
-            else:
-                await self._repository.add(reference)
-        except Exception:
-            # 仅新建场景做补偿删除：轮换时旧信封已被覆盖，删除只会让凭据彻底丢失。
-            if not rotate:
-                await self._delete_quietly(reference)
-            raise
-
-    async def _load_plaintext(self, reference: SecretReference) -> str:
-        response = await self._request("GET", self._data_url(reference))
-        if response.status_code == 404:
-            raise SecretNotFoundError(f"SECRET_NOT_FOUND uri={reference.secret_uri}")
-        if response.status_code != 200:
-            raise SecretBackendUnavailableError(
-                f"VAULT_READ_REJECTED status={response.status_code}"
-            )
-
-        try:
-            body = response.json()
-        except ValueError:
-            raise SecretMaterialCorruptedError(
-                f"VAULT_RESPONSE_INVALID uri={reference.secret_uri}"
-            ) from None
-        if not isinstance(body, dict):
-            raise SecretMaterialCorruptedError(f"VAULT_RESPONSE_INVALID uri={reference.secret_uri}")
-
-        outer = body.get("data")
-        if not isinstance(outer, dict):
-            raise SecretMaterialCorruptedError(f"VAULT_RESPONSE_INVALID uri={reference.secret_uri}")
-        material = outer.get("data")
-        if not isinstance(material, dict):
-            raise SecretMaterialCorruptedError(f"VAULT_RESPONSE_INVALID uri={reference.secret_uri}")
-
-        ciphertext = _decode_material(
-            material.get("ciphertext"),
-            field="ciphertext",
-            secret_uri=reference.secret_uri,
-        )
-        nonce = _decode_material(
-            material.get("nonce"),
-            field="nonce",
-            secret_uri=reference.secret_uri,
-        )
-        return self._decrypt_material(ciphertext, nonce, secret_uri=reference.secret_uri)
-
-    async def _delete_quietly(self, reference: SecretReference) -> None:
-        try:
-            await self._request("DELETE", self._metadata_url(reference))
-        except SecretProviderError:
-            logger.warning(
-                "vault_orphan_cleanup_failed path=%s",
-                self._vault_path(reference),
-            )
-
-    async def aclose(self) -> None:
-        await super().aclose()
-        if self._owns_client:
-            await self._client.aclose()
-
-
-# ---------------------------------------------------------------------------
 # 工厂
 # ---------------------------------------------------------------------------
 def create_secret_provider(
     settings: Settings,
-    repository: SecretReferenceRepository,
+    repository: SqlAlchemySecretReferenceRepository | Any,
     *,
-    client: httpx.AsyncClient | None = None,
     key_version: int | None = None,
 ) -> BaseSecretProvider:
     """按 ``SECRET_PROVIDER_TYPE`` 构造真实 Provider 实现。"""
@@ -1038,20 +759,8 @@ def create_secret_provider(
     except ValueError:
         raise SecretProviderConfigurationError("SECRET_PROVIDER_TYPE_INVALID") from None
 
-    if provider_type is SecretProviderTypeEnum.HASHICORP_VAULT:
-        vault_addr = getattr(settings, "vault_addr", None)
-        vault_token = getattr(settings, "vault_token", None)
-        if not vault_addr or not vault_token:
-            raise SecretProviderConfigurationError("VAULT_ADDR_OR_TOKEN_MISSING")
-        return HashiCorpVaultSecretProvider(
-            envelope=envelope,
-            repository=repository,
-            vault_addr=vault_addr,
-            vault_token=vault_token,
-            namespace=getattr(settings, "vault_namespace", None),
-            key_version=resolved_version,
-            client=client,
-        )
+    if provider_type is not SecretProviderTypeEnum.LOCAL_AES_GCM:
+        raise SecretProviderConfigurationError("SECRET_PROVIDER_TYPE_INVALID")
 
     return EncryptedDatabaseSecretProvider(
         envelope=envelope,

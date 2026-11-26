@@ -10,11 +10,9 @@ from enum import StrEnum
 
 
 class RoleEnum(StrEnum):
-    MAKER = "MAKER"
-    DATA_APPROVER = "DATA_APPROVER"
-    SECURITY_APPROVER = "SECURITY_APPROVER"
-    OPERATOR = "OPERATOR"
-    AUDITOR = "AUDITOR"
+    DEVELOPER = "DEVELOPER"
+    APPROVER = "APPROVER"
+    ADMIN = "ADMIN"
 
 
 class RiskLevelEnum(StrEnum):
@@ -24,13 +22,11 @@ class RiskLevelEnum(StrEnum):
     P3_HIGH = "P3_HIGH"
 
 
-class PreparationStatusEnum(StrEnum):
-    DRAFT = "DRAFT"
-    FROZEN_PENDING_APPROVAL = "FROZEN_PENDING_APPROVAL"
+class ApprovalStatusEnum(StrEnum):
+    PENDING = "PENDING"
     PARTIALLY_APPROVED = "PARTIALLY_APPROVED"
-    FULLY_APPROVED = "FULLY_APPROVED"
+    APPROVED = "APPROVED"
     REJECTED = "REJECTED"
-    COMMITTED = "COMMITTED"
     EXPIRED = "EXPIRED"
 
 
@@ -45,30 +41,6 @@ class ExecutionStatusEnum(StrEnum):
     FAILED_ENGINE = "FAILED_ENGINE"
     ROLLING_BACK = "ROLLING_BACK"
     ROLLED_BACK = "ROLLED_BACK"
-
-
-class ApprovalSlotTypeEnum(StrEnum):
-    DATA_REVIEW = "DATA_REVIEW"
-    SECURITY_REVIEW = "SECURITY_REVIEW"
-
-
-class ApprovalDecisionEnum(StrEnum):
-    PENDING = "PENDING"
-    APPROVED = "APPROVED"
-    REJECTED = "REJECTED"
-
-
-class CapabilityTokenStatusEnum(StrEnum):
-    ISSUED = "ISSUED"
-    CONSUMED = "CONSUMED"
-    EXPIRED = "EXPIRED"
-    REVOKED = "REVOKED"
-
-
-class OutboxStatusEnum(StrEnum):
-    PENDING = "PENDING"
-    DISPATCHED = "DISPATCHED"
-    FAILED_DEAD = "FAILED_DEAD"
 
 
 class PipelineStatusEnum(StrEnum):
@@ -93,15 +65,9 @@ class EnvironmentEnum(StrEnum):
 class DataSourceTypeEnum(StrEnum):
     MYSQL = "MYSQL"
     POSTGRESQL = "POSTGRESQL"
-    ORACLE = "ORACLE"
     DORIS = "DORIS"
-    CLICKHOUSE = "CLICKHOUSE"
     CSV = "CSV"
-    JSON = "JSON"
     PARQUET = "PARQUET"
-    EXCEL = "EXCEL"
-    S3 = "S3"
-    REST_API = "REST_API"
 
 
 class SensitivityLevelEnum(StrEnum):
@@ -113,7 +79,6 @@ class SensitivityLevelEnum(StrEnum):
 
 class SecretProviderTypeEnum(StrEnum):
     LOCAL_AES_GCM = "LOCAL_AES_GCM"
-    HASHICORP_VAULT = "HASHICORP_VAULT"
 
 
 class DataSourceStatusEnum(StrEnum):
@@ -136,17 +101,8 @@ class ConversationRoleEnum(StrEnum):
     GATE_REPORT = "GATE_REPORT"
 
 
-class BenchmarkLevelEnum(StrEnum):
-    L0_STATIC_INJECTION = "L0_STATIC_INJECTION"
-    L1_FAULT_SIMULATION = "L1_FAULT_SIMULATION"
-    L2_REAL_E2E = "L2_REAL_E2E"
-
-
 __all__ = [
-    "ApprovalDecisionEnum",
-    "ApprovalSlotTypeEnum",
-    "BenchmarkLevelEnum",
-    "CapabilityTokenStatusEnum",
+    "ApprovalStatusEnum",
     "ConversationRoleEnum",
     "ConversationWorkflowStatusEnum",
     "DataSourceStatusEnum",
@@ -154,9 +110,7 @@ __all__ = [
     "EnvironmentEnum",
     "ExecutionStatusEnum",
     "GateStatusEnum",
-    "OutboxStatusEnum",
     "PipelineStatusEnum",
-    "PreparationStatusEnum",
     "RiskLevelEnum",
     "RoleEnum",
     "SecretProviderTypeEnum",

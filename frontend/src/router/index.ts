@@ -71,18 +71,8 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/OperationsApprovalCenter.vue'),
     meta: {
       title: '运行中心与审批控制台',
-      subtitle: '四眼审批、实时运行时监督、质量诊断与受管回滚',
+      subtitle: '轻量审批流转、实时运行时监督、质量诊断与受管回滚',
       eyebrow: 'Runtime / Operations',
-    },
-  },
-  {
-    path: '/benchmark',
-    name: 'benchmark',
-    component: () => import('@/views/SecurityBenchmarkView.vue'),
-    meta: {
-      title: '安全治理与 Benchmark',
-      subtitle: '证据账本全链验真与 L0 / L1 / L2 分层评测大盘',
-      eyebrow: 'Governance / Benchmark',
     },
   },
   {

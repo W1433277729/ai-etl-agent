@@ -42,6 +42,11 @@ __all__ = [
     "detect_pii_type_from_value",
     "infer_sensitivity_from_pii_types",
     "mask_value_for_pii_type",
+    "sanitize_columns_and_samples",
+    "sanitize_error_message",
+    "sanitize_header_names",
+    "sanitize_text_for_pii",
+    "scrub_masked_samples",
 ]
 
 MAX_SAMPLE_VALUE_LENGTH: Final[int] = 256
@@ -150,6 +155,20 @@ _BANK_CARD_DIGITS_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\d{16,19}$")
 _CJK_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[\u4e00-\u9fa5]{2,4}$")
 _NON_ALNUM_PATTERN: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]")
 _DIGITS_PATTERN: Final[re.Pattern[str]] = re.compile(r"\D")
+_SECRET_ASSIGNMENT_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b(password|passwd|pwd|token|secret)\b\s*=\s*[^\s;&,]+"
+)
+_INLINE_CREDENTIAL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|pwd|token|secret|api_key|apikey|private_key|master_key))\b\s*([:=])\s*([^\s;&,]+)"
+)
+_INLINE_EMAIL_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9])"
+)
+_INLINE_ID_CARD_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
+_INLINE_PHONE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d{9}(?!\d)"
+)
+_INLINE_BANK_CARD_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?<!\d)\d{16,19}(?!\d)")
 
 
 # ---------------------------------------------------------------------------
@@ -570,3 +589,134 @@ class DataMasker:
     def sanitize_payload(self, payload: Any) -> Any:
         """对任意结构化 payload 做 JSONB 安全归一（不识别 PII）。"""
         return _json_safe_value(payload, max_length=self._max_value_length)
+
+    def mask_profile_samples(
+        self,
+        columns: Sequence[ColumnMeta],
+        samples: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[ColumnMeta], list[PiiColumnInfo], list[dict[str, Any]]]:
+        """统一执行列名脱敏、PII 列识别、样本打码与零星内联 PII 兜底清洗。"""
+        clean_columns, clean_samples = sanitize_columns_and_samples(columns, samples)
+        pii_columns = self.detect_pii_columns(clean_columns, clean_samples)
+        masked = scrub_masked_samples(
+            self.mask_rows(clean_samples, columns=clean_columns, pii_columns=pii_columns)
+        )
+        return clean_columns, pii_columns, masked
+
+
+def sanitize_text_for_pii(text: str) -> str:
+    """对单段文本中的直出 PII 与凭据赋值进行确定性脱敏。"""
+    if not text:
+        return text
+    direct_type = detect_pii_type_from_value(text)
+    if direct_type is not None:
+        return mask_value_for_pii_type(direct_type, text) or MASKED_SECRET
+
+    sanitized = _INLINE_CREDENTIAL_PATTERN.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{MASKED_SECRET}",
+        text,
+    )
+    sanitized = _INLINE_EMAIL_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("EMAIL", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_ID_CARD_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("ID_CARD", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_PHONE_PATTERN.sub(
+        lambda match: mask_value_for_pii_type("PHONE", match.group(0)) or MASKED_SECRET,
+        sanitized,
+    )
+    sanitized = _INLINE_BANK_CARD_PATTERN.sub(
+        lambda match: (
+            mask_value_for_pii_type("BANK_CARD", match.group(0)) or MASKED_SECRET
+            if detect_pii_type_from_value(match.group(0)) == "BANK_CARD"
+            else match.group(0)
+        ),
+        sanitized,
+    )
+    return sanitized
+
+
+def sanitize_header_names(raw_names: Sequence[str]) -> list[str]:
+    """脱敏并规范化文件列名，杜绝首行 PII 借 ColumnMeta.name 泄露。"""
+    used: set[str] = set()
+    result: list[str] = []
+    for index, raw in enumerate(raw_names):
+        cleaned = sanitize_text_for_pii(str(raw)).strip() or f"column_{index + 1}"
+        cleaned = cleaned[:255]
+        candidate = cleaned
+        if candidate in used:
+            suffix = f"_{index + 1}"
+            candidate = f"{cleaned[: 255 - len(suffix)]}{suffix}"
+        used.add(candidate)
+        result.append(candidate)
+    return result
+
+
+def sanitize_columns_and_samples(
+    columns: Sequence[ColumnMeta],
+    samples: Sequence[Mapping[str, Any]],
+) -> tuple[list[ColumnMeta], list[dict[str, Any]]]:
+    """同步脱敏列名集合与样本字典键名，保持列契约一致。"""
+    col_list = list(columns)
+    sample_list = [dict(row) for row in samples]
+    if not col_list:
+        return col_list, sample_list
+    sanitized_names = sanitize_header_names([column.name for column in col_list])
+    rename_map = {
+        column.name: sanitized_names[index] for index, column in enumerate(col_list)
+    }
+    updated_columns = [
+        column.model_copy(update={"name": rename_map[column.name]}) for column in col_list
+    ]
+    updated_samples = [
+        {
+            rename_map.get(str(key), sanitize_text_for_pii(str(key))[:255] or "column"): value
+            for key, value in row.items()
+        }
+        for row in sample_list
+    ]
+    return updated_columns, updated_samples
+
+
+def _scrub_sample_value(value: Any) -> Any:
+    """对样本值做最终兜底脱敏，防止低于列级阈值的零星 PII 原文漏出。"""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Mapping):
+        return {
+            (sanitize_text_for_pii(str(k)) if isinstance(k, str) else str(k)): _scrub_sample_value(
+                v
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_sample_value(item) for item in value]
+    direct_type = detect_pii_type_from_value(value)
+    if direct_type is not None:
+        return mask_value_for_pii_type(direct_type, value)
+    if isinstance(value, str):
+        return sanitize_text_for_pii(value)
+    return value
+
+
+def scrub_masked_samples(masked_samples: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """对已脱敏样本行做内联 PII 兜底清洗。"""
+    return [
+        {str(key): _scrub_sample_value(value) for key, value in row.items()}
+        for row in masked_samples
+    ]
+
+
+def sanitize_error_message(error: BaseException, password: str = "") -> str:
+    """把异常信息压成单行、去凭据、限长的可展示文本。"""
+    message = str(error).strip() or error.__class__.__name__
+    if password:
+        message = message.replace(password, MASKED_SECRET)
+    message = _SECRET_ASSIGNMENT_PATTERN.sub(
+        lambda match: f"{match.group(1)}={MASKED_SECRET}",
+        message,
+    )
+    return " ".join(message.split())[:300]

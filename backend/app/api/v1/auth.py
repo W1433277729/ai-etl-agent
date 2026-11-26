@@ -241,12 +241,16 @@ async def me(
 @router.get(
     "/demo-personas",
     response_model=list[DemoPersonaResponse],
-    summary="5 个独立角色演示账号",
+    summary="3 角色演示账号（仅非生产环境开启）",
 )
 async def demo_personas(
     settings: Settings = Depends(get_settings),
 ) -> list[DemoPersonaResponse]:
-    _assert_demo_mode(settings)
+    if settings.app_env not in {"development", "test"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="DEMO_AUTH_DISABLED",
+        )
     return [
         DemoPersonaResponse(
             username=persona.user.username,

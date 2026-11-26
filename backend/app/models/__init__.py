@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 from app.models import (
-    benchmark,
     datasource,
     execution,
     harness,
@@ -21,7 +20,6 @@ from app.models import (
 )
 
 __all__ = [
-    "benchmark",
     "datasource",
     "execution",
     "harness",

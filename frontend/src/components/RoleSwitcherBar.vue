@@ -17,28 +17,15 @@ import {
 } from '@/stores/authStore'
 import { useProjectStore } from '@/stores/projectStore'
 
-const emit = defineEmits<{
-  (
-    event: 'demo-action',
-    action: 'reset' | 'scenario-1' | 'scenario-2' | 'seed-demo',
-  ): void
-}>()
+const isDev = import.meta.env.DEV
 
-const props = withDefaults(
-  defineProps<{
-    demoSeeding?: boolean
-  }>(),
-  { demoSeeding: false },
-)
+const emit = defineEmits<{
+  (event: 'demo-action', action: 'reset' | 'scenario-1' | 'scenario-2'): void
+}>()
 
 const auth = useAuthStore()
 const projectStore = useProjectStore()
 const router = useRouter()
-
-const canSeedDemo = computed(() => {
-  const role = auth.currentRole
-  return role === 'MAKER' || role === 'OPERATOR' || role === 'SECURITY_APPROVER'
-})
 
 const activeMeta = computed(() =>
   auth.currentRole ? ROLE_META[auth.currentRole] : null,
@@ -68,7 +55,7 @@ async function selectPersona(command: string): Promise<void> {
 }
 
 function onDemoCommand(command: string): void {
-  if (command === 'reset' || command === 'scenario-1' || command === 'scenario-2' || command === 'seed-demo') {
+  if (command === 'reset' || command === 'scenario-1' || command === 'scenario-2') {
     emit('demo-action', command)
     return
   }
@@ -88,7 +75,7 @@ function onProjectChange(projectId: string): void {
 </script>
 
 <template>
-  <div class="role-actions">
+  <div v-if="isDev" class="role-actions">
     <el-select
       v-if="projectStore.projects.length > 0"
       :model-value="projectStore.activeProjectId ?? ''"
@@ -141,7 +128,7 @@ function onProjectChange(projectId: string): void {
     <el-dropdown trigger="click" @command="onDemoCommand">
       <el-button class="role-actions__demo">
         <el-icon><DataLine /></el-icon>
-        <span class="role-actions__label">演示数据</span>
+        <span class="role-actions__label">场景入口</span>
         <el-icon class="el-icon--right"><ArrowDown /></el-icon>
       </el-button>
       <template #dropdown>
@@ -152,14 +139,6 @@ function onProjectChange(projectId: string): void {
           </el-dropdown-item>
           <el-dropdown-item command="scenario-1" divided>场景 1 · 订单去重同步</el-dropdown-item>
           <el-dropdown-item command="scenario-2">场景 2 · 脏数据硬中断</el-dropdown-item>
-          <el-dropdown-item
-            command="seed-demo"
-            divided
-            :disabled="props.demoSeeding || !canSeedDemo"
-          >
-            <el-icon><DataLine /></el-icon>
-            {{ props.demoSeeding ? '正在初始化…' : '初始化双场景演示数据' }}
-          </el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>
@@ -189,7 +168,6 @@ function onProjectChange(projectId: string): void {
         </el-dropdown-menu>
       </template>
     </el-dropdown>
-
   </div>
 </template>
 
@@ -314,7 +292,6 @@ function onProjectChange(projectId: string): void {
 .user-chip__arrow {
   color: #94a3b8;
 }
-
 
 @media (max-width: 1360px) {
   .role-actions__role,

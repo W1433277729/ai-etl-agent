@@ -24,7 +24,7 @@ import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final, Protocol
+from typing import Any, Final
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -72,10 +72,7 @@ from app.services.metadata_explorer.masker import DataMasker
 __all__ = [
     "DataSourceContext",
     "DataSourceExploreRequest",
-    "DataSourceRepository",
-    "SqlAlchemyDataSourceRepository",
     "get_datasource_context",
-    "get_datasource_repository",
     "router",
 ]
 
@@ -137,229 +134,106 @@ class DataSourceExploreRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# 数据访问端口：生产实现绑定 AsyncSession，测试可注入内存实现
+# 数据访问辅助与请求级工作单元（直接注入 AsyncSession）
 # ---------------------------------------------------------------------------
-class DataSourceRepository(Protocol):
-    """数据源 / 元数据快照的读写端口。"""
-
-    @property
-    def secret_store(self) -> Any:
-        """与当前工作单元共享事务的凭据仓库。"""
-        ...
-
-    async def create(self, datasource: DataSource) -> DataSource:
-        """持久化新的数据源并补齐主键与时间戳。"""
-        ...
-
-    async def delete(self, datasource: DataSource) -> None:
-        secret_ref_id = datasource.secret_ref_id
-        await self._session.delete(datasource)
-        await self._session.flush()
-        if secret_ref_id is not None:
-            reference = await self._session.get(SecretReference, secret_ref_id)
-            if reference is not None:
-                await self._session.delete(reference)
-
-    async def list_with_secret_uri(
-        self,
-        tenant_id: uuid.UUID,
-    ) -> list[tuple[DataSource, str]]:
-        """列出本租户数据源及其 ``secret_uri``（绝不返回密文）。"""
-        ...
-
-    async def get_with_secret_uri(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-    ) -> tuple[DataSource, str] | None:
-        """按租户查询单个数据源及其 ``secret_uri``。"""
-        ...
-
-    async def list_profiles(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-    ) -> list[MetadataProfile]:
-        """列出某数据源已探查的元数据快照。"""
-        ...
-
-    async def upsert_profiles(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-        records: Sequence[dict[str, Any]],
-    ) -> list[MetadataProfile]:
-        """按 ``table_name`` 新增或更新元数据快照。"""
-        ...
-
-    async def update_sensitivity(
-        self,
-        datasource: DataSource,
-        sensitivity_level: SensitivityLevelEnum,
-    ) -> None:
-        """回写数据源整表敏感分级。"""
-        ...
-
-    async def commit(self) -> None:
-        """提交当前工作单元。"""
-        ...
-
-    async def rollback(self) -> None:
-        """回滚当前工作单元。"""
-        ...
+async def _list_datasources_with_secret_uri(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+) -> list[tuple[DataSource, str]]:
+    statement = (
+        select(DataSource, SecretReference.secret_uri)
+        .join(SecretReference, DataSource.secret_ref_id == SecretReference.id)
+        .where(DataSource.tenant_id == tenant_id)
+        .order_by(DataSource.created_at.desc(), DataSource.name.asc())
+    )
+    rows = (await db.execute(statement)).all()
+    return [(row[0], row[1]) for row in rows]
 
 
-class SqlAlchemyDataSourceRepository:
-    """基于 ``AsyncSession`` 的生产实现；事务由路由层统一提交。"""
-
-    def __init__(self, session: AsyncSession) -> None:
-        if session is None:
-            raise ValueError("DataSourceRepository 需要有效的 AsyncSession")
-        self._session = session
-
-    @property
-    def secret_store(self) -> SqlAlchemySecretReferenceRepository:
-        return SqlAlchemySecretReferenceRepository(self._session)
-
-    async def create(self, datasource: DataSource) -> DataSource:
-        now = datetime.now(UTC)
-        if datasource.id is None:
-            datasource.id = uuid.uuid4()
-        datasource.created_at = now
-        datasource.updated_at = now
-        self._session.add(datasource)
-        await self._session.flush()
-        return datasource
-
-    async def delete(self, datasource: DataSource) -> None:
-        secret_ref_id = datasource.secret_ref_id
-        await self._session.delete(datasource)
-        await self._session.flush()
-        if secret_ref_id is not None:
-            reference = await self._session.get(SecretReference, secret_ref_id)
-            if reference is not None:
-                await self._session.delete(reference)
-
-    async def list_with_secret_uri(
-        self,
-        tenant_id: uuid.UUID,
-    ) -> list[tuple[DataSource, str]]:
-        statement = (
-            select(DataSource, SecretReference.secret_uri)
-            .join(SecretReference, DataSource.secret_ref_id == SecretReference.id)
-            .where(DataSource.tenant_id == tenant_id)
-            .order_by(DataSource.created_at.desc(), DataSource.name.asc())
+async def _get_datasource_with_secret_uri(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    datasource_id: uuid.UUID,
+) -> tuple[DataSource, str] | None:
+    statement = (
+        select(DataSource, SecretReference.secret_uri)
+        .join(SecretReference, DataSource.secret_ref_id == SecretReference.id)
+        .where(
+            DataSource.tenant_id == tenant_id,
+            DataSource.id == datasource_id,
         )
-        rows = (await self._session.execute(statement)).all()
-        return [(row[0], row[1]) for row in rows]
+    )
+    row = (await db.execute(statement)).first()
+    if row is None:
+        return None
+    return row[0], row[1]
 
-    async def get_with_secret_uri(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-    ) -> tuple[DataSource, str] | None:
-        statement = (
-            select(DataSource, SecretReference.secret_uri)
-            .join(SecretReference, DataSource.secret_ref_id == SecretReference.id)
-            .where(
-                DataSource.tenant_id == tenant_id,
-                DataSource.id == datasource_id,
+
+async def _list_profiles(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    datasource_id: uuid.UUID,
+) -> list[MetadataProfile]:
+    statement = (
+        select(MetadataProfile)
+        .join(DataSource, MetadataProfile.datasource_id == DataSource.id)
+        .where(
+            MetadataProfile.datasource_id == datasource_id,
+            DataSource.tenant_id == tenant_id,
+        )
+        .order_by(MetadataProfile.table_name.asc())
+    )
+    return list((await db.execute(statement)).scalars().all())
+
+
+async def _upsert_profiles(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    datasource_id: uuid.UUID,
+    records: Sequence[dict[str, Any]],
+) -> list[MetadataProfile]:
+    existing = {
+        profile.table_name: profile
+        for profile in await _list_profiles(db, tenant_id, datasource_id)
+    }
+    now = datetime.now(UTC)
+    profiles: list[MetadataProfile] = []
+    for record in records:
+        table_name = str(record["table_name"])
+        profile = existing.get(table_name)
+        if profile is None:
+            profile = MetadataProfile(
+                id=uuid.uuid4(),
+                datasource_id=datasource_id,
+                explored_at=now,
+                **record,
             )
-        )
-        row = (await self._session.execute(statement)).first()
-        if row is None:
-            return None
-        return row[0], row[1]
-
-    async def list_profiles(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-    ) -> list[MetadataProfile]:
-        statement = (
-            select(MetadataProfile)
-            .join(DataSource, MetadataProfile.datasource_id == DataSource.id)
-            .where(
-                MetadataProfile.datasource_id == datasource_id,
-                DataSource.tenant_id == tenant_id,
-            )
-            .order_by(MetadataProfile.table_name.asc())
-        )
-        return list((await self._session.execute(statement)).scalars().all())
-
-    async def upsert_profiles(
-        self,
-        tenant_id: uuid.UUID,
-        datasource_id: uuid.UUID,
-        records: Sequence[dict[str, Any]],
-    ) -> list[MetadataProfile]:
-        existing = {
-            profile.table_name: profile
-            for profile in await self.list_profiles(tenant_id, datasource_id)
-        }
-        now = datetime.now(UTC)
-        profiles: list[MetadataProfile] = []
-        for record in records:
-            table_name = str(record["table_name"])
-            profile = existing.get(table_name)
-            if profile is None:
-                profile = MetadataProfile(
-                    id=uuid.uuid4(),
-                    datasource_id=datasource_id,
-                    explored_at=now,
-                    **record,
-                )
-                self._session.add(profile)
-            else:
-                for field_name, value in record.items():
-                    if field_name != "table_name":
-                        setattr(profile, field_name, value)
-                profile.explored_at = now
-            profiles.append(profile)
-        await self._session.flush()
-        return profiles
-
-    async def update_sensitivity(
-        self,
-        datasource: DataSource,
-        sensitivity_level: SensitivityLevelEnum,
-    ) -> None:
-        datasource.sensitivity_level = sensitivity_level
-        datasource.updated_at = datetime.now(UTC)
-        await self._session.flush()
-
-    async def commit(self) -> None:
-        await self._session.commit()
-
-    async def rollback(self) -> None:
-        await self._session.rollback()
+            db.add(profile)
+        else:
+            for field_name, value in record.items():
+                if field_name != "table_name":
+                    setattr(profile, field_name, value)
+            profile.explored_at = now
+        profiles.append(profile)
+    await db.flush()
+    return profiles
 
 
-def get_datasource_repository(
-    db: AsyncSession = Depends(get_db),
-) -> DataSourceRepository:
-    """默认数据访问实现（每个请求一个 AsyncSession）。"""
-    return SqlAlchemyDataSourceRepository(db)
-
-
-# ---------------------------------------------------------------------------
-# 请求级工作单元：数据源仓库 + 凭据 Provider + 探查器
-# ---------------------------------------------------------------------------
 @dataclass(slots=True)
 class DataSourceContext:
     """共享同一数据库事务的数据源服务上下文。"""
 
-    repository: DataSourceRepository
+    db: AsyncSession
     secret_provider: BaseSecretProvider
     explorer: ReadOnlyMetadataExplorer
 
 
 async def get_datasource_context(
-    repository: DataSourceRepository = Depends(get_datasource_repository),
+    db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> AsyncIterator[DataSourceContext]:
     """请求级上下文：退出时关闭可能持有 HTTP 连接池的凭据 Provider。"""
-    provider = create_secret_provider(settings, repository.secret_store)
+    provider = create_secret_provider(settings, SqlAlchemySecretReferenceRepository(db))
     try:
         explorer = ReadOnlyMetadataExplorer(
             masker=DataMasker(),
@@ -367,7 +241,7 @@ async def get_datasource_context(
             secret_provider=provider,
         )
         yield DataSourceContext(
-            repository=repository,
+            db=db,
             secret_provider=provider,
             explorer=explorer,
         )
@@ -493,7 +367,7 @@ def _highest_sensitivity(
 )
 async def create_datasource(
     payload: DataSourceCreateRequest,
-    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    user: UserContext = Depends(require_roles(RoleEnum.DEVELOPER)),
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceResponse:
@@ -527,7 +401,9 @@ async def create_datasource(
             detail="SECRET_STORAGE_FAILED",
         ) from None
 
+    now = datetime.now(UTC)
     datasource = DataSource(
+        id=uuid.uuid4(),
         tenant_id=user.tenant_id,
         project_id=project_id,
         name=payload.name,
@@ -541,25 +417,28 @@ async def create_datasource(
         extra_params=dict(payload.extra_params),
         sensitivity_level=payload.sensitivity_level,
         status=DataSourceStatusEnum.ACTIVE,
+        created_at=now,
+        updated_at=now,
     )
 
     try:
-        created = await context.repository.create(datasource)
-        await context.repository.commit()
+        context.db.add(datasource)
+        await context.db.flush()
+        await context.db.commit()
     except Exception:
-        await context.repository.rollback()
+        await context.db.rollback()
         raise
 
     _audit(
         "DATASOURCE_CREATED",
         user,
-        datasource_id=str(created.id),
-        ds_type=created.ds_type.value,
-        environment=created.environment.value,
-        sensitivity_level=created.sensitivity_level.value,
+        datasource_id=str(datasource.id),
+        ds_type=datasource.ds_type.value,
+        environment=datasource.environment.value,
+        sensitivity_level=datasource.sensitivity_level.value,
     )
     return DataSourceResponse.from_persisted(
-        created,
+        datasource,
         secret_uri=secret_reference.secret_uri,
     )
 
@@ -572,11 +451,11 @@ async def create_datasource(
 async def update_datasource(
     datasource_id: uuid.UUID,
     payload: DataSourceUpdateRequest,
-    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    user: UserContext = Depends(require_roles(RoleEnum.DEVELOPER)),
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceResponse:
-    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    pair = await _get_datasource_with_secret_uri(context.db, user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
     datasource, secret_uri = pair
@@ -648,7 +527,7 @@ async def update_datasource(
         _audit("DATASOURCE_SECRET_ROTATED", user, datasource_id=str(datasource_id))
 
     datasource.updated_at = datetime.now(UTC)
-    await context.repository.commit()
+    await context.db.commit()
     _audit("DATASOURCE_UPDATED", user, datasource_id=str(datasource_id))
     return DataSourceResponse.from_persisted(datasource, secret_uri=secret_uri)
 
@@ -660,17 +539,23 @@ async def update_datasource(
 )
 async def delete_datasource(
     datasource_id: uuid.UUID,
-    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    user: UserContext = Depends(require_roles(RoleEnum.DEVELOPER)),
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> None:
-    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    pair = await _get_datasource_with_secret_uri(context.db, user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
     datasource, _secret_uri = pair
     _assert_project_scope(datasource, project_id)
-    await context.repository.delete(datasource)
-    await context.repository.commit()
+    secret_ref_id = datasource.secret_ref_id
+    await context.db.delete(datasource)
+    await context.db.flush()
+    if secret_ref_id is not None:
+        reference = await context.db.get(SecretReference, secret_ref_id)
+        if reference is not None:
+            await context.db.delete(reference)
+    await context.db.commit()
     _audit("DATASOURCE_DELETED", user, datasource_id=str(datasource_id))
 
 
@@ -684,7 +569,7 @@ async def list_datasources(
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> DataSourceListResponse:
-    rows = await context.repository.list_with_secret_uri(user.tenant_id)
+    rows = await _list_datasources_with_secret_uri(context.db, user.tenant_id)
     if project_id is not None:
         rows = [
             (datasource, secret_uri)
@@ -705,11 +590,11 @@ async def list_datasources(
 )
 async def test_datasource_connection(
     datasource_id: uuid.UUID,
-    user: UserContext = Depends(require_roles(RoleEnum.MAKER, RoleEnum.OPERATOR)),
+    user: UserContext = Depends(require_roles(RoleEnum.DEVELOPER, RoleEnum.ADMIN)),
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> ConnectionTestResponse:
-    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    pair = await _get_datasource_with_secret_uri(context.db, user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
@@ -738,11 +623,11 @@ async def test_datasource_connection(
 async def explore_datasource(
     datasource_id: uuid.UUID,
     payload: DataSourceExploreRequest | None = None,
-    user: UserContext = Depends(require_roles(RoleEnum.MAKER)),
+    user: UserContext = Depends(require_roles(RoleEnum.DEVELOPER)),
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> list[MetadataProfileResponse]:
-    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    pair = await _get_datasource_with_secret_uri(context.db, user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
@@ -803,17 +688,20 @@ async def explore_datasource(
 
     records = [_profile_record(item) for item in payloads]
     try:
-        profiles = await context.repository.upsert_profiles(
+        profiles = await _upsert_profiles(
+            context.db,
             user.tenant_id,
             datasource_id,
             records,
         )
         sensitivity = _highest_sensitivity(payloads)
         if sensitivity is not None:
-            await context.repository.update_sensitivity(datasource, sensitivity)
-        await context.repository.commit()
+            datasource.sensitivity_level = sensitivity
+            datasource.updated_at = datetime.now(UTC)
+            await context.db.flush()
+        await context.db.commit()
     except Exception:
-        await context.repository.rollback()
+        await context.db.rollback()
         raise
 
     _audit(
@@ -837,12 +725,12 @@ async def list_datasource_profiles(
     context: DataSourceContext = Depends(get_datasource_context),
     project_id: uuid.UUID | None = Depends(get_current_project_id),
 ) -> list[MetadataProfileResponse]:
-    pair = await context.repository.get_with_secret_uri(user.tenant_id, datasource_id)
+    pair = await _get_datasource_with_secret_uri(context.db, user.tenant_id, datasource_id)
     if pair is None:
         raise _datasource_not_found()
 
     _assert_project_scope(pair[0], project_id)
-    profiles = await context.repository.list_profiles(user.tenant_id, datasource_id)
+    profiles = await _list_profiles(context.db, user.tenant_id, datasource_id)
     _audit(
         "DATASOURCE_PROFILES_VIEWED",
         user,

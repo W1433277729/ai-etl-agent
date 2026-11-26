@@ -16,15 +16,9 @@ export type { SensitivityLevel }
 export const DATASOURCE_TYPE_VALUES = [
   'MYSQL',
   'POSTGRESQL',
-  'ORACLE',
   'DORIS',
-  'CLICKHOUSE',
   'CSV',
-  'JSON',
   'PARQUET',
-  'EXCEL',
-  'S3',
-  'REST_API',
 ] as const
 export type DataSourceType = (typeof DATASOURCE_TYPE_VALUES)[number]
 

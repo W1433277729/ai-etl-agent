@@ -15,12 +15,12 @@ import {
 /**
  * 演示角色目录。
  *
- * 五个账号与 `backend/app/core/security.py::_DEMO_PERSONA_SPECS` 完全一致：
- * - maker_alice / checker_data_bob / checker_sec_charlie / operator_dave / auditor_eve
+ * 4 个账号与 `backend/app/core/security.py::_DEMO_PERSONA_SPECS` 完全一致：
+ * - dev_alice (DEVELOPER) / approver_bob (APPROVER) / approver_charlie (APPROVER) / admin_dave (ADMIN)
  *
  * 密码仅用于本地演示的一键切换；生产环境后端会直接 403 禁用 demo 登录。
  */
-export type PersonaKey = 'maker' | 'checker1' | 'checker2' | 'operator' | 'auditor'
+export type PersonaKey = 'developer' | 'approver1' | 'approver2' | 'admin'
 
 export interface PersonaDefinition {
   key: PersonaKey
@@ -39,59 +39,48 @@ const PERSONA_STORAGE_KEY = 'etl_agent.demo_persona'
 
 export const PERSONA_CATALOG: readonly PersonaDefinition[] = [
   {
-    key: 'maker',
-    username: 'maker_alice',
-    role: 'MAKER',
-    roleLabel: '数据工程师',
-    shortLabel: 'Maker',
+    key: 'developer',
+    username: 'dev_alice',
+    role: 'DEVELOPER',
+    roleLabel: '开发工程师',
+    shortLabel: 'Developer',
     name: 'Alice',
     initials: 'AL',
     accent: '#4f46e5',
-    responsibility: '数据源接入 · 只读探查 · Pipeline 方案设计',
+    responsibility: '数据源接入 · 只读探查 · Pipeline 设计 · 触发运行',
   },
   {
-    key: 'checker1',
-    username: 'checker_data_bob',
-    role: 'DATA_APPROVER',
-    roleLabel: '数据审批人',
-    shortLabel: 'Checker 1',
+    key: 'approver1',
+    username: 'approver_bob',
+    role: 'APPROVER',
+    roleLabel: '审批人 Bob',
+    shortLabel: 'Approver 1',
     name: 'Bob',
     initials: 'BO',
     accent: '#0284c7',
-    responsibility: '四眼审批 · 数据槽位（DATA_REVIEW）',
+    responsibility: '发布审批 · 独立决策 · 禁止自批',
   },
   {
-    key: 'checker2',
-    username: 'checker_sec_charlie',
-    role: 'SECURITY_APPROVER',
-    roleLabel: '安全审批人',
-    shortLabel: 'Checker 2',
+    key: 'approver2',
+    username: 'approver_charlie',
+    role: 'APPROVER',
+    roleLabel: '审批人 Charlie',
+    shortLabel: 'Approver 2',
     name: 'Charlie',
     initials: 'CH',
     accent: '#0f766e',
-    responsibility: '四眼审批 · 安全槽位（SECURITY_REVIEW）',
+    responsibility: '高风险双人审批第二审批人 · 独立决策',
   },
   {
-    key: 'operator',
-    username: 'operator_dave',
-    role: 'OPERATOR',
-    roleLabel: '系统操作员',
-    shortLabel: 'Operator',
+    key: 'admin',
+    username: 'admin_dave',
+    role: 'ADMIN',
+    roleLabel: '平台管理员',
+    shortLabel: 'Admin',
     name: 'Dave',
     initials: 'DA',
     accent: '#b45309',
-    responsibility: '连通性测试 · Commit 签发 · 受管回滚',
-  },
-  {
-    key: 'auditor',
-    username: 'auditor_eve',
-    role: 'AUDITOR',
-    roleLabel: '审计人员',
-    shortLabel: 'Auditor',
-    name: 'Eve',
-    initials: 'EV',
-    accent: '#7c3aed',
-    responsibility: '证据账本验真 · 只读审计',
+    responsibility: '全局治理 · 审批与运维控制 · 用户与项目权限管理',
   },
 ]
 
@@ -103,45 +92,27 @@ export interface RoleMeta {
 }
 
 export const ROLE_META: Record<RoleEnum, RoleMeta> = {
-  MAKER: {
-    label: '数据工程师',
-    description: '负责数据源接入、只读元数据探查与 ETL 方案设计',
-    permissions: ['数据源创建', '只读探查', '方案设计', '冻结版本'],
+  DEVELOPER: {
+    label: '开发工程师',
+    description: '负责数据源接入、只读探查、Pipeline 设计与运行触发/中断/回滚',
+    permissions: ['数据源管理', '只读探查', 'Studio 设计', '提交审批', '触发运行'],
     tone: 'brand',
   },
-  DATA_APPROVER: {
-    label: '数据审批人',
-    description: '四眼原则中的数据审批槽位，禁止自批与兼任安全槽位',
-    permissions: ['数据审批槽位', '审批历史'],
+  APPROVER: {
+    label: '审批人',
+    description: '负责高/中风险流水线发布审批，强制禁止自批与同一人重复审批',
+    permissions: ['审批队列', '独立批准/驳回', '审计日志'],
     tone: 'cyan',
   },
-  SECURITY_APPROVER: {
-    label: '安全审批人',
-    description: '四眼原则中的安全审批槽位，同时管理安全策略',
-    permissions: ['安全审批槽位', '策略管理', 'Benchmark'],
-    tone: 'teal',
-  },
-  OPERATOR: {
-    label: '系统操作员',
-    description: '唯一可执行 Commit、签发单次令牌与受管回滚的角色',
-    permissions: ['连通性测试', 'Commit 签发', '受管回滚'],
+  ADMIN: {
+    label: '平台管理员',
+    description: '拥有全局组织权限管理、发布审批与运行中断/回滚能力',
+    permissions: ['用户与项目管理', '发布审批', '触发/中断/回滚', '审计日志'],
     tone: 'amber',
-  },
-  AUDITOR: {
-    label: '审计人员',
-    description: '只读审计视角，可验真证据账本与评测结果',
-    permissions: ['账本验真', '只读审计', 'Benchmark 查看'],
-    tone: 'violet',
   },
 }
 
-const ROLE_PRIORITY: readonly RoleEnum[] = [
-  'MAKER',
-  'DATA_APPROVER',
-  'SECURITY_APPROVER',
-  'OPERATOR',
-  'AUDITOR',
-]
+const ROLE_PRIORITY: readonly RoleEnum[] = ['ADMIN', 'DEVELOPER', 'APPROVER']
 
 function primaryRole(roles: readonly RoleEnum[]): RoleEnum | null {
   for (const role of ROLE_PRIORITY) {

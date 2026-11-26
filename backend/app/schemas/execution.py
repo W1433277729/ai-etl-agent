@@ -36,6 +36,8 @@ __all__ = [
     "RollbackExecutionResponse",
     "RootCauseDiagnosisSchema",
     "TableRowCounts",
+    "TriggerExecutionRequest",
+    "TriggerExecutionResponse",
     "execution_metric_point_view",
     "execution_run_view",
     "quality_report_view",
@@ -43,6 +45,25 @@ __all__ = [
 ]
 
 _HEX64_PATTERN = r"^[0-9a-f]{64}$"
+
+
+class TriggerExecutionRequest(BaseModel):
+    """触发物理运行请求（DEV 环境可免审直跑，非 DEV 必须传已批准的 approval_id）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pipeline_version_id: uuid.UUID
+    approval_id: uuid.UUID | None = None
+
+
+class TriggerExecutionResponse(BaseModel):
+    """触发物理运行响应。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run: ExecutionRunSchema
+    audit_log_id: uuid.UUID
+    dispatched: bool
 
 
 # ---------------------------------------------------------------------------
@@ -59,8 +80,7 @@ class ExecutionRunSchema(BaseModel):
     pipeline_name: str | None = None
     pipeline_version_id: uuid.UUID
     version_sha256: str | None = Field(default=None, pattern=_HEX64_PATTERN)
-    preparation_id: uuid.UUID
-    capability_jti: str
+    approval_id: uuid.UUID | None = None
     operator_id: uuid.UUID
     engine_job_id: str | None = None
     status: ExecutionStatusEnum
@@ -204,7 +224,7 @@ class AbortExecutionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run: ExecutionRunSchema
-    ledger_hash: str | None = Field(default=None, pattern=_HEX64_PATTERN)
+    audit_log_id: uuid.UUID | None = None
     quality_report: QualityReportSchema | None = None
     root_cause_diagnosis: RootCauseDiagnosisSchema | None = None
     swap_executed: bool = False
@@ -224,8 +244,7 @@ class RollbackExecutionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run: ExecutionRunSchema
-    ledger_hash: str | None = Field(default=None, pattern=_HEX64_PATTERN)
-    capability_jti: str | None = None
+    audit_log_id: uuid.UUID | None = None
     cleaned_shadow_rows: int = Field(default=0, ge=0)
     shadow_rows_before: int = Field(default=0, ge=0)
     shadow_rows_after: int = Field(default=0, ge=0)
@@ -277,8 +296,7 @@ def execution_run_view(
         pipeline_name=pipeline_name,
         pipeline_version_id=_attr(run, "pipeline_version_id"),
         version_sha256=version_sha256,
-        preparation_id=_attr(run, "preparation_id"),
-        capability_jti=str(_attr(run, "capability_jti")),
+        approval_id=_attr(run, "approval_id"),
         operator_id=_attr(run, "operator_id"),
         engine_job_id=_attr(run, "engine_job_id"),
         status=ExecutionStatusEnum(_enum_value(_attr(run, "status"))),

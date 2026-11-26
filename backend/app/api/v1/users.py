@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
 
-_MANAGER_ROLES = (RoleEnum.SECURITY_APPROVER,)
+_MANAGER_ROLES = (RoleEnum.ADMIN,)
 
 
 def _view(user: User, roles: list[RoleEnum]) -> UserAdminView:

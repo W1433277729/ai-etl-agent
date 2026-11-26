@@ -5,7 +5,7 @@
 门控策略：
 1. 先运行确定性正则 ``extract_intent``；
 2. 仅当 ``llm_router.client_for(SpecialistRole.INTENT_RECALL)`` 非空，且满足
-   ``len(source_profiles) > 5`` 或（存在 ``missing_slots`` 且 ``len(user_request) > 15``）时，
+   ``len(source_profiles) > 5`` 或存在 ``missing_slots`` 时，
    才调用 ``IntentRecallSpecialist``；
 3. 本节点先于含 ``interrupt()`` 的 ``intent_parser_node`` 执行并落盘 Checkpoint，
    因此后续 ``Command(resume=...)`` 恢复重放绝不会重复触发 LLM 调用。
@@ -76,9 +76,7 @@ async def intent_recall_node(
     )
 
     client = llm_router.client_for(SpecialistRole.INTENT_RECALL) if llm_router is not None else None
-    needs_specialist = len(source_profiles) > 5 or (
-        bool(extraction.missing_slots) and len(user_request) > 15
-    )
+    needs_specialist = len(source_profiles) > 5 or bool(extraction.missing_slots)
 
     if client is None or not needs_specialist:
         reason = (

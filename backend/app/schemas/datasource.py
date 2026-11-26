@@ -52,10 +52,22 @@ __all__ = [
     "PiiColumnInfo",
     "PiiDetectionMethod",
     "PiiType",
+    "SUPPORTED_DATASOURCE_TYPES",
     "SecretReferenceResponse",
 ]
 
 MASKED_CREDENTIAL_HINT: Final[str] = MASKED_SECRET
+
+#: 轻量化后控制面/探查层仅支持这 5 类数据源。
+SUPPORTED_DATASOURCE_TYPES: Final[frozenset[DataSourceTypeEnum]] = frozenset(
+    {
+        DataSourceTypeEnum.MYSQL,
+        DataSourceTypeEnum.POSTGRESQL,
+        DataSourceTypeEnum.DORIS,
+        DataSourceTypeEnum.CSV,
+        DataSourceTypeEnum.PARQUET,
+    }
+)
 
 PiiType = Literal[
     "PHONE",
@@ -148,6 +160,13 @@ class DataSourceCreateRequest(BaseModel):
     raw_secret: _SecretInput
     extra_params: dict[str, Any] = Field(default_factory=dict)
     sensitivity_level: SensitivityLevelEnum = SensitivityLevelEnum.L2_INTERNAL
+
+    @field_validator("ds_type")
+    @classmethod
+    def _validate_supported_ds_type(cls, value: DataSourceTypeEnum) -> DataSourceTypeEnum:
+        if value not in SUPPORTED_DATASOURCE_TYPES:
+            raise ValueError(f"不支持的数据源类型：{value.value}")
+        return value
 
     @field_validator("host", "database_name", "username")
     @classmethod

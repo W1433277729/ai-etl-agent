@@ -54,6 +54,7 @@ site-packages/
 # ---------------------------------------------------------------------------
 .pytest_cache/
 .pytest-artifacts/
+.pytest-tmp/
 pytest-cache-files-*/
 .mypy_cache/
 .pyright/
@@ -110,9 +111,11 @@ logs/
 *.db-journal
 # 本地演示数据集（pytest / Benchmark 运行时生成，按 uuid 分目录）
 backend/var/
-# Celery Beat 本地调度状态（含 -shm / -wal 变体）
+backend/app/var/
+# Celery Beat / Redis 本地运行状态
 celerybeat-schedule
 celerybeat-schedule-*
+dump.rdb
 # 测试/脚本运行时产生的临时标识
 .tmp_run_id.txt
 .tmp-esbuild/
@@ -125,8 +128,9 @@ deploy/docker-compose.override.yml
 docker-compose.override.yml
 
 # ---------------------------------------------------------------------------
-# 6. IDE / 编辑器（项目不共享个人 IDE 配置）
+# 6. IDE / 编辑器与本地 AI 工作流（不共享个人配置）
 # ---------------------------------------------------------------------------
+.agent/
 .idea/
 *.iml
 *.ipr

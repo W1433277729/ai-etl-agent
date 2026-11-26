@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
-_MANAGER_ROLES = (RoleEnum.SECURITY_APPROVER,)
+_MANAGER_ROLES = (RoleEnum.ADMIN,)
 
 
 async def _project_or_404(
@@ -168,7 +168,7 @@ async def create_project(
                 tenant_id=user.tenant_id,
                 project_id=project.id,
                 user_id=user.user_id,
-                role=RoleEnum.SECURITY_APPROVER,
+                role=RoleEnum.ADMIN,
             )
         )
         await db.commit()

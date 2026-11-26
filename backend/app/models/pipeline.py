@@ -6,7 +6,6 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -227,43 +226,3 @@ class ConversationMessage(UUIDPrimaryKeyMixin, Base):
     )
 
     session: Mapped[ConversationSession] = relationship(back_populates="messages")
-
-
-class PipelineSchedule(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """Pipeline 调度配置（Cron）。一期仅保存配置与下次触发时间，自动执行需接入服务账号审批。"""
-
-    __tablename__ = "pipeline_schedules"
-
-    tenant_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("tenants.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    project_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("projects.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-    pipeline_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("pipelines.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    pipeline_version_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("pipeline_versions.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    cron_expression: Mapped[str] = mapped_column(String(128), nullable=False)
-    timezone: Mapped[str] = mapped_column(String(64), nullable=False, server_default=text("'UTC'"))
-    enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true"), default=True
-    )
-    created_by: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="RESTRICT"),
-        nullable=False,
-    )

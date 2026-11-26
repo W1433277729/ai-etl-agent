@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import os
@@ -27,8 +26,8 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.config import Settings, get_settings
+from app.core.utils import _b64url_decode, _b64url_encode
 from app.models.enums import RoleEnum
-from app.models.harness import ApprovalSlot
 
 __all__ = [
     "DEMO_PERSONA_PASSWORD",
@@ -71,14 +70,6 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _SCRYPT_SALT_BYTES = 16
 _SCRYPT_SCHEME = "scrypt"
-
-
-def _b64url_encode(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-
-
-def _b64url_decode(encoded: str) -> bytes:
-    return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
 
 
 def hash_password(password: str) -> str:
@@ -281,32 +272,23 @@ def require_roles(*allowed_roles: RoleEnum) -> Callable[..., Awaitable[UserConte
 # 职责分离（SoD）纯函数
 # ---------------------------------------------------------------------------
 def enforce_separation_of_duties(
-    maker_id: UUID,
-    existing_approvals: list[ApprovalSlot],
+    requester_id: UUID,
+    existing_approver_ids: list[UUID],
     current_actor_id: UUID,
-    required_slot_role: RoleEnum,
     actor_roles: set[RoleEnum],
 ) -> None:
-    """按任务卡顺序校验四眼原则；通过则正常返回，违反则抛 403。"""
-    # 1. 禁止自批
-    if current_actor_id == maker_id:
+    """校验审批职责分离（禁止自批、禁止同一人重复审批、校验审批权限）。"""
+    if current_actor_id == requester_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="SOD_VIOLATION_SELF_APPROVAL_FORBIDDEN",
         )
-
-    # 2. 禁止同一人兼任多个审批槽位
-    if any(
-        slot.approver_id is not None and slot.approver_id == current_actor_id
-        for slot in existing_approvals
-    ):
+    if current_actor_id in existing_approver_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="SOD_VIOLATION_DUAL_SLOT_SAME_PERSON_FORBIDDEN",
         )
-
-    # 3. 禁止缺少槽位所需审批角色
-    if required_slot_role not in actor_roles:
+    if not actor_roles.intersection({RoleEnum.APPROVER, RoleEnum.ADMIN}):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="RBAC_INSUFFICIENT_APPROVAL_ROLE",
@@ -314,7 +296,7 @@ def enforce_separation_of_duties(
 
 
 # ---------------------------------------------------------------------------
-# 演示账号（5 个独立角色；仅供本地演示，生产环境禁用）
+# 演示账号（3 角色体系：DEVELOPER / APPROVER / ADMIN；仅供本地演示，生产禁用）
 # ---------------------------------------------------------------------------
 DEMO_PERSONA_PASSWORD = "Demo#2026"  # noqa: S105 - 仅用于本地演示，生产环境禁用 demo 登录
 
@@ -322,34 +304,28 @@ _DEMO_TENANT_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 _DEMO_PERSONA_SPECS: tuple[tuple[str, str, UUID, RoleEnum], ...] = (
     (
-        "maker_alice",
-        "Alice (Maker)",
+        "dev_alice",
+        "Alice (Developer)",
         UUID("11111111-1111-4111-8111-111111111111"),
-        RoleEnum.MAKER,
+        RoleEnum.DEVELOPER,
     ),
     (
-        "checker_data_bob",
-        "Bob (Data Approver)",
+        "approver_bob",
+        "Bob (Approver)",
         UUID("22222222-2222-4222-8222-222222222222"),
-        RoleEnum.DATA_APPROVER,
+        RoleEnum.APPROVER,
     ),
     (
-        "checker_sec_charlie",
-        "Charlie (Security Approver)",
+        "approver_charlie",
+        "Charlie (Approver)",
         UUID("33333333-3333-4333-8333-333333333333"),
-        RoleEnum.SECURITY_APPROVER,
+        RoleEnum.APPROVER,
     ),
     (
-        "operator_dave",
-        "Dave (Operator)",
+        "admin_dave",
+        "Dave (Admin)",
         UUID("44444444-4444-4444-8444-444444444444"),
-        RoleEnum.OPERATOR,
-    ),
-    (
-        "auditor_eve",
-        "Eve (Auditor)",
-        UUID("55555555-5555-4555-8555-555555555555"),
-        RoleEnum.AUDITOR,
+        RoleEnum.ADMIN,
     ),
 )
 

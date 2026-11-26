@@ -31,6 +31,7 @@ from app.langgraph_agent.llm_provider import (
     build_profile_table,
     build_profile_tables,
 )
+from app.langgraph_agent.specialists.intent_specialist import filter_recalled_source_tables
 from app.langgraph_agent.state import EtlGraphState
 from app.models.enums import ConversationWorkflowStatusEnum
 from app.schemas.etl_plan import (
@@ -94,33 +95,22 @@ def _filter_recalled_source_profiles(
     state: EtlGraphState,
 ) -> tuple[ProfileTable, ...]:
     """优先按 recalled_source_tables 过滤源表快照（为空或无匹配时回退全量）。"""
-    raw_recalled = state.get("recalled_source_tables")
-    if not isinstance(raw_recalled, Sequence) or isinstance(raw_recalled, (str, bytes)):
-        return tuple(source_profiles)
-
-    recalled_names = [
-        item.strip().lower() for item in raw_recalled if isinstance(item, str) and item.strip()
-    ]
+    recalled_names = filter_recalled_source_tables(
+        state.get("recalled_source_tables"),
+        source_profiles,
+    )
     if not recalled_names:
         return tuple(source_profiles)
 
     answers = state.get("clarification_answers")
-    confirmed_names: list[str] = []
-    if isinstance(answers, Mapping):
-        raw_confirmed = answers.get("source_tables")
-        if isinstance(raw_confirmed, Sequence) and not isinstance(raw_confirmed, (str, bytes)):
-            confirmed_names = [
-                item.strip().lower()
-                for item in raw_confirmed
-                if isinstance(item, str) and item.strip()
-            ]
-
+    confirmed_names = (
+        filter_recalled_source_tables(answers.get("source_tables"), source_profiles)
+        if isinstance(answers, Mapping)
+        else []
+    )
     allowed = set(recalled_names) | set(confirmed_names)
-    bare_allowed = {name for name in allowed if "." not in name}
     filtered = tuple(
-        profile
-        for profile in source_profiles
-        if profile.table_name.lower() in allowed or profile.basename.lower() in bare_allowed
+        profile for profile in source_profiles if profile.table_name in allowed
     )
     return filtered or tuple(source_profiles)
 

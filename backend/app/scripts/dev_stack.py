@@ -5,8 +5,8 @@
 本项目正常运行需要三个**独立进程**，它们职责不同、生命周期也不同：
 
 1. ``app.serve``：FastAPI 控制面，处理 HTTP/SSE 请求；
-2. ``celery worker``：消费 Redis 队列，执行 SeaTunnel 作业、回滚、发送 outbox；
-3. ``celery beat``：每 5 秒触发 ``outbox_relay_task``，负责把 outbox 投递到队列。
+2. ``celery worker``：消费统一队列 ``etl_agent``，执行 SeaTunnel 作业、回滚、异步 RCA；
+3. ``celery beat``：每 60 秒触发 ``reconcile_stuck_runs``，兜底收口超时卡死作业。
 
 本脚本**不会**把 Worker/Beat 塞进 FastAPI 的 lifespan，也不会共享事件循环，而是用
 ``subprocess`` 拉起三个真实子进程，并在任一进程退出时统一回收其余进程。这样既保留
@@ -53,8 +53,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: Celery 应用入口（与 Makefile / 文档保持一致）。
 CELERY_APP = "app.worker.celery_app:celery_app"
 
-#: Worker 订阅的队列：控制面任务 + 数据面执行任务 + 异步 AI RCA 诊断任务。
-CELERY_QUEUES = "etl_agent,etl_agent_data_plane,etl_agent_ai"
+#: Worker 订阅的统一队列。
+CELERY_QUEUES = "etl_agent"
 
 #: 子进程优雅退出等待秒数；超时后强制 kill。
 SHUTDOWN_TIMEOUT_SECONDS = 8.0

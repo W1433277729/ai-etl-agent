@@ -230,7 +230,7 @@ def main() -> int:
     )
     print(
         "[seed] 演示账号（密码见 app.core.security.DEMO_PERSONA_PASSWORD）："
-        "maker_alice / checker_data_bob / checker_sec_charlie / operator_dave / auditor_eve"
+        "dev_alice / approver_bob / approver_charlie / admin_dave"
     )
     # 显式引用密码常量，提示它与演示登录一致（不打印明文）
     assert DEMO_PERSONA_PASSWORD  # noqa: S101 - 仅防御常量被误删

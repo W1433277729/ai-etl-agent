@@ -19,21 +19,28 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import re
 import time
 import uuid
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final
 
-from app.worker.seatunnel_client import (
+import asyncpg
+
+from app.core.config import Settings
+from app.models.enums import DataSourceTypeEnum
+from app.worker.seatunnel_rest_client import (
+    DEFAULT_MICRO_BATCH_SIZE,
     SeaTunnelConfigurationError,
     StreamingSqlConnection,
     quote_identifier,
     quote_relation,
-    resolve_connection,
 )
 
 __all__ = [
@@ -43,8 +50,11 @@ __all__ = [
     "AtomicSwapVerificationError",
     "ManagedRollbackReport",
     "SwapStrategy",
+    "build_datasource_connection_factory",
     "execute_atomic_swap",
     "execute_managed_rollback",
+    "open_datasource_connection",
+    "open_target_connection",
 ]
 
 _SUPPORTED_DIALECTS: Final[frozenset[str]] = frozenset({"postgresql", "sqlite", "doris"})
@@ -122,7 +132,7 @@ class AtomicSwapExecutor:
     ) -> None:
         self._owns_connection = not _is_connection(target_ds)
         if self._owns_connection:
-            self._connection: StreamingSqlConnection = resolve_connection(target_ds)  # type: ignore[arg-type]
+            self._connection: StreamingSqlConnection = open_target_connection(str(target_ds))
         else:
             self._connection = target_ds  # type: ignore[assignment]
         self._dialect = (dialect or self._connection.dialect).lower()
@@ -386,7 +396,158 @@ def _qualify_with_schema(reference_relation: str, table_name: str) -> str:
 def _doris_quote_relation(relation: str) -> str:
     """Doris 方言使用反引号引用标识符（复用 ``quote_relation`` 的白名单校验）。"""
     quoted = quote_relation(relation)
-    return ".".join(f"`{part.strip('\"')}`" for part in quoted.split("."))
+    double_quote = '"'
+    return ".".join(f"`{part.strip(double_quote)}`" for part in quoted.split("."))
+
+
+class _PgTargetConnection:
+    """目标数仓 PostgreSQL 轻量连接（供原子 Swap / 受管回滚 / 诊断只读查询复用）。"""
+
+    dialect: Final[str] = "postgresql"
+
+    def __init__(self, dsn: str, *, timeout: float = 30.0) -> None:
+        normalized = dsn.strip()
+        if normalized.startswith("postgresql+asyncpg://"):
+            normalized = normalized.replace("postgresql+asyncpg://", "postgresql://", 1)
+        if not normalized.startswith(("postgresql://", "postgres://")):
+            raise SeaTunnelConfigurationError("目标库连接仅支持 postgresql:// DSN")
+        self._dsn = normalized
+        self._timeout = timeout
+        self._conn: asyncpg.Connection | None = None
+
+    async def _connect(self) -> asyncpg.Connection:
+        if self._conn is None:
+            self._conn = await asyncpg.connect(self._dsn, timeout=self._timeout)
+        return self._conn
+
+    async def stream(
+        self,
+        sql: str,
+        params: Sequence[Any] = (),
+        *,
+        batch_size: int = DEFAULT_MICRO_BATCH_SIZE,
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        conn = await asyncpg.connect(self._dsn, timeout=self._timeout)
+        try:
+            async with conn.transaction(readonly=True):
+                cursor = await conn.cursor(sql, *params)
+                while True:
+                    rows = await cursor.fetch(batch_size)
+                    if not rows:
+                        break
+                    yield [dict(row) for row in rows]
+        finally:
+            await conn.close()
+
+    async def fetch_all(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        return [dict(row) for row in await conn.fetch(sql, *params)]
+
+    async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        conn = await self._connect()
+        status = await conn.execute(sql, *params)
+        match = re.search(r"(\d+)$", status or "")
+        return int(match.group(1)) if match else 0
+
+    async def execute_many(self, sql: str, rows: Sequence[Sequence[Any]]) -> int:
+        if not rows:
+            return 0
+        conn = await self._connect()
+        await conn.executemany(sql, rows)
+        return len(rows)
+
+    async def execute_transaction(self, statements: Sequence[str]) -> None:
+        conn = await self._connect()
+        async with conn.transaction():
+            for statement in statements:
+                await conn.execute(statement)
+
+    async def table_exists(self, table: str) -> bool:
+        parts = table.strip().split(".")
+        name, schema = parts[-1], (parts[-2] if len(parts) >= 2 else None)
+        conn = await self._connect()
+        row = await conn.fetchrow(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema())",
+            name,
+            schema,
+        )
+        return row is not None
+
+    async def column_names(self, table: str) -> list[str]:
+        parts = table.strip().split(".")
+        name, schema = parts[-1], (parts[-2] if len(parts) >= 2 else None)
+        conn = await self._connect()
+        rows = await conn.fetch(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema()) "
+            "ORDER BY ordinal_position",
+            name,
+            schema,
+        )
+        return [str(row["column_name"]) for row in rows]
+
+    async def count_rows(self, table: str) -> int:
+        conn = await self._connect()
+        row = await conn.fetchrow(
+            f"SELECT COUNT(*) AS row_count FROM {quote_relation(table)}"  # noqa: S608
+        )
+        return int(row["row_count"]) if row is not None else 0
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+
+def open_target_connection(dsn: str) -> StreamingSqlConnection:
+    """根据 PostgreSQL DSN 构造目标数仓连接（供原子 Swap 与根因诊断复用）。"""
+    if not isinstance(dsn, str) or not dsn.strip():
+        raise SeaTunnelConfigurationError("目标库 DSN 不得为空")
+    return _PgTargetConnection(dsn)
+
+
+def open_datasource_connection(
+    factory: Callable[..., StreamingSqlConnection],
+    datasource: Any,
+    *,
+    password: str | None = None,
+) -> StreamingSqlConnection:
+    """兼容单参测试工厂与带内存口令的生产连接工厂。"""
+    try:
+        params = inspect.signature(factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "password" in params or has_kwargs:
+        return factory(datasource, password=password)
+    return factory(datasource)
+
+
+def build_datasource_connection_factory(
+    settings: Settings,
+) -> Callable[..., StreamingSqlConnection]:
+    """构造目标数仓 PostgreSQL 连接工厂（供原子 Swap 与根因诊断复用）。"""
+
+    def factory(ds: Any, *, password: str | None = None) -> StreamingSqlConnection:
+        dsn = (getattr(ds, "extra_params", None) or {}).get("dsn")
+        if isinstance(dsn, str) and dsn.strip():
+            return open_target_connection(dsn.strip())
+        ds_type_obj = getattr(ds, "ds_type", "")
+        ds_type = str(ds_type_obj.value) if hasattr(ds_type_obj, "value") else str(ds_type_obj)
+        if ds_type in {DataSourceTypeEnum.POSTGRESQL.value, DataSourceTypeEnum.DORIS.value}:
+            host = str(getattr(ds, "host", None) or "localhost")
+            port = int(getattr(ds, "port", None) or 5432)
+            db_name = str(getattr(ds, "database_name", None) or "postgres")
+            user = str(getattr(ds, "username", None) or "postgres")
+            target_url = settings.target_database_url
+            if target_url and f":{port}/" in target_url and db_name in target_url:
+                return open_target_connection(target_url)
+            cred = f"{user}:{password}@" if password else f"{user}@"
+            return open_target_connection(f"postgresql://{cred}{host}:{port}/{db_name}")
+        raise SeaTunnelConfigurationError(f"目标端原子切换暂不支持 {ds_type} 数据源")
+
+    return factory
 
 
 def _temporary_table_name(target_table: str) -> str:

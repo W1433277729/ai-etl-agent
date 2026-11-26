@@ -1,13 +1,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
+import { approvalsApi, type ApprovalView } from '@/api/approvals'
 import { describeApiError } from '@/api/client'
 import { datasourceApi, type DataSource, type DataSourceType } from '@/api/datasources'
-import { harnessApi, type PreparationView as Preparation } from '@/api/harness'
+import { executionApi, type TriggerExecutionResponse } from '@/api/executions'
 import {
   studioApi,
   type ChatResponse,
-  type ClarificationQuestion,
   type ConversationSession,
   type FreezeVersionResponse,
   type GateIssue,
@@ -15,29 +15,20 @@ import {
   type PipelineVersionDetail,
   type PipelineVersionSummary,
   type ResumeAction,
-  type StudioEvent,
   type StudioPipeline,
   type VersionDiffResponse,
 } from '@/api/studio'
-
-/**
- * Pipeline Studio 状态仓库。
- *
- * 全部字段来自 `/api/v1/studio/*` 的真实响应；门禁 6 项检查由
- * `GateReportView.errors/warnings` 的稳定错误码投影得到，不伪造状态。
- */
+import {
+  useStudioStream,
+  type StageState,
+  type StageStatus,
+} from '@/composables/useStudioStream'
 
 export type GateCheckStatus = 'PASSED' | 'FAILED' | 'WARNING' | 'PENDING'
-export type StageStatus = 'pending' | 'active' | 'done' | 'failed'
+export type { StageState, StageStatus }
 
 /** SeaTunnel HOCON 编译器当前支持的 JDBC 数据源类型。 */
-export const STUDIO_JDBC_TYPES: readonly DataSourceType[] = [
-  'MYSQL',
-  'POSTGRESQL',
-  'DORIS',
-  'CLICKHOUSE',
-  'ORACLE',
-]
+export const STUDIO_JDBC_TYPES: readonly DataSourceType[] = ['MYSQL', 'POSTGRESQL', 'DORIS']
 
 export function isStudioJdbcType(type: DataSourceType): boolean {
   return STUDIO_JDBC_TYPES.includes(type)
@@ -49,13 +40,6 @@ export interface GateCheck {
   description: string
   status: GateCheckStatus
   issues: GateIssue[]
-}
-
-export interface StageState {
-  key: string
-  label: string
-  detail: string
-  status: StageStatus
 }
 
 interface GateCategory {
@@ -147,7 +131,6 @@ const ALL_CATEGORY_CODES = new Set(
 )
 
 export const useStudioStore = defineStore('studio', () => {
-  // ------------------------------------------------------------------ assets
   const datasources = ref<DataSource[]>([])
   const datasourcesLoading = ref(false)
   const datasourcesError = ref('')
@@ -155,7 +138,6 @@ export const useStudioStore = defineStore('studio', () => {
   const targetDatasourceId = ref('')
   const pipelineName = ref('')
 
-  // --------------------------------------------------------------- pipeline
   const pipeline = ref<StudioPipeline | null>(null)
   const session = ref<ConversationSession | null>(null)
   const requirement = ref('')
@@ -166,17 +148,9 @@ export const useStudioStore = defineStore('studio', () => {
   const isResuming = ref(false)
   const errorMessage = ref('')
 
-  // ------------------------------------------------------------- realtime SSE
-  /** LangGraph 节点实时状态（来自 SSE，节点结束后被同步 ChatResponse 覆盖）。 */
-  const streamStages = ref<Record<string, StageStatus>>({})
-  const lastStreamEventId = ref('')
-  const streamActiveNode = ref('')
-
-  // ------------------------------------------------------------ clarification
   const clarificationAnswers = ref<Record<string, string | boolean>>({})
   const clarificationError = ref('')
 
-  // ------------------------------------------------------------ freeze/version
   const isFreezing = ref(false)
   const freezeResult = ref<FreezeVersionResponse | null>(null)
   const versions = ref<PipelineVersionSummary[]>([])
@@ -188,18 +162,25 @@ export const useStudioStore = defineStore('studio', () => {
   const diffLoading = ref(false)
   const diffError = ref('')
 
-  // ---------------------------------------------------------------- prepare
-  const isPreparing = ref(false)
-  const preparation = ref<Preparation | null>(null)
+  const isSubmittingApproval = ref(false)
+  const approval = ref<ApprovalView | null>(null)
+  const isTriggeringRun = ref(false)
+  const triggeredRun = ref<TriggerExecutionResponse | null>(null)
 
-  // ------------------------------------------------------------------ derived
+  const {
+    streamStages,
+    lastStreamEventId,
+    streamActiveNode,
+    resetStreamState,
+    streamGenerate,
+  } = useStudioStream(applyChatResponse)
+
   const sourceDatasource = computed(
     () => datasources.value.find((item) => item.id === sourceDatasourceId.value) ?? null,
   )
   const targetDatasource = computed(
     () => datasources.value.find((item) => item.id === targetDatasourceId.value) ?? null,
   )
-
   const compatibleDatasources = computed(() =>
     datasources.value.filter((item) => isStudioJdbcType(item.ds_type)),
   )
@@ -207,15 +188,9 @@ export const useStudioStore = defineStore('studio', () => {
   const candidatePlan = computed(() => chatResponse.value?.candidate_etl_plan ?? null)
   const candidateHocon = computed(() => chatResponse.value?.candidate_hocon ?? '')
   const dag = computed(() => chatResponse.value?.dag ?? null)
-  const gateReport = computed<GateReport | null>(
-    () => chatResponse.value?.gate_report ?? null,
-  )
-  const clarificationRequest = computed(
-    () => chatResponse.value?.clarification_request ?? null,
-  )
-  const isInterrupted = computed(
-    () => chatResponse.value?.status === 'INTERRUPTED_CLARIFICATION',
-  )
+  const gateReport = computed<GateReport | null>(() => chatResponse.value?.gate_report ?? null)
+  const clarificationRequest = computed(() => chatResponse.value?.clarification_request ?? null)
+  const isInterrupted = computed(() => chatResponse.value?.status === 'INTERRUPTED_CLARIFICATION')
   const gatePassed = computed(() => gateReport.value?.passed === true)
   const planJson = computed(() =>
     candidatePlan.value ? JSON.stringify(candidatePlan.value, null, 2) : '',
@@ -233,16 +208,11 @@ export const useStudioStore = defineStore('studio', () => {
         issues: [],
       }))
     }
-
     return GATE_CATEGORIES.map((category) => {
       const errors = report.errors.filter((issue) => category.codes.has(issue.code))
       const warnings = report.warnings.filter((issue) => category.codes.has(issue.code))
-      let status: GateCheckStatus = 'PASSED'
-      if (errors.length > 0) {
-        status = 'FAILED'
-      } else if (warnings.length > 0) {
-        status = 'WARNING'
-      }
+      const status: GateCheckStatus =
+        errors.length > 0 ? 'FAILED' : warnings.length > 0 ? 'WARNING' : 'PASSED'
       return {
         key: category.key,
         label: category.label,
@@ -255,9 +225,7 @@ export const useStudioStore = defineStore('studio', () => {
 
   const unmatchedGateIssues = computed<GateIssue[]>(() => {
     const report = gateReport.value
-    if (!report) {
-      return []
-    }
+    if (!report) return []
     return [...report.errors, ...report.warnings].filter(
       (issue) => !ALL_CATEGORY_CODES.has(issue.code),
     )
@@ -271,31 +239,24 @@ export const useStudioStore = defineStore('studio', () => {
       { key: 'gate', label: '静态门禁', detail: '6 项确定性校验', status: 'pending' },
       { key: 'repair', label: '自动修复', detail: '有限迭代修复并复检', status: 'pending' },
     ]
-
     const response = chatResponse.value
     if (!response) {
-      // 流式阶段优先：每个 node.started / node.completed 都会即时点亮对应 stage。
       for (const state of states) {
         const live = streamStages.value[state.key]
-        if (live) {
-          state.status = live
-        }
+        if (live) state.status = live
       }
       if (!Object.keys(streamStages.value).length && isGenerating.value) {
         states[0].status = 'active'
       }
       return states
     }
-
     if (response.status === 'INTERRUPTED_CLARIFICATION') {
       states[0].status = 'active'
       return states
     }
-
     states[0].status = 'done'
     states[1].status = 'done'
     states[2].status = 'done'
-
     if (response.gate_report) {
       states[3].status = response.gate_report.passed ? 'done' : 'failed'
       if (response.gate_report.passed) {
@@ -304,13 +265,8 @@ export const useStudioStore = defineStore('studio', () => {
         states[4].status = isResuming.value ? 'active' : 'pending'
       }
     }
-
-    if (isResuming.value) {
-      states[4].status = 'active'
-    }
-    if (isGenerating.value) {
-      states[2].status = 'active'
-    }
+    if (isResuming.value) states[4].status = 'active'
+    if (isGenerating.value) states[2].status = 'active'
     return states
   })
 
@@ -319,17 +275,17 @@ export const useStudioStore = defineStore('studio', () => {
       const matched = versions.value.find(
         (version) => version.id === freezeResult.value?.pipeline_version_id,
       )
-      if (matched) {
-        return matched
-      }
+      if (matched) return matched
     }
     return versions.value[0] ?? null
   })
 
+  const frozenVersionId = computed(
+    () => freezeResult.value?.pipeline_version_id ?? latestFrozenVersion.value?.id ?? '',
+  )
   const frozenVersionSha = computed(
     () => freezeResult.value?.version_sha256 ?? latestFrozenVersion.value?.version_sha256 ?? '',
   )
-
   const canFreeze = computed(
     () =>
       Boolean(pipeline.value) &&
@@ -339,27 +295,24 @@ export const useStudioStore = defineStore('studio', () => {
       gatePassed.value &&
       !isFreezing.value,
   )
-
-  const canPrepare = computed(
-    () =>
-      Boolean(freezeResult.value?.pipeline_version_id ?? latestFrozenVersion.value?.id) &&
-      !isPreparing.value,
+  const canSubmitApproval = computed(
+    () => Boolean(frozenVersionId.value) && !isSubmittingApproval.value,
   )
-
+  const canTriggerDevRun = computed(
+    () =>
+      Boolean(frozenVersionId.value) &&
+      targetDatasource.value?.environment === 'DEV' &&
+      !isTriggeringRun.value,
+  )
   const diffOriginalHocon = computed(() => {
     const id = diffResult.value?.v1.id
     return id ? (versionDetails.value[id]?.hocon_content ?? '') : ''
   })
-
   const diffModifiedHocon = computed(() => {
     const id = diffResult.value?.v2.id
     return id ? (versionDetails.value[id]?.hocon_content ?? '') : ''
   })
 
-  const hasSourceProfiles = computed(() => Boolean(sourceDatasource.value))
-  const hasTargetProfiles = computed(() => Boolean(targetDatasource.value))
-
-  // ------------------------------------------------------------------ actions
   async function loadDatasources(): Promise<void> {
     datasourcesLoading.value = true
     datasourcesError.value = ''
@@ -374,9 +327,7 @@ export const useStudioStore = defineStore('studio', () => {
         const candidate =
           compatible.find((item) => item.id !== sourceDatasourceId.value) ??
           response.items.find((item) => item.id !== sourceDatasourceId.value)
-        if (candidate) {
-          targetDatasourceId.value = candidate.id
-        }
+        if (candidate) targetDatasourceId.value = candidate.id
       }
     } catch (error) {
       datasourcesError.value = describeApiError(error)
@@ -394,104 +345,9 @@ export const useStudioStore = defineStore('studio', () => {
     versionDetails.value = {}
     diffResult.value = null
     diffError.value = ''
-    preparation.value = null
+    approval.value = null
+    triggeredRun.value = null
     resetStreamState()
-  }
-
-  function resetStreamState(): void {
-    streamStages.value = {}
-    lastStreamEventId.value = ''
-    streamActiveNode.value = ''
-  }
-
-  function mergeStage(stage: string, status: StageStatus): void {
-    if (!stage) {
-      return
-    }
-    streamStages.value = { ...streamStages.value, [stage]: status }
-  }
-
-  /** 把 SSE 事件投影到 stage 状态；`run.completed` 携带与同步 /chat 一致的响应。 */
-  function applyStreamEvent(event: StudioEvent): void {
-    if (event.event_id) {
-      lastStreamEventId.value = event.event_id
-    }
-    const stage = String(event.payload?.stage || '')
-    switch (event.type) {
-      case 'node.started':
-        streamActiveNode.value = event.node
-        mergeStage(stage, 'active')
-        break
-      case 'node.completed':
-        streamActiveNode.value = ''
-        mergeStage(stage, 'done')
-        break
-      case 'gate.completed': {
-        const passed = Boolean(event.payload?.passed)
-        const canRepair = Boolean(event.payload?.can_auto_repair)
-        mergeStage('gate', passed ? 'done' : canRepair ? 'active' : 'failed')
-        break
-      }
-      case 'clarification':
-        mergeStage('intent', 'active')
-        break
-      case 'artifact.ready':
-        for (const key of ['intent', 'profile', 'generate', 'gate']) {
-          mergeStage(key, 'done')
-        }
-        if (event.payload?.gate_report && !(event.payload.gate_report as GateReport).passed) {
-          mergeStage('gate', 'failed')
-        }
-        break
-      case 'run.completed':
-        if (event.payload) {
-          applyChatResponse(event.payload as unknown as ChatResponse)
-        }
-        break
-      case 'run.failed':
-        streamActiveNode.value = ''
-        for (const key of ['intent', 'profile', 'generate', 'gate']) {
-          if (streamStages.value[key] === 'active') {
-            mergeStage(key, 'failed')
-          }
-        }
-        break
-      default:
-        break
-    }
-  }
-
-  async function reconnectStream(pipelineId: string): Promise<ChatResponse | null> {
-    if (!lastStreamEventId.value) {
-      return null
-    }
-    const controller = new AbortController()
-    let completed = false
-    const timer = window.setTimeout(() => controller.abort(), 30_000)
-    try {
-      const response = await studioApi.streamPipelineEvents(pipelineId, {
-        lastEventId: lastStreamEventId.value,
-        signal: controller.signal,
-        onEvent: (event) => {
-          applyStreamEvent(event)
-          if (event.type === 'run.completed' || event.type === 'run.failed') {
-            completed = true
-            controller.abort()
-          }
-        },
-      })
-      return response
-    } catch {
-      return completed ? chatResponse.value : null
-    } finally {
-      window.clearTimeout(timer)
-    }
-  }
-
-  function defaultPipelineName(): string {
-    const source = sourceDatasource.value?.name ?? 'source'
-    const target = targetDatasource.value?.name ?? 'target'
-    return `Studio · ${source} → ${target}`.slice(0, 120)
   }
 
   async function ensurePipeline(): Promise<StudioPipeline> {
@@ -508,9 +364,10 @@ export const useStudioStore = defineStore('studio', () => {
     if (reusable && pipeline.value) {
       return pipeline.value
     }
-
+    const source = sourceDatasource.value?.name ?? 'source'
+    const target = targetDatasource.value?.name ?? 'target'
     const created = await studioApi.createPipeline({
-      name: pipelineName.value.trim() || defaultPipelineName(),
+      name: pipelineName.value.trim() || `Studio · ${source} → ${target}`.slice(0, 120),
       description: requirement.value.trim().slice(0, 1024) || null,
       source_datasource_id: sourceDatasourceId.value,
       target_datasource_id: targetDatasourceId.value,
@@ -528,25 +385,17 @@ export const useStudioStore = defineStore('studio', () => {
     if (response.status === 'INTERRUPTED_CLARIFICATION' && response.clarification_request) {
       const next: Record<string, string | boolean> = {}
       for (const question of response.clarification_request.questions) {
-        if (question.kind === 'CONFIRM') {
-          next[question.slot] = false
-        } else if (question.kind === 'SINGLE_SELECT') {
-          next[question.slot] = question.options[0] ?? ''
-        } else {
-          next[question.slot] = ''
-        }
+        if (question.kind === 'CONFIRM') next[question.slot] = false
+        else if (question.kind === 'SINGLE_SELECT') next[question.slot] = question.options[0] ?? ''
+        else next[question.slot] = ''
       }
       clarificationAnswers.value = next
-      clarificationError.value = ''
     } else {
       clarificationAnswers.value = {}
-      clarificationError.value = ''
     }
+    clarificationError.value = ''
     if (session.value) {
-      session.value = {
-        ...session.value,
-        workflow_status: response.workflow_status,
-      }
+      session.value = { ...session.value, workflow_status: response.workflow_status }
     }
   }
 
@@ -559,18 +408,14 @@ export const useStudioStore = defineStore('studio', () => {
     isGenerating.value = true
     errorMessage.value = ''
     resetStreamState()
-    // 新一轮生成会使旧候选制品失效；保留不可变版本历史，但清除旧冻结/准备锚点。
     freezeResult.value = null
-    preparation.value = null
+    approval.value = null
+    triggeredRun.value = null
     diffResult.value = null
     try {
       const currentPipeline = await ensurePipeline()
-      // 优先使用 SSE：节点状态实时点亮，最终 run.completed 与同步 /chat 完全一致。
       const streamed = await streamGenerate(currentPipeline.id, text)
-      if (streamed) {
-        return
-      }
-      // 保留同步 /chat 作为兼容回退（旧浏览器 / 代理不支持流式时）。
+      if (streamed) return
       const response = await studioApi.chat(currentPipeline.id, { message: text })
       applyChatResponse(response)
     } catch (error) {
@@ -580,74 +425,25 @@ export const useStudioStore = defineStore('studio', () => {
     }
   }
 
-  async function streamGenerate(pipelineId: string, text: string): Promise<boolean> {
-    let received = false
-    try {
-      const response = await studioApi.chatStream(
-        pipelineId,
-        { message: text },
-        {
-          onEvent: (event) => {
-            received = true
-            applyStreamEvent(event)
-          },
-        },
-      )
-      if (response) {
-        applyChatResponse(response)
-        return true
-      }
-      // 收到过事件但流提前结束：尝试从 Last-Event-ID 续传。
-      if (received) {
-        const resumed = await reconnectStream(pipelineId)
-        if (resumed) {
-          applyChatResponse(resumed)
-          return true
-        }
-      }
-      return false
-    } catch {
-      if (received) {
-        const resumed = await reconnectStream(pipelineId)
-        if (resumed) {
-          applyChatResponse(resumed)
-          return true
-        }
-      }
-      return false
-    }
-  }
-
-  function questionValue(question: ClarificationQuestion): string | boolean {
-    return clarificationAnswers.value[question.slot] ?? ''
-  }
-
   function setAnswer(slot: string, value: string | boolean): void {
-    clarificationAnswers.value = {
-      ...clarificationAnswers.value,
-      [slot]: value,
-    }
+    clarificationAnswers.value = { ...clarificationAnswers.value, [slot]: value }
   }
 
   function buildAnswers(): Record<string, unknown> {
     const request = clarificationRequest.value
-    if (!request) {
-      throw new Error('当前没有待澄清问题')
-    }
+    if (!request) throw new Error('当前没有待澄清问题')
     const answers: Record<string, unknown> = {}
     for (const question of request.questions) {
       const raw = clarificationAnswers.value[question.slot]
       const text = typeof raw === 'string' ? raw.trim() : ''
-      const isConfirm = question.kind === 'CONFIRM'
-      const hasValue = isConfirm
-        ? typeof raw === 'boolean'
-        : raw !== undefined && raw !== null && text !== ''
+      const hasValue =
+        question.kind === 'CONFIRM'
+          ? typeof raw === 'boolean'
+          : raw !== undefined && raw !== null && text !== ''
       if (question.required && !hasValue) {
         throw new Error(`请填写：${question.prompt}`)
       }
-      if (!question.required && !hasValue) {
-        continue
-      }
+      if (!question.required && !hasValue) continue
       if (question.slot === 'source_tables' || question.slot === 'dedup_partition_keys') {
         const items = text
           .split(/[,，、\s]+/)
@@ -656,9 +452,7 @@ export const useStudioStore = defineStore('studio', () => {
         if (items.length === 0 && question.required) {
           throw new Error(`请填写：${question.prompt}`)
         }
-        if (items.length > 0) {
-          answers[question.slot] = items
-        }
+        if (items.length > 0) answers[question.slot] = items
         continue
       }
       if (question.slot === 'dedup_required') {
@@ -686,9 +480,8 @@ export const useStudioStore = defineStore('studio', () => {
       })
       applyChatResponse(response)
     } catch (error) {
-      const message = error instanceof Error ? error.message : describeApiError(error)
       if (error instanceof Error && !('status' in error)) {
-        clarificationError.value = message
+        clarificationError.value = error.message
       } else {
         errorMessage.value = describeApiError(error)
       }
@@ -714,7 +507,6 @@ export const useStudioStore = defineStore('studio', () => {
       })
       freezeResult.value = response
       await loadVersions()
-      // 预取刚冻结版本的详情，供字段映射统计与后续 Diff 复用。
       await loadVersionDetail(response.pipeline_version_id)
       return response
     } catch (error) {
@@ -733,8 +525,7 @@ export const useStudioStore = defineStore('studio', () => {
     versionsLoading.value = true
     versionsError.value = ''
     try {
-      const response = await studioApi.listVersions(pipeline.value.id)
-      versions.value = response.items
+      versions.value = (await studioApi.listVersions(pipeline.value.id)).items
     } catch (error) {
       versionsError.value = describeApiError(error)
     } finally {
@@ -743,13 +534,9 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   async function loadVersionDetail(versionId: string): Promise<PipelineVersionDetail | null> {
-    if (!pipeline.value) {
-      return null
-    }
+    if (!pipeline.value) return null
     const cached = versionDetails.value[versionId]
-    if (cached) {
-      return cached
-    }
+    if (cached) return cached
     try {
       const detail = await studioApi.getVersion(pipeline.value.id, versionId)
       versionDetails.value = { ...versionDetails.value, [versionId]: detail }
@@ -761,9 +548,7 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   async function loadDiff(v1: string, v2: string): Promise<void> {
-    if (!pipeline.value || !v1 || !v2) {
-      return
-    }
+    if (!pipeline.value || !v1 || !v2) return
     diffLoading.value = true
     diffError.value = ''
     try {
@@ -776,23 +561,44 @@ export const useStudioStore = defineStore('studio', () => {
     }
   }
 
-  async function submitPrepare(): Promise<Preparation | null> {
-    const pipelineVersionId =
-      freezeResult.value?.pipeline_version_id ?? latestFrozenVersion.value?.id
-    if (!pipelineVersionId) {
-      errorMessage.value = '请先冻结生成不可变版本，才能提交 Prepare 审批'
+  async function submitApproval(comment?: string): Promise<ApprovalView | null> {
+    if (!frozenVersionId.value) {
+      errorMessage.value = '请先冻结生成不可变版本，才能提交发布审批'
       return null
     }
-    isPreparing.value = true
+    isSubmittingApproval.value = true
     errorMessage.value = ''
     try {
-      preparation.value = await harnessApi.prepare(pipelineVersionId)
-      return preparation.value
+      approval.value = await approvalsApi.create({
+        pipeline_version_id: frozenVersionId.value,
+        comment: comment?.trim() || null,
+      })
+      return approval.value
     } catch (error) {
       errorMessage.value = describeApiError(error)
       return null
     } finally {
-      isPreparing.value = false
+      isSubmittingApproval.value = false
+    }
+  }
+
+  async function triggerDevExecution(): Promise<TriggerExecutionResponse | null> {
+    if (!frozenVersionId.value) {
+      errorMessage.value = '请先冻结不可变版本'
+      return null
+    }
+    isTriggeringRun.value = true
+    errorMessage.value = ''
+    try {
+      triggeredRun.value = await executionApi.trigger({
+        pipeline_version_id: frozenVersionId.value,
+      })
+      return triggeredRun.value
+    } catch (error) {
+      errorMessage.value = describeApiError(error)
+      return null
+    } finally {
+      isTriggeringRun.value = false
     }
   }
 
@@ -805,13 +611,7 @@ export const useStudioStore = defineStore('studio', () => {
     await loadVersions()
   }
 
-  function clearError(): void {
-    errorMessage.value = ''
-    clarificationError.value = ''
-  }
-
   return {
-    // assets
     datasources,
     datasourcesLoading,
     datasourcesError,
@@ -821,9 +621,6 @@ export const useStudioStore = defineStore('studio', () => {
     sourceDatasource,
     targetDatasource,
     compatibleDatasources,
-    hasSourceProfiles,
-    hasTargetProfiles,
-    // pipeline
     pipeline,
     session,
     requirement,
@@ -833,18 +630,14 @@ export const useStudioStore = defineStore('studio', () => {
     isGenerating,
     isResuming,
     errorMessage,
-    // realtime stream
     streamStages,
     streamActiveNode,
     lastStreamEventId,
-    // clarification
     clarificationRequest,
     clarificationAnswers,
     clarificationError,
     isInterrupted,
-    questionValue,
     setAnswer,
-    // plan/gate/dag
     candidatePlan,
     candidateHocon,
     planJson,
@@ -855,9 +648,9 @@ export const useStudioStore = defineStore('studio', () => {
     gateChecks,
     unmatchedGateIssues,
     stageStates,
-    // freeze/versions/diff
     isFreezing,
     freezeResult,
+    frozenVersionId,
     frozenVersionSha,
     latestFrozenVersion,
     versions,
@@ -870,11 +663,12 @@ export const useStudioStore = defineStore('studio', () => {
     diffOriginalHocon,
     diffModifiedHocon,
     canFreeze,
-    // prepare
-    isPreparing,
-    preparation,
-    canPrepare,
-    // actions
+    isSubmittingApproval,
+    approval,
+    canSubmitApproval,
+    isTriggeringRun,
+    triggeredRun,
+    canTriggerDevRun,
     loadDatasources,
     generate,
     resumeClarification,
@@ -882,8 +676,8 @@ export const useStudioStore = defineStore('studio', () => {
     loadVersions,
     loadVersionDetail,
     loadDiff,
-    submitPrepare,
+    submitApproval,
+    triggerDevExecution,
     openPipeline,
-    clearError,
   }
 })

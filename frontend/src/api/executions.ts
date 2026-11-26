@@ -4,11 +4,8 @@ import { apiClient } from '@/api/client'
  * 运行中心 / 执行监控 API。
  *
  * 契约来源：
- * - `项目分析及任务.md` T5.4 与 `ExecutionDetailResponse` 字段清单
- * - `backend/app/models/execution.py`（ExecutionRun / QualityReport 字段）
- *
- * 说明：后端 T5.3/T5.4 由另一终端并行交付；本客户端对列表响应兼容
- * `ExecutionRun[]` 与 `{ items, total }` 两种包装，并容忍 Decimal 以字符串返回。
+ * - `backend/app/api/v1/executions.py`
+ * - `backend/app/schemas/execution.py`
  */
 
 export type ExecutionStatus =
@@ -25,12 +22,19 @@ export type ExecutionStatus =
 
 export type NumericValue = number | string | null
 
+export interface TriggerExecutionRequest {
+  pipeline_version_id: string
+  approval_id?: string | null
+}
+
 export interface ExecutionRun {
   id: string
   tenant_id: string
+  pipeline_id?: string | null
+  pipeline_name?: string | null
   pipeline_version_id: string
-  preparation_id: string
-  capability_jti: string
+  version_sha256?: string | null
+  approval_id?: string | null
   operator_id: string
   engine_job_id: string | null
   status: ExecutionStatus
@@ -41,20 +45,21 @@ export interface ExecutionRun {
   avg_throughput_rps: NumericValue
   amplification_ratio: NumericValue
   rejection_rate: NumericValue
-  root_cause_diagnosis_json: Record<string, unknown> | null
   started_at: string | null
   finished_at: string | null
   paused?: boolean
   created_at: string
   updated_at: string
-  // 列表接口可能补充的展示字段（可选）。
-  pipeline_name?: string | null
-  version_sha256?: string | null
-  version_no?: number | null
+}
+
+export interface TriggerExecutionResponse {
+  run: ExecutionRun
+  audit_log_id: string
+  dispatched: boolean
 }
 
 export interface QualityReport {
-  id: string
+  id: string | null
   execution_run_id: string
   total_read_rows: number
   valid_rows: number
@@ -63,10 +68,11 @@ export interface QualityReport {
   error_code_distribution: Record<string, number>
   violated_samples_masked: Record<string, unknown>[]
   swap_executed: boolean
-  created_at: string
+  created_at: string | null
 }
 
-/** T5.2 结构化根因诊断（字段与任务卡一致）。 */
+export type AiAnalysisStatus = 'SKIPPED' | 'PENDING' | 'COMPLETED' | 'FAILED'
+
 export interface RootCauseDiagnosis {
   breach_type: string
   summary_zh: string
@@ -76,7 +82,6 @@ export interface RootCauseDiagnosis {
   violated_column: string | null
   sample_corrupted_values_masked: Record<string, unknown>[]
   remediation_suggestions: string[]
-  // RootCauseDiagnoser 额外字段。
   error_code_distribution?: Record<string, number>
   total_error_rows?: number
   total_read_rows?: number | null
@@ -84,11 +89,11 @@ export interface RootCauseDiagnosis {
   error_table?: string
   pii_masked?: boolean
   generated_at?: string
-  breach_detail?: string | null
-  amplification_ratio_actual?: NumericValue
+  ai_enhanced?: boolean
+  ai_analysis_status?: AiAnalysisStatus
+  suggested_etl_plan_patch?: Record<string, unknown> | null
 }
 
-/** 实时指标序列（后端若返回则直接使用；否则前端轮询累积）。 */
 export interface ExecutionMetricPoint {
   elapsed_seconds?: number
   read_rows?: number
@@ -108,9 +113,7 @@ export interface ExecutionDetailResponse {
   target_table_row_count: number | null
   shadow_table_row_count: number | null
   error_table_row_count: number | null
-  /** 最新累计指标快照（Redis Hash `etl:run:{run_id}:metrics` 或 execution_runs 行）。 */
   live_metrics?: Record<string, number> | null
-  /** 真实 micro-batch 采样序列（Redis List `etl:run:{run_id}:series`，后端已降级兜底）。 */
   metrics_series: ExecutionMetricPoint[]
 }
 
@@ -119,21 +122,12 @@ export interface ExecutionListResponse {
   total: number
 }
 
-/**
- * 中断 / 回滚动作的响应。
- *
- * 后端两个端点返回的字段是超集关系：
- * - `POST /executions/{run_id}/abort` -> `AbortExecutionResponse`
- * - `POST /executions/{run_id}/rollback` -> `RollbackExecutionResponse`
- * 这里按并集建模，未返回的字段为 `undefined`。
- */
 export interface ExecutionActionResponse {
   run: ExecutionRun
-  ledger_hash: string | null
+  audit_log_id?: string | null
   quality_report?: QualityReport | null
   root_cause_diagnosis?: RootCauseDiagnosis | null
   swap_executed?: boolean
-  capability_jti?: string
   cleaned_shadow_rows?: number
   shadow_rows_before?: number | null
   shadow_rows_after?: number | null
@@ -166,18 +160,6 @@ export function toNumber(value: NumericValue | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-function normalizeExecutionList(
-  payload: ExecutionRun[] | ExecutionListResponse,
-): ExecutionListResponse {
-  if (Array.isArray(payload)) {
-    return { items: payload, total: payload.length }
-  }
-  return {
-    items: Array.isArray(payload.items) ? payload.items : [],
-    total: typeof payload.total === 'number' ? payload.total : payload.items?.length ?? 0,
-  }
-}
-
 export interface ExecutionLogEntry {
   timestamp: string
   level: string
@@ -190,9 +172,22 @@ export interface ExecutionLogResponse {
 }
 
 export const executionApi = {
-  async list(): Promise<ExecutionListResponse> {
-    const { data } = await apiClient.get<ExecutionRun[] | ExecutionListResponse>('/executions')
-    return normalizeExecutionList(data)
+  async trigger(payload: TriggerExecutionRequest): Promise<TriggerExecutionResponse> {
+    const { data } = await apiClient.post<TriggerExecutionResponse>('/executions', payload)
+    return data
+  },
+
+  async list(
+    options: { status?: ExecutionStatus; limit?: number; offset?: number } = {},
+  ): Promise<ExecutionListResponse> {
+    const { data } = await apiClient.get<ExecutionListResponse>('/executions', {
+      params: {
+        limit: options.limit ?? 50,
+        offset: options.offset ?? 0,
+        ...(options.status ? { status: options.status } : {}),
+      },
+    })
+    return data
   },
 
   async get(runId: string): Promise<ExecutionDetailResponse> {
@@ -200,10 +195,10 @@ export const executionApi = {
     return data
   },
 
-  async abort(runId: string, reason?: string): Promise<ExecutionActionResponse> {
+  async abort(runId: string, reason = '人工紧急中断'): Promise<ExecutionActionResponse> {
     const { data } = await apiClient.post<ExecutionActionResponse>(
       `/executions/${runId}/abort`,
-      reason ? { reason } : undefined,
+      { reason },
     )
     return data
   },

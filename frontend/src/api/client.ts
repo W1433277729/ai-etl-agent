@@ -15,13 +15,7 @@ import axios, { type AxiosError, type AxiosInstance } from 'axios'
 // ---------------------------------------------------------------------------
 // 全局枚举（与 backend/app/models/enums.py 逐值对齐）
 // ---------------------------------------------------------------------------
-export const ROLE_VALUES = [
-  'MAKER',
-  'DATA_APPROVER',
-  'SECURITY_APPROVER',
-  'OPERATOR',
-  'AUDITOR',
-] as const
+export const ROLE_VALUES = ['DEVELOPER', 'APPROVER', 'ADMIN'] as const
 export type RoleEnum = (typeof ROLE_VALUES)[number]
 
 export const SENSITIVITY_VALUES = [
@@ -181,10 +175,12 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   DEMO_AUTH_DISABLED_IN_PRODUCTION: '生产环境已禁用演示账号登录',
   DATASOURCE_NOT_FOUND: '数据源不存在或不属于当前租户',
   RBAC_INSUFFICIENT_ROLE: '当前角色缺少该操作所需权限',
-  RBAC_INSUFFICIENT_APPROVAL_ROLE: '当前角色不具备该审批槽位权限',
-  SOD_VIOLATION_SELF_APPROVAL_FORBIDDEN: '四眼拦截：Maker 不得审批自己的准备单',
+  RBAC_INSUFFICIENT_APPROVAL_ROLE: '当前角色不具备审批权限（需要 APPROVER 或 ADMIN）',
+  RBAC_DEVELOPER_ROLE_REQUIRED: '当前操作需要 DEVELOPER 或 ADMIN 角色',
+  RBAC_OPERATOR_ROLE_REQUIRED: '当前运维控制需要 DEVELOPER 或 ADMIN 角色',
+  SOD_VIOLATION_SELF_APPROVAL_FORBIDDEN: '四眼拦截：提交人不得审批自己的审批单',
   SOD_VIOLATION_DUAL_SLOT_SAME_PERSON_FORBIDDEN:
-    '四眼拦截：同一人不得同时担任 Checker 1 与 Checker 2',
+    '四眼拦截：同一审批人不得对高风险审批单重复审批',
   EXTRA_PARAMS_CONTAINS_CREDENTIAL: '扩展参数中禁止出现密码 / Token 等凭据字段',
   SECRET_STORAGE_FAILED: '受管凭据加密落库失败',
   SECRET_RESOLUTION_FAILED: '受管凭据解析失败',
@@ -206,31 +202,25 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   CANDIDATE_HOCON_MISSING: '候选 HOCON 文本缺失，请重新生成方案',
   CANDIDATE_ARTIFACT_INVALID: '候选制品结构不合法，请重新生成方案',
   GRAPH_EXECUTION_FAILED: 'LangGraph 执行失败（异常原文已脱敏），请检查控制面日志',
-  UNSUPPORTED_SOURCE_DATASOURCE_TYPE: '源端数据源类型暂不支持 SeaTunnel JDBC 编译，请改用 MySQL / PostgreSQL / Doris / ClickHouse / Oracle',
-  UNSUPPORTED_TARGET_DATASOURCE_TYPE: '目标端数据源类型暂不支持 SeaTunnel JDBC 编译，请改用 MySQL / PostgreSQL / Doris / ClickHouse / Oracle',
+  UNSUPPORTED_SOURCE_DATASOURCE_TYPE: '源端数据源类型暂不支持 SeaTunnel JDBC 编译，请改用 MySQL / PostgreSQL / Doris',
+  UNSUPPORTED_TARGET_DATASOURCE_TYPE: '目标端数据源类型暂不支持 SeaTunnel JDBC 编译，请改用 MySQL / PostgreSQL / Doris',
   MISSING_DATASOURCE_ATTRIBUTE: '数据源缺少 JDBC 编译所需属性（host / port / database / username）',
   INVALID_DATASOURCE_TYPE: '数据源类型不是合法枚举值',
   PIPELINE_VERSION_NOT_FOUND: '不可变版本不存在',
   VERSION_HASH_CONFLICT: '版本 SHA256 冲突，禁止覆盖不可变制品',
   VERSION_FREEZE_CONFLICT: '版本冻结并发冲突，请刷新后重试',
-  LEDGER_BINDING_MISSING: '版本对应的证据账本锚点缺失，已阻断冻结',
-  // Harness / Executions
-  PREPARATION_NOT_FOUND: '准备单不存在或不属于当前租户',
-  PREPARATION_EXPIRED: '准备单已过期，请重新提交 Prepare',
-  PREPARATION_NOT_APPROVABLE: '准备单当前状态不允许审批',
-  PREPARATION_NOT_FULLY_APPROVED: '双审批槽位尚未全部通过，禁止 Commit',
-  COMMIT_FINGERPRINT_MISMATCH: 'Commit 时准备单指纹重算不一致，服务端已阻断',
-  CAPABILITY_REPLAY_DETECTED: '检测到 Capability Token 重放，服务端已拦截并记入安全账本',
-  EXECUTION_NOT_FOUND: '运行实例不存在或不属于当前租户',
-  EXECUTION_NOT_ACTIVE: '运行实例当前不处于可中断状态',
-  ROLLBACK_NOT_ALLOWED: '当前运行状态不满足受管回滚条件',
-  BENCHMARK_REPORT_REQUIRED: '尚无评测报告，请先运行全量 Benchmark',
-  BENCHMARK_NO_FAILED_CASES: '最近一次评测全部通过，无需进化安全策略',
-  BENCHMARK_CASE_UNKNOWN: '指定的 Benchmark 用例不存在',
-  BENCHMARK_NO_CASES_SELECTED: '未选中任何 Benchmark 用例',
-  BENCHMARK_RUN_FAILED: 'Benchmark 执行失败（异常原文已脱敏），请查看服务端日志',
-  BENCHMARK_REQUEST_REJECTED: 'Benchmark 请求被服务端拒绝',
-  LEDGER_TENANT_NOT_FOUND: '指定租户的证据账本不存在或无权访问',
+  // Approvals / Executions
+  APPROVAL_NOT_FOUND: '审批单不存在或不属于当前租户',
+  APPROVAL_ALREADY_PENDING: '该版本已存在待处理的审批单',
+  APPROVAL_ALREADY_CLOSED: '审批单已终态关闭，无法再次决策',
+  APPROVAL_EXPIRED: '审批单已过期，请重新提交审批',
+  APPROVAL_NOT_APPROVED: '审批单尚未通过，禁止触发运行',
+  APPROVAL_REQUIRED_FOR_NON_DEV: '非 DEV 环境必须关联已通过的审批单才可触发运行',
+  PDP_BLOCKED_P0: '触发 P0 安全策略阻断，禁止提交审批或执行',
+  EXECUTION_RUN_NOT_FOUND: '运行实例不存在或不属于当前租户',
+  EXECUTION_NOT_ABORTABLE: '运行实例当前不处于可中断状态',
+  EXECUTION_NOT_ROLLBACKABLE: '当前运行状态不满足受管回滚条件',
+  EXECUTION_NOT_RUNNING: '运行实例当前未处于运行中，无法暂停或恢复',
   INTERNAL_SERVER_ERROR: '控制面内部错误（响应已脱敏）',
 }
 

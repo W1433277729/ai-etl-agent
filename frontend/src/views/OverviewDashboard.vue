@@ -35,13 +35,9 @@ let refreshTimer: number | undefined
 const TYPE_LABELS: Record<string, string> = {
   MYSQL: 'MySQL',
   POSTGRESQL: 'PostgreSQL',
-  ORACLE: 'Oracle',
   DORIS: 'Apache Doris',
-  CLICKHOUSE: 'ClickHouse',
   CSV: 'CSV 文件',
   PARQUET: 'Parquet 文件',
-  S3: 'S3 对象存储',
-  REST_API: 'REST API',
 }
 
 const ENVIRONMENT_META: Record<string, { label: string; color: string }> = {
@@ -181,8 +177,8 @@ const quickLinks = computed<QuickLink[]>(() => [
     to: '/operations',
     kicker: 'RUNTIME',
     title: '待办审批',
-    description: '四眼审批槽位、运行时监督、质量诊断与受管回滚操作台。',
-    metric: `${pendingApprovalTotal.value} 张待审批准备单`,
+    description: '轻量发布审批、运行时监督、质量诊断与受管回滚操作台。',
+    metric: `${pendingApprovalTotal.value} 张待审批单`,
     action: '进入审批',
     tone: 'amber',
     icon: Clock,
@@ -191,36 +187,36 @@ const quickLinks = computed<QuickLink[]>(() => [
     to: '/datasources',
     kicker: 'ASSETS',
     title: '数据源资产',
-    description: '异构数据源接入、受管 secret:// 凭据与只读元数据探查。',
+    description: '5 类数据源接入、受管 secret:// 凭据与只读元数据探查。',
     metric: `${datasourceTotal.value} 个已接入数据源`,
     action: '管理资产',
     tone: 'cyan',
     icon: Connection,
   },
   {
-    to: '/benchmark',
-    kicker: 'GOVERNANCE',
-    title: '安全治理',
-    description: '证据账本全链验真、L0 / L1 / L2 评测与安全策略受控进化。',
+    to: '/users',
+    kicker: 'ACCESS',
+    title: '组织与权限',
+    description: '租户用户账号、3 角色绑定（DEVELOPER / APPROVER / ADMIN）与项目成员管理。',
     metric: `${metadataProfileTotal.value} 份元数据快照`,
-    action: '查看治理',
+    action: '管理权限',
     tone: 'teal',
     icon: Lock,
   },
 ])
 
 const approvalFlow = [
-  { title: 'Maker 冻结准备单', detail: '静态门禁全通过后写入不可变版本', tag: 'Preparation' },
-  { title: 'Checker 1 数据审批', detail: 'DATA_REVIEW 槽位独立决策', tag: 'DATA_REVIEW' },
-  { title: 'Checker 2 安全审批', detail: 'SECURITY_REVIEW 槽位独立决策', tag: 'SECURITY_REVIEW' },
-  { title: 'Operator Commit', detail: '签发 Ed25519 单次令牌并投递 Outbox', tag: '300s TTL' },
+  { title: 'Developer 冻结版本', detail: '静态门禁全通过后生成不可变 SHA256 版本', tag: 'Freeze' },
+  { title: 'PDP 风险评级', detail: '确定性评估 P0~P3 风险并推导所需审批人数', tag: 'PDP' },
+  { title: 'Approver 独立审批', detail: '禁止自批 · P3 高风险强制双人独立审批', tag: 'SoD' },
+  { title: '触发运行与监控', detail: 'DEV 免审直跑或凭审批单触发执行与回滚', tag: 'Execute' },
 ]
 
 const guardrails = [
-  { title: '受管凭据', detail: 'AES-256-GCM / Vault KV v2，响应零明文' },
+  { title: '受管凭据', detail: 'AES-256-GCM 加密，响应零明文' },
   { title: '只读探查', detail: '会话级 READ ONLY · 5 秒超时 · LIMIT 10' },
-  { title: '四眼 SoD', detail: 'Maker ≠ Checker 1 ≠ Checker 2 · 禁止自批' },
-  { title: '单次令牌', detail: 'Ed25519 · 300 秒 TTL · Replay Guard' },
+  { title: 'SoD 防自批', detail: '禁止自批 · 高风险双人独立审批' },
+  { title: '影子表 Swap', detail: '质量契约分流 · 原子 Swap · 运行熔断' },
 ]
 
 // ---------------------------------------------------------------------------
@@ -632,7 +628,7 @@ function formatDateTime(value: string | null | undefined): string {
             <span class="metric-card__icon"><el-icon><Clock /></el-icon></span>
           </div>
           <strong class="metric-card__value">{{ pendingApprovalTotal }}</strong>
-          <span class="metric-card__hint">待审批 / 部分通过准备单，需四眼独立审批</span>
+          <span class="metric-card__hint">待审批 / 部分通过发布审批单，禁止自批</span>
         </article>
 
         <article class="metric-card" style="--metric-accent: #16a34a; --metric-bg: #ecfdf5">
@@ -714,8 +710,8 @@ function formatDateTime(value: string | null | undefined): string {
         <div class="approval-copy">
           <h2>待审批门禁概况</h2>
           <p>
-            当前有 <strong>{{ pendingApprovalTotal }}</strong> 张准备单等待四眼审批。
-            服务端在行级锁内强制校验 Maker ≠ Checker 1 ≠ Checker 2，且仅 OPERATOR 可 Commit。
+            当前有 <strong>{{ pendingApprovalTotal }}</strong> 张审批单等待独立审批。
+            服务端在行级锁内强制校验禁止自批与高风险双人审批，DEV 环境支持免审直跑。
           </p>
           <RouterLink to="/operations">
             <el-button type="primary">处理 {{ pendingApprovalTotal }} 张待审批</el-button>

@@ -124,10 +124,12 @@ def _resolve_table_name(
 
 
 def filter_recalled_source_tables(
-    raw_tables: Sequence[str],
+    raw_tables: Any,
     source_profiles: Sequence[ProfileTable],
 ) -> list[str]:
     """按源端元数据白名单过滤召回表名，丢弃任何幻觉表名并规范化大小写。"""
+    if not isinstance(raw_tables, Sequence) or isinstance(raw_tables, (str, bytes, bytearray)):
+        return []
     filtered: list[str] = []
     for item in raw_tables:
         if not isinstance(item, str):

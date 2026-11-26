@@ -133,19 +133,19 @@ class StudioPipelineResponse(BaseModel):
             return data
         if hasattr(value, "source_ds_id") or hasattr(value, "target_ds_id"):
             return {
-                "id": getattr(value, "id"),
-                "tenant_id": getattr(value, "tenant_id"),
-                "name": getattr(value, "name"),
+                "id": value.id,
+                "tenant_id": value.tenant_id,
+                "name": value.name,
                 "description": getattr(value, "description", None),
                 "source_datasource_id": getattr(value, "source_datasource_id", None)
-                or getattr(value, "source_ds_id"),
+                or value.source_ds_id,
                 "target_datasource_id": getattr(value, "target_datasource_id", None)
-                or getattr(value, "target_ds_id"),
+                or value.target_ds_id,
                 "current_version_id": getattr(value, "current_version_id", None),
-                "created_by": getattr(value, "created_by"),
-                "status": getattr(value, "status"),
-                "created_at": getattr(value, "created_at"),
-                "updated_at": getattr(value, "updated_at"),
+                "created_by": value.created_by,
+                "status": value.status,
+                "created_at": value.created_at,
+                "updated_at": value.updated_at,
             }
         return value
 

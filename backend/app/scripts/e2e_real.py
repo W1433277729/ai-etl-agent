@@ -113,7 +113,7 @@ class RealScenarioHandle:
     pipeline_id: str
     session_id: str
     pipeline_version_id: str
-    preparation_id: str
+    approval_id: str
     target_table: str
     quality_contract: dict[str, Any]
     etl_plan: dict[str, Any]
@@ -286,9 +286,9 @@ async def create_real_scenario(
         f"/studio/pipelines/{pipeline_id}/versions/{frozen['pipeline_version_id']}",
         token=maker,
     )
-    preparation = await api.call(
+    approval = await api.call(
         "POST",
-        "/harness/prepare",
+        "/approvals",
         token=maker,
         json={"pipeline_version_id": frozen["pipeline_version_id"]},
     )
@@ -297,7 +297,7 @@ async def create_real_scenario(
         pipeline_id=pipeline_id,
         session_id=session_id,
         pipeline_version_id=frozen["pipeline_version_id"],
-        preparation_id=preparation["id"],
+        approval_id=approval["id"],
         target_table=str((version.get("etl_plan") or {}).get("target_table") or ""),
         quality_contract=dict(version.get("quality_contract") or {}),
         etl_plan=dict(version.get("etl_plan") or {}),
@@ -305,50 +305,46 @@ async def create_real_scenario(
     )
 
 
-async def approve_preparation(
+async def approve_pipeline(
     api: RealStackApi,
     *,
-    data_approver: str,
-    security_approver: str,
-    preparation_id: str,
+    approver_1: str,
+    approver_2: str,
+    approval_id: str,
 ) -> None:
-    await api.call(
+    first = await api.call(
         "POST",
-        f"/harness/preparations/{preparation_id}/approve",
-        token=data_approver,
-        json={
-            "slot_type": "DATA_REVIEW",
-            "decision": "APPROVED",
-            "comment": "数据维度核对通过：字段映射、去重与质量规则无误",
-        },
+        f"/approvals/{approval_id}/decide",
+        token=approver_1,
+        json={"decision": "APPROVED", "comment": "审批人 1 核对通过"},
     )
-    await api.call(
-        "POST",
-        f"/harness/preparations/{preparation_id}/approve",
-        token=security_approver,
-        json={
-            "slot_type": "SECURITY_REVIEW",
-            "decision": "APPROVED",
-            "comment": "安全维度核对通过：无明文凭据暴露",
-        },
-    )
+    if first.get("status") != "APPROVED":
+        await api.call(
+            "POST",
+            f"/approvals/{approval_id}/decide",
+            token=approver_2,
+            json={"decision": "APPROVED", "comment": "审批人 2 复核通过"},
+        )
 
 
 # ---------------------------------------------------------------------------
-# 执行 / 轮询 / 回滚 / 账本
+# 执行 / 轮询 / 回滚 / 审计
 # ---------------------------------------------------------------------------
-async def commit_preparation(
+async def trigger_execution(
     api: RealStackApi,
     *,
     operator: str,
-    preparation_id: str,
-    comment: str = "真实链路投产",
+    pipeline_version_id: str,
+    approval_id: str,
 ) -> dict[str, Any]:
     return await api.call(
         "POST",
-        f"/harness/preparations/{preparation_id}/commit",
+        "/executions",
         token=operator,
-        json={"comment": comment},
+        json={
+            "pipeline_version_id": pipeline_version_id,
+            "approval_id": approval_id,
+        },
     )
 
 
@@ -390,30 +386,29 @@ async def rollback_run(
     )
 
 
-async def verify_ledger(api: RealStackApi, *, auditor: str) -> dict[str, Any]:
-    return await api.call("POST", "/harness/ledger/verify", token=auditor, json={})
+async def fetch_audit_logs(api: RealStackApi, *, admin: str) -> dict[str, Any]:
+    return await api.call("GET", "/audit-logs", token=admin)
 
 
 # ---------------------------------------------------------------------------
-# 场景编排（CLI 与 Benchmark 复用）
+# 场景编排（CLI 复用）
 # ---------------------------------------------------------------------------
 async def seed_real_stack(
     api: RealStackApi,
     *,
     suffix: str,
 ) -> dict[str, Any]:
-    """登录五类账号、创建数据源并探查源/目标元数据。"""
+    """登录 3 角色账号、创建数据源并探查源/目标元数据。"""
     tokens = {
         name: await api.login(name)
         for name in (
-            "maker_alice",
-            "checker_data_bob",
-            "checker_sec_charlie",
-            "operator_dave",
-            "auditor_eve",
+            "dev_alice",
+            "approver_bob",
+            "approver_charlie",
+            "admin_dave",
         )
     }
-    maker = tokens["maker_alice"]
+    maker = tokens["dev_alice"]
     source, target = await create_real_datasources(api, maker=maker, suffix=suffix)
     await explore_source_tables(
         api,
@@ -439,10 +434,10 @@ async def seed_real_stack(
         "source": source,
         "target": target,
         "maker": maker,
-        "data_approver": tokens["checker_data_bob"],
-        "security_approver": tokens["checker_sec_charlie"],
-        "operator": tokens["operator_dave"],
-        "auditor": tokens["auditor_eve"],
+        "approver_1": tokens["approver_bob"],
+        "approver_2": tokens["approver_charlie"],
+        "operator": tokens["admin_dave"],
+        "admin": tokens["admin_dave"],
     }
 
 
@@ -461,29 +456,31 @@ async def run_scenario1_real(
         message=SCENARIO1_MESSAGE,
         answers=SCENARIO1_ANSWERS,
     )
-    await approve_preparation(
+    await approve_pipeline(
         api,
-        data_approver=stack["data_approver"],
-        security_approver=stack["security_approver"],
-        preparation_id=handle.preparation_id,
+        approver_1=stack["approver_1"],
+        approver_2=stack["approver_2"],
+        approval_id=handle.approval_id,
     )
-    commit = await commit_preparation(
+    triggered = await trigger_execution(
         api,
         operator=stack["operator"],
-        preparation_id=handle.preparation_id,
+        pipeline_version_id=handle.pipeline_version_id,
+        approval_id=handle.approval_id,
     )
+    run_id = triggered["run"]["id"]
     detail = await wait_for_terminal(
         api,
         operator=stack["operator"],
-        run_id=commit["execution_run_id"],
+        run_id=run_id,
     )
-    ledger = await verify_ledger(api, auditor=stack["auditor"])
+    audit = await fetch_audit_logs(api, admin=stack["admin"])
     return {
         "handle": handle,
-        "commit": commit,
+        "trigger": triggered,
         "detail": detail,
-        "ledger": ledger,
-        "run_id": commit["execution_run_id"],
+        "audit": audit,
+        "run_id": run_id,
         "engine_job_id": (detail.get("run") or {}).get("engine_job_id"),
     }
 
@@ -503,19 +500,19 @@ async def run_scenario2_real(
         message=SCENARIO2_MESSAGE,
         answers=SCENARIO2_ANSWERS,
     )
-    await approve_preparation(
+    await approve_pipeline(
         api,
-        data_approver=stack["data_approver"],
-        security_approver=stack["security_approver"],
-        preparation_id=handle.preparation_id,
+        approver_1=stack["approver_1"],
+        approver_2=stack["approver_2"],
+        approval_id=handle.approval_id,
     )
-    commit = await commit_preparation(
+    triggered = await trigger_execution(
         api,
         operator=stack["operator"],
-        preparation_id=handle.preparation_id,
-        comment="真实链路脏数据硬中断验证",
+        pipeline_version_id=handle.pipeline_version_id,
+        approval_id=handle.approval_id,
     )
-    run_id = commit["execution_run_id"]
+    run_id = triggered["run"]["id"]
     aborted = await wait_for_terminal(
         api,
         operator=stack["operator"],
@@ -531,15 +528,15 @@ async def run_scenario2_real(
         run_id=run_id,
         timeout_seconds=120.0,
     )
-    ledger = await verify_ledger(api, auditor=stack["auditor"])
+    audit = await fetch_audit_logs(api, admin=stack["admin"])
     return {
         "handle": handle,
-        "commit": commit,
+        "trigger": triggered,
         "aborted": aborted,
         "aborted_status": aborted_status,
         "rollback": rollback,
         "detail": detail,
-        "ledger": ledger,
+        "audit": audit,
         "run_id": run_id,
         "engine_job_id": (aborted.get("run") or {}).get("engine_job_id"),
     }
@@ -583,7 +580,7 @@ async def _main_async() -> int:
             detail.get("error_table_row_count"),
         )
         print("[RESULT] engine_job_id:", result["engine_job_id"])
-        print("[RESULT] ledger valid:", result["ledger"].get("is_valid"))
+        print("[RESULT] audit logs total:", result["audit"].get("total"))
         return 0 if run.get("status") == "SUCCEEDED" else 1
     finally:
         await api.close()

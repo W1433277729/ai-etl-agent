@@ -18,18 +18,12 @@ import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Literal
+from typing import Any, Final
 
-import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.langgraph_agent.llm_provider import StructuredLlmClient
-from app.services.metadata_explorer.masker import (
-    DataMasker,
-    detect_pii_type_from_column_name,
-    detect_pii_type_from_value,
-    mask_value_for_pii_type,
-)
+from app.services.metadata_explorer.masker import DataMasker
 from app.supervision.root_cause_diagnoser import (
     DEFAULT_SAMPLE_LIMIT,
     RootCauseDiagnosis,
@@ -37,8 +31,6 @@ from app.supervision.root_cause_diagnoser import (
 
 __all__ = [
     "DEFAULT_RCA_TIMEOUT_SECONDS",
-    "FieldMappingPatchItem",
-    "QualityRulePatchItem",
     "RcaDiagnosisSpecialist",
     "RcaLlmOutput",
     "SuggestedEtlPlanPatch",
@@ -51,16 +43,6 @@ __all__ = [
 DEFAULT_RCA_TIMEOUT_SECONDS: Final[float] = 15.0
 
 _MASKER: Final[DataMasker] = DataMasker()
-
-_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_RELATION_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,2}$"
-)
-_CAST_TYPE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z][A-Za-z0-9_ ]*(\(\s*\d{1,4}(\s*,\s*\d{1,4})?\s*\))?$"
-)
-_RULE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z][A-Za-z0-9_]{1,63}$")
-_ERROR_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 _SENSITIVE_KEY_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(password|passwd|pwd|raw_secret|secret_uri|secret|token|api[_-]?key|"
@@ -124,27 +106,25 @@ def redact_sensitive_text(text: str) -> str:
 
 
 def _mask_sample_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    """对样本行做字段语义 + 值正则双重兜底脱敏，防止未脱敏 PII 流入 Prompt。"""
-    masked: dict[str, Any] = {}
+    """复用 DataMasker 对样本行脱敏，并额外擦除敏感键名与凭据文本。"""
+    redacted_keys: dict[str, Any] = {}
+    passthrough: dict[str, Any] = {}
     for raw_key, raw_value in record.items():
         key = str(raw_key)
         if _SENSITIVE_KEY_RE.search(key):
-            masked[key] = "<redacted>"
-            continue
-        pii_type = detect_pii_type_from_column_name(key)
-        if pii_type is not None:
-            masked[key] = mask_value_for_pii_type(pii_type, raw_value)
-            continue
-        if isinstance(raw_value, str):
-            detected = detect_pii_type_from_value(raw_value)
-            if detected is not None:
-                masked[key] = mask_value_for_pii_type(detected, raw_value)
-                continue
-            masked[key] = redact_sensitive_text(raw_value)
+            redacted_keys[key] = "<redacted>"
         elif isinstance(raw_value, Mapping):
-            masked[key] = _mask_sample_record(raw_value)
+            redacted_keys[key] = _mask_sample_record(raw_value)
         else:
-            masked[key] = raw_value
+            passthrough[key] = raw_value
+
+    masked = (
+        _MASKER.mask_rows([passthrough], drop_credential_columns=False)[0] if passthrough else {}
+    )
+    for key, val in masked.items():
+        if isinstance(val, str):
+            masked[key] = redact_sensitive_text(val)
+    masked.update(redacted_keys)
     return _MASKER.sanitize_payload(masked)
 
 
@@ -169,145 +149,40 @@ def sanitize_rca_payload(value: Any, *, _depth: int = 0) -> Any:
     return redact_sensitive_text(str(value))
 
 
-def _assert_safe_sql_fragment(fragment: str, *, kind: Literal["expression", "predicate"]) -> str:
-    """校验建议补丁中的 SQL 片段不包含 HOCON、多语句或 DDL/DML。"""
-    stripped = fragment.strip()
-    if not stripped:
-        raise ValueError("SQL 片段不得为空白")
-    if ";" in stripped:
-        raise ValueError("SQL 片段不得包含分号")
-    if _HOCON_BLOCK_RE.search(stripped):
-        raise ValueError("建议补丁中禁止包含 HOCON 配置块")
-    if _FORBIDDEN_SQL_KEYWORD_RE.search(stripped):
-        raise ValueError("建议补丁中禁止包含 DDL/DML 关键字")
-    probe_sql = (
-        f"SELECT {stripped} FROM __rca_probe"  # noqa: S608 - 仅静态 AST 解析，绝不执行
-        if kind == "expression"
-        else f"SELECT 1 FROM __rca_probe WHERE {stripped}"  # noqa: S608
-    )
-    try:
-        parsed = sqlglot.parse(probe_sql)
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"SQL 片段语法不合法：{type(exc).__name__}") from exc
-    if len(parsed) != 1 or parsed[0] is None:
-        raise ValueError("SQL 片段必须是单一合法表达式或谓词")
-    return redact_sensitive_text(stripped)
-
-
-class FieldMappingPatchItem(BaseModel):
-    """``suggested_etl_plan_patch.field_mappings_patch`` 的受控补丁项。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    target_column: str = Field(min_length=1, max_length=128)
-    source_table: str | None = Field(default=None, max_length=255)
-    source_column: str | None = Field(default=None, max_length=128)
-    cast_to: str | None = Field(default=None, max_length=64)
-    expression: str | None = Field(default=None, max_length=2000)
-    pii_transform: (
-        Literal["NONE", "MASK_PHONE", "MASK_ID_CARD", "MASK_EMAIL", "MASK_NAME"] | None
-    ) = None
-    json_value_kind: Literal["STRING", "NUMBER", "BOOLEAN"] | None = None
-
-    @field_validator("target_column", "source_column")
-    @classmethod
-    def _validate_identifier(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not _IDENTIFIER_RE.fullmatch(stripped):
-            raise ValueError(f"非法列名标识符：{value!r}")
-        return stripped
-
-    @field_validator("source_table")
-    @classmethod
-    def _validate_relation(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not _RELATION_RE.fullmatch(stripped):
-            raise ValueError(f"非法表名：{value!r}")
-        return stripped
-
-    @field_validator("cast_to")
-    @classmethod
-    def _validate_cast_to(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not _CAST_TYPE_RE.fullmatch(stripped):
-            raise ValueError(f"非法 cast_to 类型：{value!r}")
-        return stripped
-
-    @field_validator("expression")
-    @classmethod
-    def _validate_expression(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return _assert_safe_sql_fragment(value, kind="expression")
-
-
-class QualityRulePatchItem(BaseModel):
-    """``suggested_etl_plan_patch.quality_rules_patch`` 的受控补丁项。"""
-
-    model_config = ConfigDict(extra="forbid")
-
-    rule_id: str | None = Field(default=None, max_length=64)
-    column: str = Field(min_length=1, max_length=128)
-    sql_predicate: str = Field(min_length=1, max_length=2000)
-    error_code: str | None = Field(default=None, max_length=64)
-    description: str | None = Field(default=None, max_length=1024)
-
-    @field_validator("column")
-    @classmethod
-    def _validate_column(cls, value: str) -> str:
-        stripped = value.strip()
-        if not _IDENTIFIER_RE.fullmatch(stripped):
-            raise ValueError(f"非法列名：{value!r}")
-        return stripped
-
-    @field_validator("rule_id")
-    @classmethod
-    def _validate_rule_id(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not _RULE_ID_RE.fullmatch(stripped):
-            raise ValueError(f"非法 rule_id：{value!r}")
-        return stripped
-
-    @field_validator("error_code")
-    @classmethod
-    def _validate_error_code(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip().upper()
-        if not _ERROR_CODE_RE.fullmatch(stripped):
-            raise ValueError(f"非法 error_code：{value!r}")
-        return stripped
-
-    @field_validator("sql_predicate")
-    @classmethod
-    def _validate_predicate(cls, value: str) -> str:
-        return _assert_safe_sql_fragment(value, kind="predicate")
-
-    @field_validator("description")
-    @classmethod
-    def _validate_description(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = redact_sensitive_text(value.strip())
-        return stripped or None
+def _assert_safe_patch_value(value: Any) -> None:
+    """递归拦截建议补丁中的 HOCON 块、分号与高危 DDL/DML 关键字。"""
+    if isinstance(value, str):
+        if ";" in value:
+            raise ValueError("建议补丁不得包含分号")
+        if _HOCON_BLOCK_RE.search(value):
+            raise ValueError("建议补丁中禁止包含 HOCON 配置块")
+        if _FORBIDDEN_SQL_KEYWORD_RE.search(value):
+            raise ValueError("建议补丁中禁止包含 DDL/DML 关键字")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _assert_safe_patch_value(k)
+            _assert_safe_patch_value(v)
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for item in value:
+            _assert_safe_patch_value(item)
 
 
 class SuggestedEtlPlanPatch(BaseModel):
-    """对外透传的受控修复草案（仅允许 3 个字段，不含凭据与 HOCON）。"""
+    """对外透传的受控轻量化修复草案（仅允许 3 个字段，不含凭据与 HOCON）。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    field_mappings_patch: list[FieldMappingPatchItem] = Field(default_factory=list, max_length=32)
-    quality_rules_patch: list[QualityRulePatchItem] = Field(default_factory=list, max_length=16)
+    field_mappings_patch: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    quality_rules_patch: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
     rationale_zh: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("field_mappings_patch", "quality_rules_patch")
+    @classmethod
+    def _sanitize_patch_items(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        _assert_safe_patch_value(value)
+        return sanitize_rca_payload(value)
 
     @field_validator("rationale_zh")
     @classmethod
@@ -440,32 +315,14 @@ class RcaDiagnosisSpecialist:
             timeout=self._timeout_seconds,
         )
         validated = RcaLlmOutput.model_validate(raw_output)
-        sanitized_patch = sanitize_rca_payload(
+        patch = validated.suggested_etl_plan_patch
+        final_patch = sanitize_rca_payload(
             {
-                "field_mappings_patch": [
-                    item.model_dump(mode="json", exclude_none=True)
-                    for item in validated.suggested_etl_plan_patch.field_mappings_patch
-                ],
-                "quality_rules_patch": [
-                    item.model_dump(mode="json", exclude_none=True)
-                    for item in validated.suggested_etl_plan_patch.quality_rules_patch
-                ],
-                "rationale_zh": validated.suggested_etl_plan_patch.rationale_zh,
+                "field_mappings_patch": list(patch.field_mappings_patch),
+                "quality_rules_patch": list(patch.quality_rules_patch),
+                "rationale_zh": patch.rationale_zh,
             }
         )
-        # 确保二级脱敏后仍满足三键结构约定。
-        patch_model = SuggestedEtlPlanPatch.model_validate(sanitized_patch)
-        final_patch = {
-            "field_mappings_patch": [
-                item.model_dump(mode="json", exclude_none=True)
-                for item in patch_model.field_mappings_patch
-            ],
-            "quality_rules_patch": [
-                item.model_dump(mode="json", exclude_none=True)
-                for item in patch_model.quality_rules_patch
-            ],
-            "rationale_zh": patch_model.rationale_zh,
-        }
 
         ai_summary = redact_sensitive_text(validated.summary_zh)
         if ai_summary and ai_summary not in diagnosis.summary_zh:

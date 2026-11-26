@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
@@ -62,10 +61,6 @@ MAX_ENGINE_ERROR_LENGTH: Final[int] = 2000
 ENGINE_ERROR_BREACH_TYPE: Final[str] = "ENGINE_ERROR"
 
 _MASKER: Final[DataMasker] = DataMasker()
-_SECRET_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)\b\s*[=:]\s*[^\s,;]+"
-)
-_LONG_HEX_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b[0-9a-fA-F]{64,}\b")
 
 
 class RootCauseDiagnosis(BaseModel):
@@ -545,6 +540,4 @@ def _redact_engine_error(engine_error: str | None) -> str | None:
     from app.supervision.rca_specialist import redact_sensitive_text
 
     sanitized = redact_sensitive_text(engine_error)
-    sanitized = _SECRET_PATTERN.sub(lambda match: f"{match.group(1)}=***", sanitized)
-    sanitized = _LONG_HEX_PATTERN.sub("<redacted-hex>", sanitized)
     return _truncate_text(sanitized, limit=MAX_ENGINE_ERROR_LENGTH)

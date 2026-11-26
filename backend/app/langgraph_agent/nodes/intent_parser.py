@@ -33,6 +33,7 @@ from app.langgraph_agent.llm_provider import (
     detect_dedup_intent,
     infer_join_clauses,
 )
+from app.langgraph_agent.specialists.intent_specialist import filter_recalled_source_tables
 from app.langgraph_agent.state import EtlGraphState
 from app.models.enums import ConversationWorkflowStatusEnum
 
@@ -498,30 +499,6 @@ def _coerce_resume_answers(value: Any) -> dict[str, Any]:
     return coerced
 
 
-def _resolve_recalled_source_tables(
-    source_profiles: Sequence[ProfileTable],
-    recalled_tables: Any,
-) -> list[str]:
-    """对 state.recalled_source_tables 做二次元数据白名单校验。"""
-    if not isinstance(recalled_tables, Sequence) or isinstance(recalled_tables, (str, bytes)):
-        return []
-    resolved: list[str] = []
-    for item in recalled_tables:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        candidate = item.strip().lower()
-        exact = [p.table_name for p in source_profiles if p.table_name.lower() == candidate]
-        if exact:
-            if exact[0] not in resolved:
-                resolved.append(exact[0])
-            continue
-        if "." not in candidate:
-            by_base = [p.table_name for p in source_profiles if p.basename.lower() == candidate]
-            if len(by_base) == 1 and by_base[0] not in resolved:
-                resolved.append(by_base[0])
-    return resolved
-
-
 def _filter_join_hint(
     raw_joins: Any,
     selected_profiles: Sequence[ProfileTable],
@@ -578,7 +555,7 @@ def _merge_recalled_context(
     merged = dict(base_answers)
 
     if "source_tables" not in merged:
-        recalled_valid = _resolve_recalled_source_tables(source_profiles, recalled_source_tables)
+        recalled_valid = filter_recalled_source_tables(recalled_source_tables, source_profiles)
         if recalled_valid:
             regex_mentioned = [
                 profile.table_name

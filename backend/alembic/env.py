@@ -5,7 +5,7 @@
 - **连接串只从配置读取**：``Settings.control_database_url``（``backend/.env`` 或环境变量
   ``CONTROL_DATABASE_URL``），``alembic.ini`` 中的 ``sqlalchemy.url`` 仅为占位符，
   严禁在版本库中留下任何明文凭据；
-- **模型全量注册**：显式导入 6 个模型模块，保证 ``Base.metadata`` 完整（离线
+- **模型全量注册**：显式导入 5 个模型模块，保证 ``Base.metadata`` 完整（离线
   ``--sql`` 生成也依赖这一点）；
 - 在线迁移使用 ``async_engine_from_config`` + ``connection.run_sync``，与生产
   ``asyncpg`` 驱动保持一致；离线模式输出带字面量的 SQL 便于审计。
@@ -32,7 +32,6 @@ from app.core.database import Base
 
 # 显式注册全部模型（避免自动发现依赖 import 顺序导致 metadata 缺失表）
 from app.models import (  # noqa: F401  # isort: skip
-    benchmark,
     datasource,
     execution,
     harness,

@@ -20,11 +20,9 @@ const auth = useAuthStore()
 const projectStore = useProjectStore()
 
 const ROLE_LABELS: Record<RoleEnum, string> = {
-  MAKER: '数据工程师',
-  DATA_APPROVER: '数据审批人',
-  SECURITY_APPROVER: '安全审批人',
-  OPERATOR: '系统操作员',
-  AUDITOR: '审计人员',
+  DEVELOPER: '开发工程师',
+  APPROVER: '审批人',
+  ADMIN: '平台管理员',
 }
 
 const ROLE_OPTIONS = (Object.keys(ROLE_LABELS) as RoleEnum[]).map((role) => ({
@@ -45,7 +43,7 @@ const membersError = ref('')
 const activeTab = ref<'users' | 'members'>('users')
 const selectedProjectId = ref<string>(projectStore.activeProjectId ?? '')
 
-const canManage = computed(() => auth.currentRole === 'SECURITY_APPROVER')
+const canManage = computed(() => auth.currentRole === 'ADMIN')
 
 const createOpen = ref(false)
 const createBusy = ref(false)
@@ -55,7 +53,7 @@ const createForm = reactive({
   email: '',
   display_name: '',
   password: '',
-  roles: ['MAKER'] as RoleEnum[],
+  roles: ['DEVELOPER'] as RoleEnum[],
 })
 
 const roleDialogOpen = ref(false)
@@ -66,7 +64,7 @@ const roleSelection = ref<RoleEnum[]>([])
 const memberDialogOpen = ref(false)
 const memberBusy = ref(false)
 const memberTargetId = ref('')
-const memberRoles = ref<RoleEnum[]>(['MAKER'])
+const memberRoles = ref<RoleEnum[]>(['DEVELOPER'])
 
 const projectDialogOpen = ref(false)
 const projectBusy = ref(false)
@@ -119,7 +117,7 @@ function openCreate(): void {
   createForm.email = ''
   createForm.display_name = ''
   createForm.password = ''
-  createForm.roles = ['MAKER']
+  createForm.roles = ['DEVELOPER']
   createError.value = ''
   createOpen.value = true
   void random
@@ -203,7 +201,7 @@ async function resetPassword(row: UserAdminView): Promise<void> {
 
 function openMemberDialog(): void {
   memberTargetId.value = ''
-  memberRoles.value = ['MAKER']
+  memberRoles.value = ['DEVELOPER']
   memberDialogOpen.value = true
 }
 
@@ -340,7 +338,7 @@ onMounted(() => {
       show-icon
       :closable="false"
       title="当前角色为只读"
-      description="仅 SECURITY_APPROVER（安全审批人）可创建用户、分配角色或管理项目成员。"
+      description="仅 ADMIN（平台管理员）可创建用户、分配角色或管理项目成员。"
     />
 
     <el-tabs v-model="activeTab" class="access-tabs">

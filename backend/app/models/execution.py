@@ -28,7 +28,7 @@ from app.models.enums import ExecutionStatusEnum
 
 
 class ExecutionRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """一次物理运行实例；与 Preparation、CapabilityToken 严格绑定。"""
+    """一次物理运行实例；可关联 ``PipelineApproval``（DEV 环境免审直跑时可空）。"""
 
     __tablename__ = "execution_runs"
 
@@ -50,16 +50,10 @@ class ExecutionRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    preparation_id: Mapped[uuid.UUID] = mapped_column(
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("preparations.id", ondelete="RESTRICT"),
-        nullable=False,
-        index=True,
-    )
-    capability_jti: Mapped[str] = mapped_column(
-        String(128),
-        ForeignKey("capability_tokens.jti", ondelete="RESTRICT"),
-        nullable=False,
+        ForeignKey("pipeline_approvals.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     operator_id: Mapped[uuid.UUID] = mapped_column(

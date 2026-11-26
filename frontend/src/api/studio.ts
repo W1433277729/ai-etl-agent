@@ -179,7 +179,7 @@ export interface PiiWaiver {
   source_table: string
   column: string
   justification: string
-  declared_by_role: 'DATA_APPROVER' | 'SECURITY_APPROVER'
+  declared_by_role: 'APPROVER' | 'ADMIN' | 'DATA_APPROVER' | 'SECURITY_APPROVER'
 }
 
 export interface FieldMapping {
@@ -248,6 +248,7 @@ export interface ChatResponse {
   candidate_hocon: string | null
   dag: DagGraph | null
   gate_report: GateReport | null
+  specialist_trace?: Record<string, unknown>[]
 }
 
 export interface ResumeRequest {
