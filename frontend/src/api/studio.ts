@@ -179,7 +179,7 @@ export interface PiiWaiver {
   source_table: string
   column: string
   justification: string
-  declared_by_role: 'APPROVER' | 'ADMIN' | 'DATA_APPROVER' | 'SECURITY_APPROVER'
+  declared_by_role: 'APPROVER' | 'ADMIN'
 }
 
 export interface FieldMapping {

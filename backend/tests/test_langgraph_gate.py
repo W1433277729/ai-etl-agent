@@ -12,6 +12,7 @@ import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END
 from langgraph.types import Command
+from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.core.security import get_demo_persona
@@ -36,6 +37,7 @@ from app.models.enums import (
 from app.schemas.etl_plan import (
     EtlPlan,
     FieldMapping,
+    PiiWaiver,
     QualityContract,
     QualityRule,
     compile_etl_plan_to_seatunnel_hocon,
@@ -484,3 +486,30 @@ def test_studio_event_sanitization_and_bus_replay() -> None:
     frame = format_sse_event({"event_id": "1-1", "type": "node.started", "payload": {"a": 1}})
     assert frame.startswith("id: 1-1\nevent: node.started\n")
     assert InMemoryStudioEventBus() is not None
+
+
+def test_pii_waiver_accepts_new_roles_and_rejects_legacy_roles() -> None:
+    default_waiver = PiiWaiver(
+        source_table="orders",
+        column="phone",
+        justification="已通过隐私合规评审，仅用于脱敏对账",
+    )
+    assert default_waiver.declared_by_role == "APPROVER"
+
+    for role in ("APPROVER", "ADMIN"):
+        waiver = PiiWaiver(
+            source_table="orders",
+            column="phone",
+            justification="已通过隐私合规评审，仅用于脱敏对账",
+            declared_by_role=role,
+        )
+        assert waiver.declared_by_role == role
+
+    for legacy_role in ("DATA_APPROVER", "SECURITY_APPROVER"):
+        with pytest.raises(ValidationError):
+            PiiWaiver(
+                source_table="orders",
+                column="phone",
+                justification="已通过隐私合规评审，仅用于脱敏对账",
+                declared_by_role=legacy_role,  # type: ignore[arg-type]
+            )

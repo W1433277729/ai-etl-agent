@@ -2,11 +2,11 @@
 
 端点（全部强制租户隔离与 RBAC）：
 
-- ``POST   /api/v1/datasources``                          : 创建数据源并加密保存凭据（MAKER）
-- ``GET    /api/v1/datasources``                          : 列表查询，不含任何明文凭据
-- ``POST   /api/v1/datasources/{ds_id}/test-connection``  : 只读连通性探测（MAKER / OPERATOR）
-- ``POST   /api/v1/datasources/{ds_id}/explore``          : 触发单表 / 多表 / 全库只读探查（MAKER）
-- ``GET    /api/v1/datasources/{ds_id}/profiles``         : 查询已探查的脱敏元数据快照
+- ``POST   /api/v1/datasources``                        : 创建数据源并加密保存凭据（DEVELOPER）
+- ``GET    /api/v1/datasources``                        : 列表查询，不含任何明文凭据
+- ``POST   /api/v1/datasources/{ds_id}/test-connection``: 只读连通性探测（DEVELOPER / ADMIN）
+- ``POST   /api/v1/datasources/{ds_id}/explore``       : 触发单表/多表/全库只读探查（DEVELOPER）
+- ``GET    /api/v1/datasources/{ds_id}/profiles``       : 查询已探查的脱敏元数据快照
 
 安全约定（Agent.md 红线第 2 条）：
 

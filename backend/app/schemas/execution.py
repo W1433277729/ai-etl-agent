@@ -6,8 +6,8 @@
   吞吐率与拒绝率）；
 - ``GET /api/v1/executions/{run_id}``：运行详情 + ``QualityReport`` +
   ``RootCauseDiagnosis`` + 正式表/影子表/错误表实时行数；
-- ``POST /api/v1/executions/{run_id}/abort``：``OPERATOR`` 人工紧急中断；
-- ``POST /api/v1/executions/{run_id}/rollback``：``OPERATOR`` 受管回滚。
+- ``POST /api/v1/executions/{run_id}/abort``：``ADMIN`` 人工紧急中断；
+- ``POST /api/v1/executions/{run_id}/rollback``：``ADMIN`` 受管回滚。
 
 安全约定：所有 Schema ``extra="forbid"``；**绝不**返回 Capability Token 明文、HOCON
 原文或任何连接凭据；违规样本必须已是脱敏形态（由 Worker 侧 ``RootCauseDiagnoser``

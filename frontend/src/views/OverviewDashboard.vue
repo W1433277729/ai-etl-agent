@@ -1,21 +1,19 @@
 <script setup lang="ts">
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   CircleCheck,
   Clock,
-  Coin,
   Connection,
   DataLine,
   Lock,
   MagicStick,
   Refresh,
-  TrendCharts,
 } from '@element-plus/icons-vue'
 
 import { describeApiError, overviewApi, type OverviewSummary } from '@/api/client'
+import OverviewChartsGrid from '@/components/OverviewChartsGrid.vue'
+import OverviewKpiCards from '@/components/OverviewKpiCards.vue'
 import { useAuthStore } from '@/stores/authStore'
 
 const auth = useAuthStore()
@@ -71,18 +69,6 @@ const STATUS_META: Record<string, { label: string; color: string }> = {
   ROLLING_BACK: { label: '回滚中', color: '#f59e0b' },
   ROLLED_BACK: { label: '已回滚', color: '#64748b' },
 }
-
-const PALETTE = [
-  '#1d4ed8',
-  '#0ea5e9',
-  '#0f766e',
-  '#f59e0b',
-  '#ec4899',
-  '#8b5cf6',
-  '#22c55e',
-  '#ef4444',
-  '#64748b',
-]
 
 // ---------------------------------------------------------------------------
 // 派生指标
@@ -259,248 +245,8 @@ function scheduleAutoRefresh(): void {
 
 watch(autoRefresh, scheduleAutoRefresh)
 
-// ---------------------------------------------------------------------------
-// ECharts
-// ---------------------------------------------------------------------------
-const typeChartEl = ref<HTMLDivElement | null>(null)
-const environmentChartEl = ref<HTMLDivElement | null>(null)
-const statusChartEl = ref<HTMLDivElement | null>(null)
-
-let typeChart: ECharts | null = null
-let environmentChart: ECharts | null = null
-let statusChart: ECharts | null = null
-let resizeObserver: ResizeObserver | null = null
-
-function initCharts(): void {
-  if (typeChartEl.value && !typeChart) {
-    typeChart = echarts.init(typeChartEl.value, undefined, { renderer: 'canvas' })
-  }
-  if (environmentChartEl.value && !environmentChart) {
-    environmentChart = echarts.init(environmentChartEl.value, undefined, { renderer: 'canvas' })
-  }
-  if (statusChartEl.value && !statusChart) {
-    statusChart = echarts.init(statusChartEl.value, undefined, { renderer: 'canvas' })
-  }
-
-  if (resizeObserver) {
-    resizeObserver.disconnect()
-  }
-  if (typeof ResizeObserver === 'undefined') {
-    return
-  }
-  resizeObserver = new ResizeObserver(() => {
-    typeChart?.resize()
-    environmentChart?.resize()
-    statusChart?.resize()
-  })
-  for (const element of [typeChartEl.value, environmentChartEl.value, statusChartEl.value]) {
-    if (element) {
-      resizeObserver.observe(element)
-    }
-  }
-}
-
-function renderTypeChart(): void {
-  if (!typeChart) return
-  const entries = typeEntries.value
-  const hasData = entries.length > 0
-
-  const option: EChartsOption = {
-    tooltip: {
-      trigger: 'item',
-      backgroundColor: 'rgba(15, 23, 42, 0.92)',
-      borderWidth: 0,
-      padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 12 },
-      formatter: hasData ? '{b}<br/>{c} 个数据源 · {d}%' : '',
-    },
-    legend: {
-      show: hasData,
-      bottom: 0,
-      left: 'center',
-      icon: 'circle',
-      itemWidth: 8,
-      itemHeight: 8,
-      itemGap: 14,
-      textStyle: { color: '#64748b', fontSize: 11 },
-    },
-    series: [
-      hasData
-        ? {
-            type: 'pie',
-            radius: ['48%', '70%'],
-            center: ['50%', '42%'],
-            padAngle: 2,
-            avoidLabelOverlap: true,
-            itemStyle: {
-              borderRadius: 5,
-              borderColor: '#ffffff',
-              borderWidth: 2,
-            },
-            label: { show: false },
-            emphasis: {
-              scale: true,
-              scaleSize: 6,
-              label: {
-                show: true,
-                position: 'center',
-                formatter: '{b}\n{d}%',
-                fontSize: 12,
-                fontWeight: 700,
-                color: '#1e293b',
-                lineHeight: 18,
-              },
-            },
-            data: entries.map((entry, index) => ({
-              name: entry.label,
-              value: entry.value,
-              itemStyle: { color: PALETTE[index % PALETTE.length] },
-            })),
-          }
-        : {
-            type: 'pie',
-            radius: ['48%', '70%'],
-            center: ['50%', '42%'],
-            silent: true,
-            label: {
-              show: true,
-              position: 'center',
-              formatter: '暂无数据',
-              color: '#94a3b8',
-              fontSize: 12,
-            },
-            data: [{ value: 1, itemStyle: { color: '#eef2f7' } }],
-          },
-    ],
-  }
-  typeChart.setOption(option, true)
-}
-
-function renderEnvironmentChart(): void {
-  if (!environmentChart) return
-  const entries = environmentEntries.value
-  const option: EChartsOption = {
-    grid: { left: 6, right: 12, top: 30, bottom: 4, containLabel: true },
-    tooltip: {
-      trigger: 'axis',
-      axisPointer: { type: 'shadow' },
-      backgroundColor: 'rgba(15, 23, 42, 0.92)',
-      borderWidth: 0,
-      padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 12 },
-      formatter: '{b}<br/>{c} 个数据源',
-    },
-    xAxis: {
-      type: 'category',
-      data: entries.map((entry) => entry.label),
-      axisLine: { lineStyle: { color: '#e2e8f0' } },
-      axisTick: { show: false },
-      axisLabel: { color: '#64748b', fontSize: 11 },
-    },
-    yAxis: {
-      type: 'value',
-      minInterval: 1,
-      splitLine: { lineStyle: { color: '#eef2f7' } },
-      axisLabel: { color: '#94a3b8', fontSize: 11 },
-    },
-    series: [
-      {
-        type: 'bar',
-        barWidth: 30,
-        itemStyle: { borderRadius: [6, 6, 0, 0] },
-        label: {
-          show: true,
-          position: 'top',
-          color: '#475569',
-          fontSize: 11,
-          fontWeight: 600,
-        },
-        data: entries.map((entry) => ({
-          value: entry.value,
-          itemStyle: { color: entry.color },
-        })),
-      },
-    ],
-  }
-  environmentChart.setOption(option, true)
-}
-
-function renderStatusChart(): void {
-  if (!statusChart) return
-  const entries = statusEntries.value
-  const hasData = entries.length > 0
-  const option: EChartsOption = {
-    grid: { left: 6, right: 44, top: 8, bottom: 6, containLabel: true },
-    tooltip: {
-      trigger: 'axis',
-      axisPointer: { type: 'shadow' },
-      backgroundColor: 'rgba(15, 23, 42, 0.92)',
-      borderWidth: 0,
-      padding: [7, 10],
-      textStyle: { color: '#f8fafc', fontSize: 12 },
-      formatter: '{b}<br/>{c} 次运行',
-    },
-    xAxis: {
-      type: 'value',
-      minInterval: 1,
-      splitLine: { lineStyle: { color: '#eef2f7' } },
-      axisLabel: { color: '#94a3b8', fontSize: 11 },
-    },
-    yAxis: {
-      type: 'category',
-      data: hasData ? entries.map((entry) => entry.label).reverse() : ['暂无运行记录'],
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: { color: '#475569', fontSize: 11 },
-    },
-    series: [
-      {
-        type: 'bar',
-        barWidth: 16,
-        itemStyle: { borderRadius: [0, 5, 5, 0] },
-        label: {
-          show: hasData,
-          position: 'right',
-          color: '#475569',
-          fontSize: 11,
-          fontWeight: 600,
-        },
-        data: hasData
-          ? entries
-              .map((entry) => ({
-                value: entry.value,
-                itemStyle: { color: entry.color },
-              }))
-              .reverse()
-          : [{ value: 0, itemStyle: { color: '#eef2f7' } }],
-      },
-    ],
-  }
-  statusChart.setOption(option, true)
-}
-
-function renderCharts(): void {
-  if (!summary.value) return
-  renderTypeChart()
-  renderEnvironmentChart()
-  renderStatusChart()
-}
-
-watch(
-  summary,
-  async () => {
-    await nextTick()
-    initCharts()
-    renderCharts()
-  },
-  { deep: true },
-)
-
 onMounted(async () => {
-  await nextTick()
-  initCharts()
   await loadSummary()
-  renderCharts()
   scheduleAutoRefresh()
 })
 
@@ -508,13 +254,6 @@ onBeforeUnmount(() => {
   if (refreshTimer !== undefined) {
     window.clearInterval(refreshTimer)
   }
-  resizeObserver?.disconnect()
-  typeChart?.dispose()
-  environmentChart?.dispose()
-  statusChart?.dispose()
-  typeChart = null
-  environmentChart = null
-  statusChart = null
 })
 
 // ---------------------------------------------------------------------------
@@ -594,117 +333,30 @@ function formatDateTime(value: string | null | undefined): string {
       </template>
     </el-alert>
 
-    <div v-if="loading && !summary" class="metric-grid">
-      <div v-for="index in 4" :key="index" class="metric-card">
-        <el-skeleton :rows="2" animated />
-      </div>
-    </div>
+    <OverviewKpiCards
+      :loading="loading"
+      :has-summary="Boolean(summary)"
+      :datasource-total="datasourceTotal"
+      :type-count="typeEntries.length"
+      :active-environment-count="environmentEntries.filter((e) => e.value > 0).length"
+      :pipeline-total="pipelineTotal"
+      :metadata-profile-total="metadataProfileTotal"
+      :pending-approval-total="pendingApprovalTotal"
+      :execution-total="executionTotal"
+      :success-count="successCount"
+      :success-rate-pct="successRatePct"
+      :success-rate-text="successRateText"
+    />
 
     <template v-if="summary">
-      <section class="metric-grid">
-        <article class="metric-card" style="--metric-accent: #1d4ed8; --metric-bg: #eff4ff">
-          <div class="metric-card__top">
-            <span class="metric-card__label">数据源连接数</span>
-            <span class="metric-card__icon"><el-icon><Coin /></el-icon></span>
-          </div>
-          <strong class="metric-card__value">{{ datasourceTotal }}</strong>
-          <span class="metric-card__hint">
-            {{ typeEntries.length }} 类 · {{ environmentEntries.filter((e) => e.value > 0).length }} 套环境
-          </span>
-        </article>
-
-        <article class="metric-card" style="--metric-accent: #0ea5e9; --metric-bg: #f0f9ff">
-          <div class="metric-card__top">
-            <span class="metric-card__label">Pipeline 数量</span>
-            <span class="metric-card__icon"><el-icon><MagicStick /></el-icon></span>
-          </div>
-          <strong class="metric-card__value">{{ pipelineTotal }}</strong>
-          <span class="metric-card__hint">{{ metadataProfileTotal }} 份脱敏元数据快照可用于 Schema 对齐</span>
-        </article>
-
-        <article class="metric-card" style="--metric-accent: #b45309; --metric-bg: #fffbeb">
-          <div class="metric-card__top">
-            <span class="metric-card__label">待审批门禁</span>
-            <span class="metric-card__icon"><el-icon><Clock /></el-icon></span>
-          </div>
-          <strong class="metric-card__value">{{ pendingApprovalTotal }}</strong>
-          <span class="metric-card__hint">待审批 / 部分通过发布审批单，禁止自批</span>
-        </article>
-
-        <article class="metric-card" style="--metric-accent: #16a34a; --metric-bg: #ecfdf5">
-          <div class="metric-card__top">
-            <span class="metric-card__label">运行成功率</span>
-            <span class="metric-card__icon"><el-icon><TrendCharts /></el-icon></span>
-          </div>
-          <div class="success-row">
-            <strong class="metric-card__value">{{ successRateText }}</strong>
-            <el-progress
-              type="circle"
-              :percentage="successRatePct"
-              :width="52"
-              :stroke-width="6"
-              :format="() => `${successCount}/${executionTotal}`"
-            />
-          </div>
-          <span class="metric-card__hint">SUCCEEDED / 全部执行记录；硬中断与失败均计入分母</span>
-        </article>
-      </section>
-
-      <section>
-        <div class="section-head">
-          <div>
-            <h2>核心资源分布</h2>
-            <p>数据源类型、部署环境与执行状态均由同一个聚合接口返回</p>
-          </div>
-          <el-tag size="small" effect="plain" round>ECharts · 实时聚合</el-tag>
-        </div>
-
-        <div class="chart-grid">
-          <el-card shadow="never" class="chart-card">
-            <template #header>
-              <div class="chart-card__head">
-                <div>
-                  <h3>数据源类型分布</h3>
-                  <p>异构接入类型占比</p>
-                </div>
-                <strong class="chart-card__value">{{ datasourceTotal }}</strong>
-              </div>
-            </template>
-            <div ref="typeChartEl" class="chart-canvas" role="img" aria-label="数据源类型分布饼图" />
-          </el-card>
-
-          <el-card shadow="never" class="chart-card">
-            <template #header>
-              <div class="chart-card__head">
-                <div>
-                  <h3>部署环境分布</h3>
-                  <p>DEV / STAGING / PROD</p>
-                </div>
-                <el-tag size="small" effect="plain" round>Environment</el-tag>
-              </div>
-            </template>
-            <div
-              ref="environmentChartEl"
-              class="chart-canvas"
-              role="img"
-              aria-label="数据源部署环境柱状图"
-            />
-          </el-card>
-
-          <el-card shadow="never" class="chart-card">
-            <template #header>
-              <div class="chart-card__head">
-                <div>
-                  <h3>执行状态分布</h3>
-                  <p>{{ executionTotal }} 次物理运行</p>
-                </div>
-                <el-tag size="small" type="success" effect="plain" round>{{ successRateText }}</el-tag>
-              </div>
-            </template>
-            <div ref="statusChartEl" class="chart-canvas" role="img" aria-label="执行状态分布条形图" />
-          </el-card>
-        </div>
-      </section>
+      <OverviewChartsGrid
+        :datasource-total="datasourceTotal"
+        :execution-total="executionTotal"
+        :success-rate-text="successRateText"
+        :type-entries="typeEntries"
+        :environment-entries="environmentEntries"
+        :status-entries="statusEntries"
+      />
 
       <el-card shadow="never" class="approval-card">
         <div class="approval-copy">
@@ -829,59 +481,6 @@ function formatDateTime(value: string | null | undefined): string {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-}
-
-.success-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.chart-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.chart-card :deep(.el-card__body) {
-  padding: 12px 14px 10px;
-}
-
-.chart-card :deep(.el-card__header) {
-  padding: 13px 16px;
-}
-
-.chart-card__head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.chart-card__head h3 {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 650;
-  color: var(--app-text-strong);
-}
-
-.chart-card__head p {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  color: var(--app-text-muted);
-}
-
-.chart-card__value {
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1;
-  color: var(--app-text-strong);
-  font-variant-numeric: tabular-nums;
-}
-
-.chart-canvas {
-  height: 224px;
 }
 
 .approval-card :deep(.el-card__body) {
@@ -1115,16 +714,6 @@ function formatDateTime(value: string | null | undefined): string {
   color: var(--app-text-muted);
 }
 
-@media (max-width: 1400px) {
-  .chart-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .chart-card:last-child {
-    grid-column: span 2;
-  }
-}
-
 @media (max-width: 1200px) {
   .quick-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1136,14 +725,6 @@ function formatDateTime(value: string | null | undefined): string {
 }
 
 @media (max-width: 760px) {
-  .chart-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .chart-card:last-child {
-    grid-column: span 1;
-  }
-
   .quick-grid,
   .approval-flow {
     grid-template-columns: 1fr;

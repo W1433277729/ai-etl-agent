@@ -58,7 +58,9 @@ from app.worker.tasks import (
     ATOMIC_SWAP_PUBLISHED,
     EXECUTION_STUCK_RECONCILED,
     MANAGED_ROLLBACK_COMPLETED,
+    ExecutionWorkflowError,
     WorkerContext,
+    acquire_run_lock,
     execute_pipeline_workflow,
     reconcile_stuck_runs_workflow,
     rollback_execution_workflow,
@@ -718,3 +720,66 @@ async def test_t4_04_reconcile_stuck_runs_and_executions_api(
     assert logs.status_code == 200
     assert logs.json()["total"] >= 1
     assert ATOMIC_SWAP_PUBLISHED and MANAGED_ROLLBACK_COMPLETED
+
+
+async def test_execution_run_replay_lock_prevents_double_start(
+    sqlite_db: object,
+    settings: Settings,
+) -> None:
+    dev = get_demo_persona("dev_alice")
+    assert dev is not None
+
+    dev_ver, _, _, _ = await _seed_execution_env(sqlite_db, settings, env=EnvironmentEnum.DEV)
+    provider = create_secret_provider(
+        settings,
+        SqlAlchemySecretReferenceRepository(sqlite_db),  # type: ignore[arg-type]
+    )
+    warehouse = _InMemoryWarehouseConnection("postgresql")
+    seatunnel_calls = 0
+
+    class _CountingRestClient(SeaTunnelRestClient):
+        async def execute(self, **kwargs: Any) -> JobExecutionResult:  # type: ignore[override]
+            nonlocal seatunnel_calls
+            seatunnel_calls += 1
+            raise AssertionError("非 QUEUED 状态不应调用 SeaTunnel")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    ) as hc:
+        client = _CountingRestClient(
+            zeta_rest_url="http://zeta:5801", http_client=hc, poll_interval=0.0
+        )
+        ctx = WorkerContext(
+            db=sqlite_db,  # type: ignore[arg-type]
+            secret_provider=provider,
+            connection_factory=lambda _ds, password=None: warehouse,
+            client=client,
+        )
+
+        queued_run = ExecutionRun(
+            tenant_id=dev.user.tenant_id,
+            pipeline_version_id=dev_ver.id,
+            operator_id=dev.user.user_id,
+            status=ExecutionStatusEnum.QUEUED,
+        )
+        succeeded_run = ExecutionRun(
+            tenant_id=dev.user.tenant_id,
+            pipeline_version_id=dev_ver.id,
+            operator_id=dev.user.user_id,
+            status=ExecutionStatusEnum.SUCCEEDED,
+        )
+        sqlite_db.add_all([queued_run, succeeded_run])  # type: ignore[attr-defined]
+        await sqlite_db.commit()  # type: ignore[attr-defined]
+
+        # 首次认领：QUEUED -> STARTING
+        locked = await acquire_run_lock(queued_run.id, context=ctx)
+        assert locked.run.status is ExecutionStatusEnum.STARTING
+
+        # 重复触发（已 STARTING）与已终态（SUCCEEDED）均被行锁状态检查直接拦截
+        for replay_run_id in (queued_run.id, succeeded_run.id):
+            with pytest.raises(ExecutionWorkflowError) as exc_info:
+                await execute_pipeline_workflow(replay_run_id, context=ctx)
+            assert exc_info.value.code == "EXECUTION_NOT_QUEUED"
+
+        assert seatunnel_calls == 0
+        assert warehouse.executed_sql == []

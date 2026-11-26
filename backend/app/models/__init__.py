@@ -3,7 +3,7 @@
 为什么重要：SQLAlchemy 在 flush 时需要解析所有外键目标表。若某个进程只导入
 ``app.models.datasource`` 而没导入 ``app.models.tenant_user``，
 ``secret_references.tenant_id -> tenants.id`` 就会抛
-``NoReferencedTableError``（真实故障：``POST /api/v1/benchmark/seed-demo-environment``）。
+``NoReferencedTableError``。
 
 因此 API / Celery Worker / Alembic / 运维脚本统一通过
 ``import app.models``（或本包内任一符号）来保证 ``Base.metadata`` 完整。

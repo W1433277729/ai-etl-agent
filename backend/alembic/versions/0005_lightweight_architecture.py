@@ -228,10 +228,9 @@ def upgrade() -> None:
         "ALTER TABLE datasources DROP CONSTRAINT IF EXISTS ck_datasources_datasource_type_enum"
     )
     op.execute("ALTER TABLE datasources DROP CONSTRAINT IF EXISTS datasource_type_enum")
-    op.create_check_constraint(
-        "datasource_type_enum",
-        "datasources",
-        sa.text(_in_clause("ds_type", NEW_DS_TYPES)),
+    op.execute(
+        f"ALTER TABLE datasources ADD CONSTRAINT datasource_type_enum "
+        f"CHECK ({_in_clause('ds_type', NEW_DS_TYPES)}) NOT VALID"
     )
 
     op.execute(

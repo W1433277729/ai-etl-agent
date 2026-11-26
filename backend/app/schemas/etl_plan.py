@@ -174,7 +174,7 @@ class PiiWaiver(BaseModel):
     source_table: Annotated[str, Field(min_length=1, max_length=255)]
     column: Annotated[str, Field(min_length=1, max_length=128)]
     justification: Annotated[str, Field(min_length=10, max_length=1024)]
-    declared_by_role: Literal["DATA_APPROVER", "SECURITY_APPROVER"] = "SECURITY_APPROVER"
+    declared_by_role: Literal["APPROVER", "ADMIN"] = "APPROVER"
 
     @field_validator("source_table")
     @classmethod
