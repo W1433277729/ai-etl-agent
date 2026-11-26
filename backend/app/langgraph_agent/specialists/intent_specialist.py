@@ -18,9 +18,11 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.core.observability import bind_observability_context
 from app.langgraph_agent.llm_provider import (
     LlmProviderError,
     ProfileTable,
+    SpecialistRole,
     StructuredLlmClient,
 )
 
@@ -270,11 +272,12 @@ class IntentRecallSpecialist:
         schema = IntentRecallLlmPayload.model_json_schema()
 
         try:
-            raw_output = await client.complete_json(
-                system_prompt=_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                schema=schema,
-            )
+            with bind_observability_context(llm_role=SpecialistRole.INTENT_RECALL.value):
+                raw_output = await client.complete_json(
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    schema=schema,
+                )
             parsed = IntentRecallLlmPayload.model_validate(raw_output)
         except (
             LlmProviderError,

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
+from app.core.observability import record_gate_metrics
 from app.langgraph_agent.llm_provider import LlmRouter, SpecialistRole, StructuredLlmClient
 from app.langgraph_agent.nodes.auto_repair import auto_repair_node
 from app.langgraph_agent.nodes.deterministic_gate import (
@@ -48,10 +50,13 @@ __all__ = [
     "build_postgres_graph",
     "deterministic_gate_node",
     "human_review_node",
+    "open_postgres_checkpointer",
     "postgres_checkpointer",
     "route_after_gate",
     "route_after_human_review",
 ]
+
+logger = logging.getLogger(__name__)
 
 DatasourceResolver = Callable[[str], Any]
 
@@ -131,6 +136,7 @@ async def deterministic_gate_node(state: EtlGraphState) -> dict[str, Any]:
         if result.passed
         else ConversationWorkflowStatusEnum.RUNNING.value
     )
+    record_gate_metrics(result.passed)
     return {
         **result.to_state_snapshot(),
         "workflow_status": status,
@@ -314,6 +320,68 @@ def build_etl_graph(
 
     saver = checkpointer if checkpointer is not None else InMemorySaver()
     return builder.compile(checkpointer=saver)
+
+
+async def open_postgres_checkpointer(
+    dsn: str,
+    *,
+    min_size: int = 2,
+    max_size: int = 10,
+    pool_timeout: float = 10.0,
+) -> tuple[Any, Any]:
+    """打开应用级 ``AsyncConnectionPool`` 并初始化一次 ``AsyncPostgresSaver``。"""
+    if not isinstance(dsn, str) or not dsn.strip():
+        raise GraphConfigurationError(
+            "POSTGRES_DSN_MISSING",
+            "必须提供非空的 PostgreSQL DSN",
+        )
+    if min_size < 1 or min_size > max_size:
+        raise GraphConfigurationError(
+            "CHECKPOINTER_POOL_CONFIG_INVALID",
+            f"连接池大小配置非法: min_size={min_size}, max_size={max_size}",
+        )
+    try:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from psycopg_pool import AsyncConnectionPool
+    except ImportError as exc:
+        raise GraphConfigurationError(
+            "POSTGRES_CHECKPOINTER_UNAVAILABLE",
+            "AsyncPostgresSaver 或 psycopg_pool 不可用："
+            "请安装 langgraph-checkpoint-postgres 与 psycopg-pool",
+        ) from exc
+
+    pool = AsyncConnectionPool(
+        conninfo=dsn.strip(),
+        min_size=min_size,
+        max_size=max_size,
+        timeout=pool_timeout,
+        open=False,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "connect_timeout": max(1, int(pool_timeout)),
+        },
+    )
+    try:
+        await pool.open(wait=True, timeout=pool_timeout)
+        saver = AsyncPostgresSaver(pool)
+        await saver.setup()
+    except Exception:
+        try:
+            await pool.close()
+        except Exception as close_exc:  # noqa: BLE001
+            logger.warning(
+                "postgres_checkpointer_pool_cleanup_failed error=%s",
+                type(close_exc).__name__,
+            )
+        raise
+
+    logger.info(
+        "postgres_checkpointer_initialized min_size=%d max_size=%d",
+        min_size,
+        max_size,
+    )
+    return pool, saver
 
 
 @asynccontextmanager

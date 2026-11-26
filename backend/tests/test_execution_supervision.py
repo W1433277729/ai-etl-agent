@@ -783,3 +783,73 @@ async def test_execution_run_replay_lock_prevents_double_start(
 
         assert seatunnel_calls == 0
         assert warehouse.executed_sql == []
+
+
+async def test_celery_ai_queue_isolation_and_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import app.worker.celery_app as celery_module
+    from app.scripts.dev_stack import build_commands
+    from app.worker.tasks import (
+        AI_TASK_QUEUE,
+        DEFAULT_TASK_QUEUE,
+        ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+        RECONCILE_STUCK_RUNS_TASK_NAME,
+        _dispatch_rca_enrichment,
+    )
+
+    assert AI_TASK_QUEUE == "etl_ai"
+    assert AI_TASK_QUEUE != DEFAULT_TASK_QUEUE
+    assert (
+        celery_module.CELERY_TASK_ROUTES[ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME]["queue"]
+        == "etl_ai"
+    )
+    for task_name in (
+        "app.worker.tasks.execute_pipeline_task",
+        "app.worker.tasks.rollback_execution_task",
+        "app.worker.tasks.abort_execution_task",
+        RECONCILE_STUCK_RUNS_TASK_NAME,
+    ):
+        assert celery_module.CELERY_TASK_ROUTES[task_name]["queue"] == "etl_agent"
+
+    sent: list[tuple[str, list[str], str]] = []
+
+    class FakeCelery:
+        def send_task(self, name: str, *, args: list[str], queue: str) -> None:
+            sent.append((name, args, queue))
+
+    monkeypatch.setattr(celery_module, "celery_app", FakeCelery())
+    run_id = uuid.uuid4()
+    tenant_id = uuid.uuid4()
+    ctx = SimpleNamespace(rca_dispatcher=None)
+    assert await _dispatch_rca_enrichment(ctx, run_id, tenant_id) is True  # type: ignore[arg-type]
+    assert sent == [
+        (
+            ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+            [str(run_id), str(tenant_id)],
+            "etl_ai",
+        )
+    ]
+
+    combined = build_commands(
+        python="python",
+        worker_pool="solo",
+        include_api=False,
+        include_worker=True,
+        include_beat=False,
+    )
+    assert combined["worker"][-1] == "etl_agent,etl_ai"
+    assert "worker_ai" not in combined
+
+    separated = build_commands(
+        python="python",
+        worker_pool="solo",
+        include_api=False,
+        include_worker=True,
+        include_beat=False,
+        separate_ai_worker=True,
+    )
+    assert separated["worker"][-1] == "etl_agent"
+    assert separated["worker_ai"][-1] == "etl_ai"

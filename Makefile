@@ -27,7 +27,7 @@ API_BASE ?= http://127.0.0.1:8000
 OPERATOR_TOKEN ?= $(shell echo "$${OPERATOR_TOKEN}")
 
 .DEFAULT_GOAL := help
-.PHONY: help install up down logs ps migrate seed e2e-real test test-phase5 test-phase6 lint fmt api worker beat dev frontend-build clean
+.PHONY: help install up down logs ps migrate seed e2e-real test test-phase5 test-phase6 lint fmt api worker worker-ai worker-all beat dev frontend-build clean
 
 help: ## 显示所有可用命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -73,9 +73,17 @@ e2e-real: ## 真实 MySQL -> SeaTunnel Zeta -> PostgreSQL 端到端验收（需�
 api: ## 启动控制面 API（Windows 必需的 SelectorEventLoop 启动器）
 	cd $(BACKEND) && $(PYTHON) -m app.serve
 
-worker: ## 启动 Celery Worker（统一 etl_agent 队列）
+worker: ## 启动 Celery Worker（数据面执行队列 etl_agent）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
 		--loglevel=INFO --concurrency=2 -Q etl_agent
+
+worker-ai: ## 启动 Celery AI Worker（异步 RCA 诊断队列 etl_ai）
+	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
+		--loglevel=INFO --concurrency=2 -Q etl_ai
+
+worker-all: ## 启动单进程双队列 Celery Worker（本地开发：etl_agent,etl_ai）
+	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app worker \
+		--loglevel=INFO --concurrency=2 -Q etl_agent,etl_ai
 
 beat: ## 启动 Celery Beat（每 60 秒扫描超时卡死作业）
 	cd $(BACKEND) && $(PYTHON) -m celery -A app.worker.celery_app:celery_app beat --loglevel=INFO

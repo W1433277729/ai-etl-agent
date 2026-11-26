@@ -5,7 +5,9 @@
 本项目正常运行需要三个**独立进程**，它们职责不同、生命周期也不同：
 
 1. ``app.serve``：FastAPI 控制面，处理 HTTP/SSE 请求；
-2. ``celery worker``：消费统一队列 ``etl_agent``，执行 SeaTunnel 作业、回滚、异步 RCA；
+2. ``celery worker``：默认同时消费 ``etl_agent,etl_ai``，执行 SeaTunnel 作业、回滚与异步 RCA；
+   传递 ``--separate-ai-worker`` 时拆分为独立 ``worker``（``etl_agent``）
+   与 ``worker_ai``（``etl_ai``）；
 3. ``celery beat``：每 60 秒触发 ``reconcile_stuck_runs``，兜底收口超时卡死作业。
 
 本脚本**不会**把 Worker/Beat 塞进 FastAPI 的 lifespan，也不会共享事件循环，而是用
@@ -20,6 +22,7 @@
 可选参数::
 
     --worker-pool solo|prefork   Worker 并发模型（Windows 默认 solo）
+    --separate-ai-worker         拆分独立 AI Worker 消费 etl_ai 队列
     --no-beat                    只启动 API + Worker（适合手动触发 outbox 调试）
     --no-worker                  只启动 API + Beat
     --no-api                     只启动 Worker + Beat
@@ -53,8 +56,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 #: Celery 应用入口（与 Makefile / 文档保持一致）。
 CELERY_APP = "app.worker.celery_app:celery_app"
 
-#: Worker 订阅的统一队列。
-CELERY_QUEUES = "etl_agent"
+#: Worker 订阅的默认双队列。
+CELERY_DEFAULT_QUEUE = "etl_agent"
+CELERY_AI_QUEUE = "etl_ai"
+CELERY_QUEUES = f"{CELERY_DEFAULT_QUEUE},{CELERY_AI_QUEUE}"
 
 #: 子进程优雅退出等待秒数；超时后强制 kill。
 SHUTDOWN_TIMEOUT_SECONDS = 8.0
@@ -67,8 +72,9 @@ def build_commands(
     include_api: bool,
     include_worker: bool,
     include_beat: bool,
+    separate_ai_worker: bool = False,
 ) -> dict[str, list[str]]:
-    """构造三个子进程的命令行（纯函数，便于测试与调试）。
+    """构造子进程的命令行（纯函数，便于测试与调试）。
 
     所有命令都使用当前解释器 ``sys.executable``，确保与 ``backend/.venv`` 一致；
     ``cwd`` 由调用方统一设置为 ``BACKEND_DIR``，因此 ``app.*`` 模块可正常导入。
@@ -77,6 +83,7 @@ def build_commands(
     if include_api:
         commands["api"] = [python, "-m", "app.serve"]
     if include_worker:
+        worker_queues = CELERY_DEFAULT_QUEUE if separate_ai_worker else CELERY_QUEUES
         commands["worker"] = [
             python,
             "-m",
@@ -87,8 +94,21 @@ def build_commands(
             "--loglevel=INFO",
             f"--pool={worker_pool}",
             "-Q",
-            CELERY_QUEUES,
+            worker_queues,
         ]
+        if separate_ai_worker:
+            commands["worker_ai"] = [
+                python,
+                "-m",
+                "celery",
+                "-A",
+                CELERY_APP,
+                "worker",
+                "--loglevel=INFO",
+                f"--pool={worker_pool}",
+                "-Q",
+                CELERY_AI_QUEUE,
+            ]
     if include_beat:
         commands["beat"] = [
             python,
@@ -167,6 +187,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-api", action="store_true", help="不启动 FastAPI")
     parser.add_argument("--no-worker", action="store_true", help="不启动 Celery Worker")
     parser.add_argument("--no-beat", action="store_true", help="不启动 Celery Beat")
+    parser.add_argument(
+        "--separate-ai-worker",
+        action="store_true",
+        help="额外拉起专职消费 etl_ai 队列的 AI Worker",
+    )
     args = parser.parse_args(argv)
 
     commands = build_commands(
@@ -175,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         include_api=not args.no_api,
         include_worker=not args.no_worker,
         include_beat=not args.no_beat,
+        separate_ai_worker=args.separate_ai_worker,
     )
     if not commands:
         print("[dev_stack] 没有可启动的进程，请至少保留 api/worker/beat 之一", file=sys.stderr)

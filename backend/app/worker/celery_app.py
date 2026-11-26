@@ -1,8 +1,8 @@
-"""Celery 应用与 Beat 定时兜底配置（统一单队列 ``etl_agent``）。
+"""Celery 应用与 Beat 定时兜底配置（执行队列 ``etl_agent`` 与 AI 队列 ``etl_ai`` 隔离）。
 
 设计约定：
-- **单一队列**：所有执行任务、回滚/中断任务、定时兜底任务与异步 RCA 诊断任务均路由至
-  ``etl_agent``，避免多队列运维漏配；
+- **队列隔离**：常规执行、回滚/中断与定时兜底任务路由至 ``etl_agent``，异步 RCA 诊断
+  任务路由至独立队列 ``etl_ai``，防止高并发长耗时 AI 调用挤占数据面执行槽位；
 - **RCA 软超时保护**：``enrich_root_cause_diagnosis_task`` 配置 ``soft_time_limit=30``，
   超时后静默降级为 ``FAILED``，不阻塞常规数据面执行；
 - **Beat 定时兜底**：每 60 秒触发 ``reconcile_stuck_runs``，扫描并收口超时卡在
@@ -49,13 +49,13 @@ RCA_SOFT_TIME_LIMIT_SECONDS: Final[int] = 30
 RCA_HARD_TIME_LIMIT_SECONDS: Final[int] = 45
 CELERY_TASK_MODULES: Final[tuple[str, ...]] = ("app.worker.tasks",)
 
-#: 统一单队列路由表（所有任务均消费 ``etl_agent``）。
+#: 队列隔离路由表：执行/回滚/兜底走 ``etl_agent``，异步 RCA 走 ``etl_ai``。
 CELERY_TASK_ROUTES: Final[dict[str, dict[str, str]]] = {
     "app.worker.tasks.execute_pipeline_task": {"queue": DEFAULT_TASK_QUEUE},
     "app.worker.tasks.rollback_execution_task": {"queue": DEFAULT_TASK_QUEUE},
     "app.worker.tasks.abort_execution_task": {"queue": DEFAULT_TASK_QUEUE},
     RECONCILE_STUCK_RUNS_TASK_NAME: {"queue": DEFAULT_TASK_QUEUE},
-    ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: {"queue": DEFAULT_TASK_QUEUE},
+    ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: {"queue": AI_TASK_QUEUE},
 }
 
 #: Beat 定时任务：每 60 秒扫描并标记超时卡死的 QUEUED/STARTING 运行单。

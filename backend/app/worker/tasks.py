@@ -65,7 +65,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 DEFAULT_TASK_QUEUE: Final[str] = "etl_agent"
-AI_TASK_QUEUE: Final[str] = DEFAULT_TASK_QUEUE
+AI_TASK_QUEUE: Final[str] = "etl_ai"
 ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME: Final[str] = (
     "app.worker.tasks.enrich_root_cause_diagnosis_task"
 )
@@ -560,7 +560,10 @@ async def enrich_root_cause_diagnosis_workflow(
     resolved, owns_router, router = settings or get_settings(), llm_router is None, llm_router
     if router is None:
         try:
-            router = llm_provider.create_llm_router_from_settings(resolved)
+            router = llm_provider.create_llm_router_from_settings(
+                resolved,
+                ephemeral_guard_redis=True,
+            )
         except llm_provider.LlmConfigurationError:
             router = llm_provider.LlmRouter()
     try:
@@ -574,11 +577,14 @@ async def enrich_root_cause_diagnosis_workflow(
         ver = await db.get(PipelineVersion, run.pipeline_version_id)
         plan_json = dict(ver.etl_plan_json or {}) if ver else {}
         eff_timeout = float(timeout_seconds) if timeout_seconds is not None else min(float(resolved.etl_llm_timeout_seconds), DEFAULT_RCA_TIMEOUT_SECONDS)  # noqa: E501
-        try:
-            updated_diag = await RcaDiagnosisSpecialist(llm_client=client, timeout_seconds=eff_timeout).enrich(diagnosis, etl_plan_json=plan_json)  # noqa: E501
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("rca_enrichment_failed run_id=%s error=%s", run_id, type(exc).__name__)
-            updated_diag = mark_rca_failed(diagnosis)
+        from app.core.observability import bind_observability_context
+
+        with bind_observability_context(tenant_id=str(tenant_id)):
+            try:
+                updated_diag = await RcaDiagnosisSpecialist(llm_client=client, timeout_seconds=eff_timeout).enrich(diagnosis, etl_plan_json=plan_json)  # noqa: E501
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("rca_enrichment_failed run_id=%s error=%s", run_id, type(exc).__name__)  # noqa: E501
+                updated_diag = mark_rca_failed(diagnosis)
         updated = await _write_diagnosis_columns(db, run_id, tenant_id, updated_diag)
         if updated:
             await db.commit()
@@ -628,7 +634,11 @@ async def _dispatch_rca_enrichment(context: WorkerContext, run_id: uuid.UUID, te
 
         if celery_app is None:
             return False
-        celery_app.send_task(ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME, args=[str(run_id), str(tenant_id)], queue=DEFAULT_TASK_QUEUE)  # noqa: E501
+        celery_app.send_task(
+            ENRICH_ROOT_CAUSE_DIAGNOSIS_TASK_NAME,
+            args=[str(run_id), str(tenant_id)],
+            queue=AI_TASK_QUEUE,
+        )
         return True
     except Exception as exc:  # noqa: BLE001
         logger.warning("rca_dispatch_failed run_id=%s error=%s", run_id, type(exc).__name__)

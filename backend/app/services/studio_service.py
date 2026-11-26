@@ -15,6 +15,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.observability import bind_observability_context
 from app.core.security import UserContext
 from app.core.utils import _attr, _enum_value, _http_error
 from app.langgraph_agent.graph import GraphConfigurationError
@@ -230,16 +231,17 @@ class StudioService:
     async def chat(
         self, pipeline_id: uuid.UUID, payload: st.ChatRequest, user: UserContext
     ) -> st.ChatResponse:
-        context = await self._prepare_chat(pipeline_id, payload, user)
-        result = await self._run_graph(
-            self.runner.start,
-            thread_id=str(context.session.langgraph_thread_id),
-            state=context.state,
-            datasources=context.datasources,
-        )
-        response = _chat_response(context.pipeline, context.session, result)
-        await self._persist_chat(context, payload, response)
-        return response
+        with bind_observability_context(tenant_id=str(user.tenant_id)):
+            context = await self._prepare_chat(pipeline_id, payload, user)
+            result = await self._run_graph(
+                self.runner.start,
+                thread_id=str(context.session.langgraph_thread_id),
+                state=context.state,
+                datasources=context.datasources,
+            )
+            response = _chat_response(context.pipeline, context.session, result)
+            await self._persist_chat(context, payload, response)
+            return response
 
     async def _prepare_chat(
         self, pipeline_id: uuid.UUID, payload: st.ChatRequest, user: UserContext
@@ -283,46 +285,53 @@ class StudioService:
     ) -> AsyncIterator[dict[str, Any]]:
         """运行 LangGraph 并逐事件产出 SSE 事件（不包含任何凭据/原始样本）。"""
         pkey = str(pipeline_id)
-        try:
-            context = await self._prepare_chat(pipeline_id, payload, user)
-        except HTTPException as exc:
-            yield await self._emit_failure(pkey, str(exc.detail), exc.status_code)
-            return
-        except Exception as exc:  # noqa: BLE001 —— 只暴露稳定错误码
-            logger.error("studio_stream_prepare_failed type=%s", type(exc).__name__)
-            yield await self._emit_failure(pkey, "GRAPH_EXECUTION_FAILED")
-            return
+        with bind_observability_context(tenant_id=str(user.tenant_id)):
+            try:
+                context = await self._prepare_chat(pipeline_id, payload, user)
+            except HTTPException as exc:
+                yield await self._emit_failure(pkey, str(exc.detail), exc.status_code)
+                return
+            except Exception as exc:  # noqa: BLE001 —— 只暴露稳定错误码
+                logger.error("studio_stream_prepare_failed type=%s", type(exc).__name__)
+                yield await self._emit_failure(pkey, "GRAPH_EXECUTION_FAILED")
+                return
 
-        tid = str(context.session.langgraph_thread_id)
-        try:
-            for item in ("started", "completed"):
-                yield await self._emit(
-                    pkey, f"node.{item}", node="prepare", status=item, payload={"stage": "profile"}
-                )
-            streamer = getattr(self.runner, "astream_events", None)
-            if callable(streamer):
-                stream = streamer(
-                    thread_id=tid, state=context.state, datasources=context.datasources
-                )
-                async for event in self._stream_graph_events(pkey, stream):
+            tid = str(context.session.langgraph_thread_id)
+            try:
+                for item in ("started", "completed"):
+                    yield await self._emit(
+                        pkey,
+                        f"node.{item}",
+                        node="prepare",
+                        status=item,
+                        payload={"stage": "profile"},
+                    )
+                streamer = getattr(self.runner, "astream_events", None)
+                if callable(streamer):
+                    stream = streamer(
+                        thread_id=tid, state=context.state, datasources=context.datasources
+                    )
+                    async for event in self._stream_graph_events(pkey, stream):
+                        yield event
+                    result = await self._run_graph(self.runner.load_state, thread_id=tid)
+                else:  # pragma: no cover - 兼容测试注入的简化运行器
+                    result = await self._run_graph(
+                        self.runner.start,
+                        thread_id=tid,
+                        state=context.state,
+                        datasources=context.datasources,
+                    )
+                response = _chat_response(context.pipeline, context.session, result)
+                await self._persist_chat(context, payload, response)
+                async for event in self._emit_completion_events(pkey, response):
                     yield event
-                result = await self._run_graph(self.runner.load_state, thread_id=tid)
-            else:  # pragma: no cover - 兼容测试注入的简化运行器
-                result = await self._run_graph(
-                    self.runner.start, thread_id=tid, state=context.state,
-                    datasources=context.datasources,
-                )
-            response = _chat_response(context.pipeline, context.session, result)
-            await self._persist_chat(context, payload, response)
-            async for event in self._emit_completion_events(pkey, response):
-                yield event
-        except HTTPException as exc:
-            await self._safe_rollback()
-            yield await self._emit_failure(pkey, str(exc.detail), exc.status_code)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("studio_stream_failed type=%s", type(exc).__name__)
-            await self._safe_rollback()
-            yield await self._emit_failure(pkey, "GRAPH_EXECUTION_FAILED")
+            except HTTPException as exc:
+                await self._safe_rollback()
+                yield await self._emit_failure(pkey, str(exc.detail), exc.status_code)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("studio_stream_failed type=%s", type(exc).__name__)
+                await self._safe_rollback()
+                yield await self._emit_failure(pkey, "GRAPH_EXECUTION_FAILED")
 
     async def _emit_completion_events(
         self, pkey: str, response: st.ChatResponse
@@ -407,29 +416,35 @@ class StudioService:
     async def resume(
         self, pipeline_id: uuid.UUID, payload: st.ResumeRequest, user: UserContext
     ) -> st.ChatResponse:
-        pipeline = await ensure_pipeline_access(
-            self.db, pipeline_id, user.tenant_id, user.project_id
-        )
-        session = await self._get_latest_session(pipeline_id)
-        if session is None:
-            raise _http_error(status.HTTP_404_NOT_FOUND, "CONVERSATION_SESSION_NOT_FOUND")
-        datasources = await self._load_datasources(pipeline, user.tenant_id)
-        resume_value: dict[str, Any] = (
-            {"action": payload.action, "fixes": dict(payload.answers)}
-            if payload.action is not None else {"answers": dict(payload.answers)}
-        )
-        result = await self._run_graph(
-            self.runner.resume, thread_id=str(session.langgraph_thread_id),
-            resume_value=resume_value, datasources=datasources,
-        )
-        response = _chat_response(pipeline, session, result)
-        await self._add_message(
-            session.id, ConversationRoleEnum.USER.value,
-            f"resume action={payload.action or 'ANSWERS'}", dict(payload.answers) or None,
-        )
-        await self._persist_session(session, response)
-        await self.db.commit()
-        return response
+        with bind_observability_context(tenant_id=str(user.tenant_id)):
+            pipeline = await ensure_pipeline_access(
+                self.db, pipeline_id, user.tenant_id, user.project_id
+            )
+            session = await self._get_latest_session(pipeline_id)
+            if session is None:
+                raise _http_error(status.HTTP_404_NOT_FOUND, "CONVERSATION_SESSION_NOT_FOUND")
+            datasources = await self._load_datasources(pipeline, user.tenant_id)
+            resume_value: dict[str, Any] = (
+                {"action": payload.action, "fixes": dict(payload.answers)}
+                if payload.action is not None
+                else {"answers": dict(payload.answers)}
+            )
+            result = await self._run_graph(
+                self.runner.resume,
+                thread_id=str(session.langgraph_thread_id),
+                resume_value=resume_value,
+                datasources=datasources,
+            )
+            response = _chat_response(pipeline, session, result)
+            await self._add_message(
+                session.id,
+                ConversationRoleEnum.USER.value,
+                f"resume action={payload.action or 'ANSWERS'}",
+                dict(payload.answers) or None,
+            )
+            await self._persist_session(session, response)
+            await self.db.commit()
+            return response
 
     # ----------------------------------------------------------------- freeze
     async def freeze_version(

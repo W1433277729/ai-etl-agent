@@ -28,8 +28,11 @@ __all__ = [
     "REDIS_CLIENT_UNAVAILABLE",
     "REDIS_METRICS_SERIES_TTL_SECONDS",
     "clear_redis_client_cache",
+    "create_ephemeral_redis_client",
     "get_redis_client",
     "redis_client_from_url",
+    "redis_llm_daily_tokens_key",
+    "redis_llm_rpm_key",
     "redis_metrics_series_key",
     "redis_metrics_snapshot_key",
     "validate_redis_url",
@@ -106,6 +109,23 @@ def redis_client_from_url(redis_url: str) -> Any:
     return _cached_redis_client_from_url(validate_redis_url(redis_url))
 
 
+def create_ephemeral_redis_client(redis_url: str) -> Any | None:
+    """构造非缓存的短生命周期 Async Redis 客户端（供 Worker 单次 ``asyncio.run`` 使用）。"""
+    try:
+        validated = validate_redis_url(redis_url)
+    except HTTPException:
+        return None
+    try:
+        from redis.asyncio import Redis  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        return Redis.from_url(validated, decode_responses=True)
+    except (ValueError, TypeError) as exc:
+        logger.error("ephemeral_redis_client_init_failed error_type=%s", type(exc).__name__)
+        return None
+
+
 def clear_redis_client_cache() -> None:
     """清空客户端缓存（测试与凭据轮转后重建连接池时使用）。"""
     _cached_redis_client_from_url.cache_clear()
@@ -131,3 +151,13 @@ def redis_metrics_snapshot_key(run_id: Any) -> str:
 def redis_metrics_series_key(run_id: Any) -> str:
     """实时指标时间序列 List：``etl:run:{run_id}:series``。"""
     return f"etl:run:{run_id}:series"
+
+
+def redis_llm_rpm_key(tenant_id: Any, minute_bucket: str) -> str:
+    """租户每分钟 LLM 请求计数键：``etl:llm:rpm:{tenant_id}:{minute_bucket}``。"""
+    return f"etl:llm:rpm:{tenant_id}:{minute_bucket}"
+
+
+def redis_llm_daily_tokens_key(tenant_id: Any, utc_date: str) -> str:
+    """租户每日 LLM Token 消耗累计键：``etl:llm:tokens:{tenant_id}:{utc_date}``。"""
+    return f"etl:llm:tokens:{tenant_id}:{utc_date}"

@@ -24,9 +24,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from app.core.observability import bind_observability_context
 from app.langgraph_agent.llm_provider import (
     PII_TRANSFORM_BY_TYPE,
     ProfileTable,
+    SpecialistRole,
     StructuredLlmClient,
     build_profile_table,
     build_profile_tables,
@@ -817,11 +819,12 @@ class SqlRepairSpecialist:
             target_profile=target_profile,
             user_request=user_request,
         )
-        raw_patch = await self._client.complete_json(
-            system_prompt=_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            schema=SqlRepairPatch.model_json_schema(),
-        )
+        with bind_observability_context(llm_role=SpecialistRole.SQL_REPAIR.value):
+            raw_patch = await self._client.complete_json(
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                schema=SqlRepairPatch.model_json_schema(),
+            )
         patch = SqlRepairPatch.model_validate(raw_patch)
         if not patch.field_mappings_patch and not patch.quality_rules_patch:
             return SqlRepairResult(

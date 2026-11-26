@@ -21,10 +21,12 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
+from app.core.observability import bind_observability_context
 from app.langgraph_agent.llm_provider import (
     DeterministicSynthesizer,
     LlmProviderError,
     ProfileTable,
+    SpecialistRole,
     StructuredLlmClient,
     SynthesisError,
     SynthesisRequest,
@@ -281,11 +283,12 @@ async def plan_generator_node(
     if llm_client is not None:
         provider_label = type(llm_client).__name__
         try:
-            payload = await llm_client.complete_json(
-                system_prompt=_SYSTEM_PROMPT,
-                user_prompt=_llm_user_prompt(state, slots, source_profiles, target_profile),
-                schema=_llm_response_schema(),
-            )
+            with bind_observability_context(llm_role=SpecialistRole.PLAN_SYNTHESIS.value):
+                payload = await llm_client.complete_json(
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=_llm_user_prompt(state, slots, source_profiles, target_profile),
+                    schema=_llm_response_schema(),
+                )
             plan, quality, supervision = _validate_llm_payload(payload)
         except (LlmProviderError, PlanGenerationError, TypeError, ValueError) as exc:
             fallback_note = f"LLM 不可用或输出非法，已回退确定性合成：{type(exc).__name__}"

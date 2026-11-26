@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -29,13 +31,19 @@ from app import models as _models  # noqa: F401  # 注册全部 18 张表，保�
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.database import dispose_engine
+from app.core.observability import (
+    bind_observability_context,
+    render_prometheus_metrics,
+)
 from app.core.secret_provider import install_log_redaction
+from app.langgraph_agent.graph import open_postgres_checkpointer
 from app.langgraph_agent.llm_provider import (
     LlmConfigurationError,
     LlmRouter,
     SpecialistRole,
     create_llm_router_from_settings,
 )
+from app.langgraph_agent.runner import libpq_dsn
 
 __all__ = ["app", "create_app"]
 
@@ -64,10 +72,32 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     llm_client = llm_router.client_for(SpecialistRole.PLAN_SYNTHESIS)
     application.state.llm_router = llm_router
     application.state.llm_client = llm_client
+
+    checkpointer_pool: Any | None = None
+    checkpointer: Any | None = None
+    if settings.app_env != "test":
+        try:
+            checkpointer_pool, checkpointer = await open_postgres_checkpointer(
+                libpq_dsn(settings.control_database_url),
+                min_size=settings.checkpointer_pool_min_size,
+                max_size=settings.checkpointer_pool_max_size,
+            )
+        except Exception as exc:
+            if settings.is_production:
+                raise
+            logger.warning(
+                "checkpointer_pool_init_failed env=%s error=%s fallback=per_request",
+                settings.app_env,
+                type(exc).__name__,
+            )
+    application.state.checkpointer_pool = checkpointer_pool
+    application.state.checkpointer = checkpointer
+
     logger.info(
-        "application_startup name=%s llm_provider=%s",
+        "application_startup name=%s llm_provider=%s checkpointer_pooled=%s",
         application.title,
         type(llm_client).__name__ if llm_client is not None else "DETERMINISTIC",
+        checkpointer is not None,
     )
     try:
         yield
@@ -79,6 +109,16 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
                 "llm_client_close_failed error=%s",
                 type(exc).__name__,
             )
+        if checkpointer_pool is not None:
+            try:
+                await checkpointer_pool.close()
+            except Exception as exc:  # noqa: BLE001 —— 关闭失败不得阻断引擎释放
+                logger.warning(
+                    "checkpointer_pool_close_failed error=%s",
+                    type(exc).__name__,
+                )
+        application.state.checkpointer_pool = None
+        application.state.checkpointer = None
         await dispose_engine()
         logger.info("application_shutdown")
 
@@ -95,10 +135,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url="/openapi.json",
     )
-    # lifespan 与依赖注入共享同一份 Settings / LLM 路由与客户端实例。
+    # lifespan 与依赖注入共享同一份 Settings / LLM 路由、客户端与 Checkpointer 实例。
     application.state.settings = resolved
     application.state.llm_router = LlmRouter()
     application.state.llm_client = None
+    application.state.checkpointer_pool = None
+    application.state.checkpointer = None
 
     if not resolved.is_production:
         application.add_middleware(
@@ -113,9 +155,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(api_router)
 
+    @application.middleware("http")
+    async def observability_request_id_middleware(
+        request: Request,
+        call_next: Any,
+    ) -> Response:
+        request_id = (request.headers.get("X-Request-ID") or "").strip() or uuid.uuid4().hex[:16]
+        with bind_observability_context(trace_id=request_id):
+            response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
     @application.get("/healthz", tags=["system"], summary="健康检查")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    if resolved.metrics_enabled:
+
+        @application.get("/metrics", tags=["system"], summary="Prometheus 监控指标")
+        async def metrics() -> Response:
+            payload, content_type = render_prometheus_metrics()
+            return Response(content=payload, media_type=content_type)
 
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(

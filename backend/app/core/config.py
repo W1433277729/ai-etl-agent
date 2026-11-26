@@ -52,6 +52,8 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://dw_user:dw_user_dev_password@localhost:5433/dw_olap"
     )
     redis_url: str = "redis://:redis_dev_password@localhost:6379/0"
+    checkpointer_pool_min_size: int = Field(default=2, ge=1, le=100)
+    checkpointer_pool_max_size: int = Field(default=10, ge=1, le=200)
 
     # ------------------------------------------------ AES-256-GCM secret vault
     aes_gcm_master_key_b64: str | None = None
@@ -76,6 +78,12 @@ class Settings(BaseSettings):
     etl_llm_timeout_seconds: float = Field(default=30.0, gt=0, le=600)
     etl_llm_max_output_tokens: int = Field(default=4096, gt=0, le=131_072)
     etl_llm_temperature: float = Field(default=0.0, ge=0.0, le=1.0)
+    etl_llm_max_retries: int = Field(default=2, ge=0, le=5)
+    etl_llm_tenant_rpm_limit: int = Field(default=60, ge=0, le=100_000)
+    etl_llm_tenant_daily_token_limit: int = Field(default=500_000, ge=0, le=100_000_000)
+
+    # ------------------------------------------------- observability & trace
+    metrics_enabled: bool = True
 
     # -------------------------------------------- metadata explorer
     metadata_query_timeout_seconds: int = Field(default=5, ge=1, le=60)
@@ -150,6 +158,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_cross_field_constraints(self) -> Settings:
+        if self.checkpointer_pool_min_size > self.checkpointer_pool_max_size:
+            raise ValueError("CHECKPOINTER_POOL_MIN_SIZE 不得大于 CHECKPOINTER_POOL_MAX_SIZE")
+
         if self.metadata_file_allowed_root:
             self.metadata_file_allowed_root = str(
                 Path(self.metadata_file_allowed_root).expanduser().resolve()

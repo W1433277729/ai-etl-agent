@@ -8,16 +8,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
+import random
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Final, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
+
+from app.core.observability import (
+    get_llm_role,
+    get_tenant_id,
+    get_trace_id,
+    record_llm_metrics,
+    record_llm_retry,
+)
 
 __all__ = [
     "AnthropicClient",
@@ -26,14 +40,29 @@ __all__ = [
     "LlmProviderConfig",
     "LlmProviderError",
     "LlmRouter",
+    "LlmTokenUsage",
     "OpenAICompatibleClient",
     "ProviderName",
+    "RETRYABLE_HTTP_EXCEPTIONS",
+    "RETRYABLE_STATUS_CODES",
     "SpecialistRole",
     "StructuredLlmClient",
     "create_llm_client_from_settings",
     "create_llm_router_from_settings",
     "create_structured_llm_client",
 ]
+
+logger = logging.getLogger(__name__)
+
+RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 429, 500, 502, 503, 504, 529})
+RETRYABLE_HTTP_EXCEPTIONS: Final[tuple[type[Exception], ...]] = (
+    httpx.TimeoutException,
+    httpx.ConnectError,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+)
+DEFAULT_RETRY_BASE_SECONDS: Final[float] = 0.5
+DEFAULT_RETRY_MAX_SECONDS: Final[float] = 8.0
 
 ProviderName = Literal["DETERMINISTIC", "OPENAI", "ANTHROPIC", "DEEPSEEK"]
 
@@ -74,6 +103,16 @@ class LlmOutputError(LlmProviderError):
 # 配置与协议
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
+class LlmTokenUsage:
+    """统一的 LLM Token 消耗统计（严禁记录任何 Prompt 或响应明文）。"""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    cached_tokens: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class LlmProviderConfig:
     """Provider 配置；``api_key`` 使用 ``repr=False`` 避免任何意外回显。"""
 
@@ -84,6 +123,9 @@ class LlmProviderConfig:
     timeout_seconds: float = 30.0
     max_output_tokens: int = 4096
     temperature: float = 0.0
+    max_retries: int = 2
+    retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS
+    retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS
 
     def __post_init__(self) -> None:
         provider = self.provider.upper()
@@ -109,6 +151,13 @@ class LlmProviderConfig:
             raise LlmConfigurationError(
                 "LLM_TEMPERATURE_INVALID",
                 "temperature 必须位于 [0, 1]",
+            )
+        if self.max_retries < 0:
+            raise LlmConfigurationError("LLM_MAX_RETRIES_INVALID", "max_retries 不得为负数")
+        if self.retry_base_seconds <= 0 or self.retry_max_seconds <= 0:
+            raise LlmConfigurationError(
+                "LLM_RETRY_DELAY_INVALID",
+                "retry_base_seconds 与 retry_max_seconds 必须大于 0",
             )
         if self.base_url:
             parsed = urlsplit(self.base_url)
@@ -141,6 +190,7 @@ class LlmProviderConfig:
         timeout_value = getattr(settings, "etl_llm_timeout_seconds", None)
         tokens_value = getattr(settings, "etl_llm_max_output_tokens", None)
         temperature_value = getattr(settings, "etl_llm_temperature", None)
+        max_retries_value = getattr(settings, "etl_llm_max_retries", None)
         return cls(
             provider=provider,  # type: ignore[arg-type]
             api_key=api_key or None,
@@ -149,6 +199,7 @@ class LlmProviderConfig:
             timeout_seconds=float(timeout_value) if timeout_value is not None else 30.0,
             max_output_tokens=int(tokens_value) if tokens_value is not None else 4096,
             temperature=float(temperature_value) if temperature_value is not None else 0.0,
+            max_retries=int(max_retries_value) if max_retries_value is not None else 2,
         )
 
     @classmethod
@@ -162,10 +213,15 @@ class LlmProviderConfig:
             "ETL_LLM_TIMEOUT_SECONDS", float, 30.0, "LLM_TIMEOUT_INVALID", "数字"
         )
         max_output_tokens = _parse_env_number(
+            "ETL_LLM_MAX_TOKENS", int, 4096, "LLM_MAX_TOKENS_INVALID", "整数"
+        ) if os.environ.get("ETL_LLM_MAX_TOKENS") else _parse_env_number(
             "ETL_LLM_MAX_OUTPUT_TOKENS", int, 4096, "LLM_MAX_TOKENS_INVALID", "整数"
         )
         temperature = _parse_env_number(
             "ETL_LLM_TEMPERATURE", float, 0.0, "LLM_TEMPERATURE_INVALID", "数字"
+        )
+        max_retries = _parse_env_number(
+            "ETL_LLM_MAX_RETRIES", int, 2, "LLM_MAX_RETRIES_INVALID", "整数"
         )
         return cls(
             provider=provider,  # type: ignore[arg-type]
@@ -175,6 +231,7 @@ class LlmProviderConfig:
             timeout_seconds=timeout_seconds,
             max_output_tokens=max_output_tokens,
             temperature=temperature,
+            max_retries=max_retries,
         )
 
 
@@ -234,11 +291,93 @@ def _schema_prompt(schema: Mapping[str, Any]) -> str:
     )
 
 
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        parsed_dt = parsedate_to_datetime(raw)
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=UTC)
+        return max(0.0, (parsed_dt - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    *,
+    base_seconds: float,
+    max_seconds: float,
+    retry_after: str | None = None,
+) -> float:
+    parsed_after = _parse_retry_after(retry_after)
+    if parsed_after is not None:
+        return min(parsed_after, max_seconds)
+    cap = min(max_seconds, base_seconds * (2**attempt))
+    return random.uniform(0.0, cap)  # noqa: S311
+
+
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_openai_usage(body: Mapping[str, Any]) -> LlmTokenUsage:
+    usage = body.get("usage")
+    if not isinstance(usage, Mapping):
+        return LlmTokenUsage()
+    details = usage.get("prompt_tokens_details")
+    cached = (
+        _opt_int(details.get("cached_tokens"))
+        if isinstance(details, Mapping)
+        else None
+    )
+    if cached is None:
+        cached = _opt_int(usage.get("prompt_cache_hit_tokens"))
+    return LlmTokenUsage(
+        prompt_tokens=_opt_int(usage.get("prompt_tokens")),
+        completion_tokens=_opt_int(usage.get("completion_tokens")),
+        total_tokens=_opt_int(usage.get("total_tokens")),
+        cached_tokens=cached,
+    )
+
+
+def _extract_anthropic_usage(body: Mapping[str, Any]) -> LlmTokenUsage:
+    usage = body.get("usage")
+    if not isinstance(usage, Mapping):
+        return LlmTokenUsage()
+    input_tokens = _opt_int(usage.get("input_tokens"))
+    output_tokens = _opt_int(usage.get("output_tokens"))
+    total_tokens = (
+        input_tokens + output_tokens
+        if input_tokens is not None and output_tokens is not None
+        else _opt_int(usage.get("total_tokens"))
+    )
+    return LlmTokenUsage(
+        prompt_tokens=input_tokens,
+        completion_tokens=output_tokens,
+        total_tokens=total_tokens,
+        cached_tokens=_opt_int(usage.get("cache_read_input_tokens")),
+    )
+
+
 # ---------------------------------------------------------------------------
 # HTTP 客户端实现
 # ---------------------------------------------------------------------------
 class _BaseHttpLlmClient:
-    """结构化 JSON HTTP 客户端公共底座，封装参数校验、请求发送与资源释放。"""
+    """结构化 JSON HTTP 客户端公共底座，封装参数校验、重试退避、Token 日志与资源释放。"""
 
     _client_label: ClassVar[str]
     _provider_label: ClassVar[str]
@@ -252,7 +391,11 @@ class _BaseHttpLlmClient:
         timeout_seconds: float = 30.0,
         max_output_tokens: int = 4096,
         temperature: float = 0.0,
+        max_retries: int = 2,
+        retry_base_seconds: float = DEFAULT_RETRY_BASE_SECONDS,
+        retry_max_seconds: float = DEFAULT_RETRY_MAX_SECONDS,
         client: httpx.AsyncClient | None = None,
+        guard: Any | None = None,
     ) -> None:
         if not api_key.strip():
             raise LlmConfigurationError(
@@ -272,8 +415,12 @@ class _BaseHttpLlmClient:
         self._timeout_seconds = timeout_seconds
         self._max_output_tokens = max_output_tokens
         self._temperature = temperature
+        self._max_retries = max(0, int(max_retries))
+        self._retry_base_seconds = float(retry_base_seconds)
+        self._retry_max_seconds = float(retry_max_seconds)
         self._client = client or httpx.AsyncClient(timeout=timeout_seconds)
         self._owns_client = client is None
+        self._guard = guard
 
     def __repr__(self) -> str:
         return (
@@ -287,25 +434,197 @@ class _BaseHttpLlmClient:
         *,
         headers: dict[str, str],
         payload: dict[str, Any],
-    ) -> httpx.Response:
+        role: str | None = None,
+    ) -> tuple[httpx.Response, int]:
+        trace_id = get_trace_id() or "-"
+        role_label = role or "default"
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._client.post(
+                    f"{self._base_url}{path}",
+                    headers=headers,
+                    json=payload,
+                )
+            except RETRYABLE_HTTP_EXCEPTIONS as exc:
+                reason = type(exc).__name__
+                if attempt < self._max_retries:
+                    delay = _compute_retry_delay(
+                        attempt,
+                        base_seconds=self._retry_base_seconds,
+                        max_seconds=self._retry_max_seconds,
+                    )
+                    logger.warning(
+                        "llm_call_retrying provider=%s model=%s role=%s trace_id=%s "
+                        "attempt=%d max_retries=%d reason=%s delay_seconds=%.2f",
+                        self._provider_label,
+                        self._model,
+                        role_label,
+                        trace_id,
+                        attempt + 1,
+                        self._max_retries,
+                        reason,
+                        delay,
+                    )
+                    record_llm_retry(
+                        provider=self._provider_label,
+                        model=self._model,
+                        reason=reason,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise LlmProviderError(
+                    "LLM_TRANSPORT_ERROR",
+                    f"调用模型服务失败：{reason}",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LlmProviderError(
+                    "LLM_TRANSPORT_ERROR",
+                    f"调用模型服务失败：{type(exc).__name__}",
+                ) from exc
+
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+                reason = f"http_{response.status_code}"
+                delay = _compute_retry_delay(
+                    attempt,
+                    base_seconds=self._retry_base_seconds,
+                    max_seconds=self._retry_max_seconds,
+                    retry_after=response.headers.get("Retry-After"),
+                )
+                logger.warning(
+                    "llm_call_retrying provider=%s model=%s role=%s trace_id=%s "
+                    "attempt=%d max_retries=%d reason=%s delay_seconds=%.2f",
+                    self._provider_label,
+                    self._model,
+                    role_label,
+                    trace_id,
+                    attempt + 1,
+                    self._max_retries,
+                    reason,
+                    delay,
+                )
+                record_llm_retry(
+                    provider=self._provider_label,
+                    model=self._model,
+                    reason=reason,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            if response.status_code >= 400:
+                raise LlmProviderError(
+                    "LLM_HTTP_ERROR",
+                    f"模型服务返回 HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
+            return response, attempt + 1
+
+        raise LlmProviderError("LLM_TRANSPORT_ERROR", "调用模型服务失败")
+
+    async def _check_guard(self, role: str | None) -> str | None:
+        tenant_id = get_tenant_id()
+        if self._guard is not None:
+            await self._guard.check_before_call(tenant_id, role=role)
+        return tenant_id
+
+    async def _record_success(
+        self,
+        *,
+        tenant_id: str | None,
+        role: str | None,
+        attempts: int,
+        latency_seconds: float,
+        usage: LlmTokenUsage,
+    ) -> None:
+        if self._guard is not None:
+            await self._guard.record_usage(tenant_id, usage, role=role)
+        logger.info(
+            "llm_call_completed provider=%s model=%s role=%s trace_id=%s "
+            "attempts=%d latency_ms=%.1f prompt_tokens=%s completion_tokens=%s "
+            "total_tokens=%s cached_tokens=%s",
+            self._provider_label,
+            self._model,
+            role or "default",
+            get_trace_id() or "-",
+            attempts,
+            latency_seconds * 1000.0,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            usage.cached_tokens,
+        )
+        record_llm_metrics(
+            provider=self._provider_label,
+            model=self._model,
+            role=role,
+            status="success",
+            duration_seconds=latency_seconds,
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            cached_tokens=usage.cached_tokens,
+        )
+
+    def _record_failure(
+        self,
+        *,
+        role: str | None,
+        latency_seconds: float,
+        exc: Exception,
+    ) -> None:
+        code = getattr(exc, "code", type(exc).__name__)
+        logger.warning(
+            "llm_call_failed provider=%s model=%s role=%s trace_id=%s "
+            "latency_ms=%.1f error_code=%s",
+            self._provider_label,
+            self._model,
+            role or "default",
+            get_trace_id() or "-",
+            latency_seconds * 1000.0,
+            code,
+        )
+        record_llm_metrics(
+            provider=self._provider_label,
+            model=self._model,
+            role=role,
+            status="error",
+            duration_seconds=latency_seconds,
+        )
+
+    async def _execute_json_completion(
+        self,
+        path: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        role: str | None,
+        parse_response: Callable[[httpx.Response], tuple[dict[str, Any], LlmTokenUsage]],
+    ) -> dict[str, Any]:
+        resolved_role = role or get_llm_role()
+        started_at = time.monotonic()
+        tenant_id = await self._check_guard(resolved_role)
         try:
-            response = await self._client.post(
-                f"{self._base_url}{path}",
+            response, attempts = await self._post_json(
+                path,
                 headers=headers,
-                json=payload,
+                payload=payload,
+                role=resolved_role,
             )
-        except httpx.HTTPError as exc:
-            raise LlmProviderError(
-                "LLM_TRANSPORT_ERROR",
-                f"调用模型服务失败：{type(exc).__name__}",
-            ) from exc
-        if response.status_code >= 400:
-            raise LlmProviderError(
-                "LLM_HTTP_ERROR",
-                f"模型服务返回 HTTP {response.status_code}",
-                status_code=response.status_code,
+            parsed, usage = parse_response(response)
+        except Exception as exc:
+            self._record_failure(
+                role=resolved_role,
+                latency_seconds=time.monotonic() - started_at,
+                exc=exc,
             )
-        return response
+            raise
+
+        await self._record_success(
+            tenant_id=tenant_id,
+            role=resolved_role,
+            attempts=attempts,
+            latency_seconds=time.monotonic() - started_at,
+            usage=usage,
+        )
+        return parsed
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -324,6 +643,7 @@ class OpenAICompatibleClient(_BaseHttpLlmClient):
         config: LlmProviderConfig,
         *,
         client: httpx.AsyncClient | None = None,
+        guard: Any | None = None,
     ) -> OpenAICompatibleClient:
         if config.provider == "DETERMINISTIC":
             raise LlmConfigurationError(
@@ -337,8 +657,26 @@ class OpenAICompatibleClient(_BaseHttpLlmClient):
             timeout_seconds=config.timeout_seconds,
             max_output_tokens=config.max_output_tokens,
             temperature=config.temperature,
+            max_retries=config.max_retries,
+            retry_base_seconds=config.retry_base_seconds,
+            retry_max_seconds=config.retry_max_seconds,
             client=client,
+            guard=guard,
         )
+
+    @staticmethod
+    def _parse_response(response: httpx.Response) -> tuple[dict[str, Any], LlmTokenUsage]:
+        try:
+            body = response.json()
+            content = body["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LlmOutputError(
+                "LLM_INVALID_RESPONSE_ENVELOPE",
+                "模型服务响应缺少 choices[0].message.content",
+            ) from exc
+        parsed = _extract_json_object(content)
+        usage = _extract_openai_usage(body) if isinstance(body, Mapping) else LlmTokenUsage()
+        return parsed, usage
 
     async def complete_json(
         self,
@@ -346,6 +684,7 @@ class OpenAICompatibleClient(_BaseHttpLlmClient):
         system_prompt: str,
         user_prompt: str,
         schema: Mapping[str, Any],
+        role: str | None = None,
     ) -> dict[str, Any]:
         payload = {
             "model": self._model,
@@ -357,23 +696,16 @@ class OpenAICompatibleClient(_BaseHttpLlmClient):
                 {"role": "user", "content": user_prompt},
             ],
         }
-        response = await self._post_json(
+        return await self._execute_json_completion(
             "/chat/completions",
             headers={
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",
             },
             payload=payload,
+            role=role,
+            parse_response=self._parse_response,
         )
-        try:
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise LlmOutputError(
-                "LLM_INVALID_RESPONSE_ENVELOPE",
-                "模型服务响应缺少 choices[0].message.content",
-            ) from exc
-        return _extract_json_object(content)
 
 
 class AnthropicClient(_BaseHttpLlmClient):
@@ -388,6 +720,7 @@ class AnthropicClient(_BaseHttpLlmClient):
         config: LlmProviderConfig,
         *,
         client: httpx.AsyncClient | None = None,
+        guard: Any | None = None,
     ) -> AnthropicClient:
         if config.provider != "ANTHROPIC":
             raise LlmConfigurationError(
@@ -401,32 +734,15 @@ class AnthropicClient(_BaseHttpLlmClient):
             timeout_seconds=config.timeout_seconds,
             max_output_tokens=config.max_output_tokens,
             temperature=config.temperature,
+            max_retries=config.max_retries,
+            retry_base_seconds=config.retry_base_seconds,
+            retry_max_seconds=config.retry_max_seconds,
             client=client,
+            guard=guard,
         )
 
-    async def complete_json(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        schema: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        payload = {
-            "model": self._model,
-            "max_tokens": self._max_output_tokens,
-            "temperature": self._temperature,
-            "system": f"{system_prompt}\n\n{_schema_prompt(schema)}",
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
-        response = await self._post_json(
-            "/v1/messages",
-            headers={
-                "x-api-key": self._api_key,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-            },
-            payload=payload,
-        )
+    @staticmethod
+    def _parse_response(response: httpx.Response) -> tuple[dict[str, Any], LlmTokenUsage]:
         try:
             body = response.json()
             blocks = body["content"]
@@ -440,7 +756,36 @@ class AnthropicClient(_BaseHttpLlmClient):
                 "LLM_INVALID_RESPONSE_ENVELOPE",
                 "Anthropic 响应缺少 content 文本块",
             ) from exc
-        return _extract_json_object(text)
+        parsed = _extract_json_object(text)
+        usage = _extract_anthropic_usage(body) if isinstance(body, Mapping) else LlmTokenUsage()
+        return parsed, usage
+
+    async def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: Mapping[str, Any],
+        role: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "model": self._model,
+            "max_tokens": self._max_output_tokens,
+            "temperature": self._temperature,
+            "system": f"{system_prompt}\n\n{_schema_prompt(schema)}",
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        return await self._execute_json_completion(
+            "/v1/messages",
+            headers={
+                "x-api-key": self._api_key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            payload=payload,
+            role=role,
+            parse_response=self._parse_response,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -450,14 +795,15 @@ def create_structured_llm_client(
     config: LlmProviderConfig | None = None,
     *,
     client: httpx.AsyncClient | None = None,
+    guard: Any | None = None,
 ) -> StructuredLlmClient | None:
     """按配置构造客户端；``DETERMINISTIC`` 返回 ``None`` 触发离线规则引擎。"""
     resolved = config or LlmProviderConfig.from_environment()
     if resolved.provider == "DETERMINISTIC":
         return None
     if resolved.provider == "ANTHROPIC":
-        return AnthropicClient.from_config(resolved, client=client)
-    return OpenAICompatibleClient.from_config(resolved, client=client)
+        return AnthropicClient.from_config(resolved, client=client, guard=guard)
+    return OpenAICompatibleClient.from_config(resolved, client=client, guard=guard)
 
 
 def create_llm_client_from_settings(
@@ -500,6 +846,8 @@ class LlmRouter:
         clients: Mapping[SpecialistRole | str, StructuredLlmClient | None] | None = None,
         *,
         default_client: StructuredLlmClient | None = None,
+        guard: Any | None = None,
+        owns_guard: bool = False,
     ) -> None:
         normalized: dict[SpecialistRole, StructuredLlmClient] = {}
         for role, client in (clients or {}).items():
@@ -509,6 +857,8 @@ class LlmRouter:
             normalized[resolved_role] = client
         self._clients = normalized
         self._default_client = default_client
+        self._guard = guard
+        self._owns_guard = owns_guard
 
     @classmethod
     def from_single_client(
@@ -549,6 +899,14 @@ class LlmRouter:
                 except Exception as exc:  # noqa: BLE001
                     if first_exc is None:
                         first_exc = exc
+        if self._owns_guard and self._guard is not None:
+            guard_close = getattr(self._guard, "aclose", None)
+            if callable(guard_close):
+                try:
+                    await guard_close()
+                except Exception as exc:  # noqa: BLE001
+                    if first_exc is None:
+                        first_exc = exc
         if first_exc is not None:
             raise first_exc
 
@@ -557,6 +915,8 @@ def create_llm_router_from_settings(
     settings: Any,
     *,
     client: httpx.AsyncClient | None = None,
+    guard: Any | None = None,
+    ephemeral_guard_redis: bool = False,
 ) -> LlmRouter:
     """从 ``Settings`` 构造按角色复用的 ``LlmRouter``。
 
@@ -567,6 +927,20 @@ def create_llm_router_from_settings(
     base_config = LlmProviderConfig.from_settings(settings)
     if base_config.provider == "DETERMINISTIC":
         return LlmRouter()
+
+    resolved_guard = guard
+    owns_guard = False
+    if resolved_guard is None:
+        rpm_limit = int(getattr(settings, "etl_llm_tenant_rpm_limit", 60))
+        daily_limit = int(getattr(settings, "etl_llm_tenant_daily_token_limit", 500_000))
+        if rpm_limit > 0 or daily_limit > 0:
+            from app.core.llm_guard import TenantLlmGuard
+
+            resolved_guard = TenantLlmGuard.from_settings(
+                settings,
+                ephemeral=ephemeral_guard_redis,
+            )
+            owns_guard = True
 
     clients_by_model: dict[str, StructuredLlmClient] = {}
     role_clients: dict[SpecialistRole, StructuredLlmClient] = {}
@@ -585,8 +959,15 @@ def create_llm_router_from_settings(
                 timeout_seconds=base_config.timeout_seconds,
                 max_output_tokens=base_config.max_output_tokens,
                 temperature=base_config.temperature,
+                max_retries=base_config.max_retries,
+                retry_base_seconds=base_config.retry_base_seconds,
+                retry_max_seconds=base_config.retry_max_seconds,
             )
-            created = create_structured_llm_client(role_config, client=client)
+            created = create_structured_llm_client(
+                role_config,
+                client=client,
+                guard=resolved_guard,
+            )
             if created is not None:
                 clients_by_model[model_name] = created
                 shared_client = created
@@ -596,4 +977,6 @@ def create_llm_router_from_settings(
     return LlmRouter(
         role_clients,
         default_client=role_clients.get(SpecialistRole.PLAN_SYNTHESIS),
+        guard=resolved_guard,
+        owns_guard=owns_guard,
     )

@@ -22,7 +22,8 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.langgraph_agent.llm_provider import StructuredLlmClient
+from app.core.observability import bind_observability_context
+from app.langgraph_agent.llm_provider import SpecialistRole, StructuredLlmClient
 from app.services.metadata_explorer.masker import DataMasker
 from app.supervision.root_cause_diagnoser import (
     DEFAULT_SAMPLE_LIMIT,
@@ -306,14 +307,15 @@ class RcaDiagnosisSpecialist:
 
         input_payload = self.build_input_payload(diagnosis, etl_plan_json=etl_plan_json)
         user_prompt = json.dumps(input_payload, ensure_ascii=False, sort_keys=True)
-        raw_output = await asyncio.wait_for(
-            self._llm_client.complete_json(
-                system_prompt=_RCA_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                schema=RcaLlmOutput.model_json_schema(),
-            ),
-            timeout=self._timeout_seconds,
-        )
+        with bind_observability_context(llm_role=SpecialistRole.RCA_DIAGNOSIS.value):
+            raw_output = await asyncio.wait_for(
+                self._llm_client.complete_json(
+                    system_prompt=_RCA_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    schema=RcaLlmOutput.model_json_schema(),
+                ),
+                timeout=self._timeout_seconds,
+            )
         validated = RcaLlmOutput.model_validate(raw_output)
         patch = validated.suggested_etl_plan_patch
         final_patch = sanitize_rca_payload(
