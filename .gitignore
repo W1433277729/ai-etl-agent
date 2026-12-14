@@ -166,3 +166,8 @@ tmp/
 benchmark-report/
 benchmark-reports/
 reports/
+
+# 本地 AI 助手 / 个人工作流配置（不共享）
+.agent/
+.muse/
+.codex/
